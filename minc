@@ -7,9 +7,8 @@
 # This requires util-linux newer than 2.24 (unshare "-f"
 # option and mount correctly support /proc/mounts)
 
-LIBEXEC=`dirname $0`/libexec
+LIBEXEC=$(dirname "$0")/libexec
 MINCEXEC=$LIBEXEC/minc-exec
-MINCCOAT=$LIBEXEC/minc-coat
 MINCFARM=$LIBEXEC/minc-farm
 
 # Exit if any errors
@@ -66,25 +65,36 @@ usage() { # [error messages]
 qemuarch() { # arch
   case "$1" in
   amd64|x86_64) echo x86_64 ;;
-  arm|armv7l|armel) echo arm ;;
+  i[3456]86) echo i386 ;;
+  arm|armv7l|armel|armhf) echo arm ;;
   arm64|aarch64) echo aarch64 ;;
   ppc64|ppc64le|ppc64el) echo ppc64le ;;
+  riscv64|riscv) echo riscv64 ;;
+  loongarch64|loongarch) echo loongarch64 ;;
+  s390|s390x) echo s390x ;;
   esac
 }
 
 get_qemu_bin() { # arch
-  grep interpreter /proc/sys/fs/binfmt_misc/qemu-$1 | cut -f 2 -d " "
+  grep interpreter "/proc/sys/fs/binfmt_misc/qemu-$1" | cut -f 2 -d " "
 }
 
-abspath() { # dir
-  (cd $1; pwd)
+abspath() { # path
+  if [ -d "$1" ]; then
+    (cd "$1" && pwd)
+  elif [ -e "$1" ]; then
+    (cd "$(dirname "$1")" && printf "%s/%s\n" "$(pwd)" "$(basename "$1")")
+  else
+    return 1
+  fi
 }
 
 abspath2() { # host_dir [container_path]
   if [ $# -eq 2 ]; then
-    echo `abspath $1`:$2
+    printf "%s:%s\n" "$(abspath "$1")" "$2"
   else
-    echo `abspath $1`:`abspath $1`
+    _abs=$(abspath "$1")
+    printf "%s:%s\n" "$_abs" "$_abs"
   fi
 }
 
@@ -98,11 +108,13 @@ export MINC_RWBIND=
 export MINC_OPT_PTY=
 export MINC_CPUMASK=
 export MINC_NETNS=
+export MINC_NETMODE=
 export MINC_DEBUG=
 export MINC_BASEDIR=/
 export MINC_USE_DEV=
 export MINC_MNT_DEBUGFS=
 export MINC_UTSNAME=
+export MINC_USERSPEC=
 export MINC_DIRECT=
 export MINC_DROPCAPS=
 export MINC_MEM_LIMIT=
@@ -115,17 +127,19 @@ export MINC_CROSS_QEMU=
 export MINC_NOPRIV=
 export MINC_QEMU=
 export MINC_PORT_MAP=
-export MINC_ARCH=`uname -m`
+MINC_ARCH=$(uname -m)
+export MINC_ARCH
 export MINC_BACKGROUND=
 export MINC_PIVOT=0
 export MINC_SSHFS_HOST=
+export MINC_FTRACE=
 
 parse_sshfs() { # sshfs-path
   :;: "Parse sshfs://[USER@]HOST[:PORT]/[PATH]" ;:
   MINC_SSHFS_DATA=${1#sshfs://}
   MINC_SSHFS_HOST=${MINC_SSHFS_DATA%%/*}
   if [ "$MINC_SSHFS_HOST" != "$MINC_SSHFS_DATA" ]; then
-    MINC_SSHFS_PATH=${MINC_SSHFS_DATA#$MINC_SSHFS_HOST}
+    MINC_SSHFS_PATH=${MINC_SSHFS_DATA#"$MINC_SSHFS_HOST"}
   else
     MINC_SSHFS_PATH=/
   fi
@@ -133,27 +147,27 @@ parse_sshfs() { # sshfs-path
   if [ "$MINC_SSHFS_PORT" = "$MINC_SSHFS_HOST" ]; then
     MINC_SSHFS_PORT=22
   else
-    MINC_SSHFS_HOST=${MINC_SSHFS_HOST%:$MINC_SSHFS_PORT}
+    MINC_SSHFS_HOST=${MINC_SSHFS_HOST%:"$MINC_SSHFS_PORT"}
   fi
   return 0
 }
 
 minc_set_rootfs() {
-    export MINC_BASEDIR=$1
+    export MINC_BASEDIR="$1"
     case $MINC_BASEDIR in
       sshfs://*) :;: 'Use sshfs' ;:
-        which sshfs || usage "Error: No sshfs command"
-        parse_sshfs $1 || usage "Error: $1 is not sshfs"
+        command -v sshfs > /dev/null 2>&1 || usage "Error: No sshfs command"
+        parse_sshfs "$1" || usage "Error: $1 is not sshfs"
         return 0
       ;;
     esac
     if [ ! -d "$MINC_BASEDIR" ]; then
       # ensure the given id image exists
-      $MINCFARM pull $MINC_BASEDIR > /dev/null || \
+      "$MINCFARM" pull "$MINC_BASEDIR" > /dev/null || \
         usage "Error: no such image: $MINC_BASEDIR"
       USE_FARM=image
     else
-      MINC_BASEDIR=`abspath $MINC_BASEDIR`
+      MINC_BASEDIR=$(abspath "$MINC_BASEDIR")
     fi
 }
 
@@ -170,32 +184,41 @@ case "$cmd" in
     KEEPDIR=1
     ;;
   --tempdir|-t) # Give a temporary directory (imply -k)
-    export MINC_TMPDIR=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    export MINC_TMPDIR="$1"
     KEEPDIR=1
     if [ ! -d "$MINC_TMPDIR" ]; then
       USE_FARM=container
     else
-      MINC_TMPDIR=`abspath $MINC_TMPDIR`
+      MINC_TMPDIR=$(abspath "$MINC_TMPDIR")
     fi
     shift 1
     ;;
   --rootdir|-r) # Give a rootdir or image instead of /
-    minc_set_rootfs $1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    minc_set_rootfs "$1"
     shift 1
     ;;
   --direct|-D)
     export MINC_DIRECT=1
     ;;
   --X11|-X) # Export X11 connection
-    [ -z "$DISPLAY" ] && usage "Error: \$DISPLAY is empty"
+    [ -z "${DISPLAY:-}" ] && usage "Error: \$DISPLAY is empty"
     export MINC_RWBIND="$MINC_RWBIND /tmp/.X11-unix:/tmp/.X11-unix"
-    if [ "$XAUTHORITY" ] ;then
+    if [ -n "${XAUTHORITY:-}" ]; then
       export MINC_RWBIND="$MINC_RWBIND $XAUTHORITY:$XAUTHORITY"
     fi
     ;;
   --bind|-b)
-    orig_path=`echo $1 | sed "s/:/ /"`
-    export MINC_RWBIND="$MINC_RWBIND "`abspath2 $orig_path`
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    host_path=${1%%:*}
+    cont_path=${1#*:}
+    if [ "$host_path" != "$1" ]; then
+      bind_spec=$(abspath2 "$host_path" "$cont_path")
+    else
+      bind_spec=$(abspath2 "$host_path")
+    fi
+    export MINC_RWBIND="$MINC_RWBIND $bind_spec"
     shift 1
     ;;
   --background|-B)
@@ -207,51 +230,61 @@ case "$cmd" in
       case "$1" in
         -*) ;;
         raw*|dens)
-          export MINC_NETMODE=$1
+          export MINC_NETMODE="$1"
           shift 1;;
       esac
     fi
     ;;
   --cpu|-c) # Use CPU mask
-    MINC_CPUMASK=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_CPUMASK="$1"
     shift 1
     ;;
   --mem-limit) # memory limitation by cgroups
-    MINC_MEM_LIMIT=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_MEM_LIMIT="$1"
     shift 1
     ;;
   --mem-swap) # memory+swap limitation by cgroups
-    MINC_MEM_SWAP=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_MEM_SWAP="$1"
     shift 1
     ;;
   --mem-kmem) # kernel memory limitation by cgroups
-    MINC_MEM_KMEM=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_MEM_KMEM="$1"
     shift 1
     ;;
   --cpu-shares) # cpu shares setting by cgroups (default: 1024)
-    MINC_CPU_SHARES=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_CPU_SHARES="$1"
     shift 1
     ;;
   --cpu-quota) # cpu quota setting in usec by cgroups (default: 100000)
-    MINC_CPU_QUOTA=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_CPU_QUOTA="$1"
     shift 1
     ;;
   --pid-max) # pid limitation by cgroups
-    MINC_PID_MAX=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_PID_MAX="$1"
     shift 1
     ;;
   -p|--port)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
     export MINC_PORT_MAP="$1 $MINC_PORT_MAP"
     export MINC_NETNS="minc$$"
     export MINC_NETMODE="dens"
     shift 1
     ;;
   --name)
-    export MINC_UTSNAME=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    export MINC_UTSNAME="$1"
     shift 1
     ;;
   --user)
-    export MINC_USERSPEC=$1
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    export MINC_USERSPEC="$1"
     shift 1
     ;;
   --usedev)
@@ -261,6 +294,7 @@ case "$cmd" in
     export MINC_MNT_DEBUGFS=1
     ;;
   --nocaps)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
     export MINC_DROPCAPS="$1"
     shift 1
     ;;
@@ -268,16 +302,20 @@ case "$cmd" in
     export MINC_PIVOT=1
     ;;
   --cross|--arch)
-    export MINC_ARCH=`qemuarch $1`
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    MINC_ARCH=$(qemuarch "$1")
+    export MINC_ARCH
     [ -z "$MINC_ARCH" ] && usage "\"$1\" is not supported cross arch."
-    export MINC_CROSS_QEMU=`get_qemu_bin $MINC_ARCH`
+    MINC_CROSS_QEMU=$(get_qemu_bin "$MINC_ARCH")
+    export MINC_CROSS_QEMU
     shift 1
     ;;
   --nopriv)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
     export MINC_NOPRIV=1
     export MINC_DIRECT=1
     export MINC_OPT_PTY=1
-    minc_set_rootfs $1
+    minc_set_rootfs "$1"
     shift 1
     ;;
   --qemu)
@@ -288,8 +326,9 @@ case "$cmd" in
     export MINC_ARCH=um
     ;;
   --ftrace)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
     [ ! -f "$1" ] && usage "\"$1\" is not a file."
-    export MINC_FTRACE=$1
+    export MINC_FTRACE="$1"
     shift 1
     ;;
   --help|-h) # Help Message
@@ -306,50 +345,58 @@ esac
 done
 
 TRAPCMD=
+cleanup_minc() {
+  [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+}
+trap cleanup_minc EXIT
+
 if [ -z "$USE_FARM" ]; then
   :;: 'Setup temporary working directory for this container';:
   if [ -z "$MINC_TMPDIR" ]; then
-    export MINC_TMPDIR=`mktemp -d $TMPDIR/minc$$-XXXXXX`
+    MINC_TMPDIR=$(mktemp -d "$TMPDIR/minc$$-XXXXXX")
+    export MINC_TMPDIR
     TRAPCMD="echo To reuse this, run: $0 -r $MINC_BASEDIR -t $MINC_TMPDIR"
   fi
   :;: 'Trap the program exit and remove the working directory';:
-  if [ $KEEPDIR -eq 0 ]; then
-    TRAPCMD="rm -rf $MINC_TMPDIR"
+  if [ "$KEEPDIR" -eq 0 ]; then
+    TRAPCMD="rm -rf \"$MINC_TMPDIR\""
   fi
-  trap "$TRAPCMD" EXIT
-  if [ "$MINC_SSHFS_HOST" ]; then
-    mkdir -p $MINC_TMPDIR/sshfs
-    export MINC_BASEDIR=$MINC_TMPDIR/sshfs
-    sshfs -p $MINC_SSHFS_PORT $MINC_SSHFS_HOST:$MINC_SSHFS_PATH $MINC_BASEDIR
-    TRAPCMD="umount $MINC_BASEDIR && $TRAPCMD"
-    trap "$TRAPCMD" EXIT
+  if [ -n "$MINC_SSHFS_HOST" ]; then
+    mkdir -p "$MINC_TMPDIR/sshfs"
+    export MINC_BASEDIR="$MINC_TMPDIR/sshfs"
+    sshfs -p "$MINC_SSHFS_PORT" "$MINC_SSHFS_HOST:$MINC_SSHFS_PATH" "$MINC_BASEDIR"
+    TRAPCMD="umount \"$MINC_BASEDIR\" && $TRAPCMD"
   fi
 elif [ "$USE_FARM" = "image" ]; then
   :;: 'Use minc-farm to setup new container from image';:
-  UUID=`$MINCFARM fork $MINC_BASEDIR`
-  export MINC_BASEDIR=`$MINCFARM imagestack $MINC_BASEDIR`
-  export MINC_TMPDIR=`$MINCFARM dir $UUID`
-  echo $UUID
+  UUID=$("$MINCFARM" fork "$MINC_BASEDIR")
+  MINC_BASEDIR=$("$MINCFARM" imagestack "$MINC_BASEDIR")
+  export MINC_BASEDIR
+  MINC_TMPDIR=$("$MINCFARM" dir "$UUID")
+  export MINC_TMPDIR
+  echo "$UUID"
   KEEPDIR=1
-  TRAPCMD="echo To reuse this, run: $0 -t "`echo $UUID | cut -b 1-12`
-  trap "$TRAPCMD" EXIT
+  SHORT_UUID=$(printf "%s" "$UUID" | cut -b 1-12)
+  TRAPCMD="echo To reuse this, run: $0 -t $SHORT_UUID"
 else
   :;: '(Re)use existing minc-farm container';:
-  UUID=`$MINCFARM baseid $MINC_TMPDIR` ||
+  UUID=$("$MINCFARM" baseid "$MINC_TMPDIR") ||
     usage "Error No such container. $MINC_TMPDIR"
-  export MINC_BASEDIR=`$MINCFARM imagestack $UUID`
-  export MINC_TMPDIR=`$MINCFARM dir $MINC_TMPDIR`
+  MINC_BASEDIR=$("$MINCFARM" imagestack "$UUID")
+  export MINC_BASEDIR
+  MINC_TMPDIR=$("$MINCFARM" dir "$MINC_TMPDIR")
+  export MINC_TMPDIR
   KEEPDIR=1
 fi
 
-if [ "$MINC_BACKGROUND" ]; then
-  if [ $KEEPDIR -eq 0 ]; then
+if [ -n "$MINC_BACKGROUND" ]; then
+  if [ "$KEEPDIR" -eq 0 ]; then
     MINC_BACKGROUND=$TRAPCMD
   fi
-  trap "echo Run container in background. See $MINC_TMPDIR/log for output." EXIT
-  setsid $MINCEXEC "$@" 1> $MINC_TMPDIR/log 2> $MINC_TMPDIR/debug < /dev/null &
+  TRAPCMD="echo Run container in background. See $MINC_TMPDIR/log for output."
+  setsid "$MINCEXEC" "$@" 1> "$MINC_TMPDIR/log" 2> "$MINC_TMPDIR/debug" < /dev/null &
 else
   trap '' INT
   trap '' QUIT
-  $MINCEXEC "$@"
+  "$MINCEXEC" "$@"
 fi

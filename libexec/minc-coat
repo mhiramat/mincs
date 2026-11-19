@@ -12,35 +12,35 @@ test "$MINC_DEBUG" && set -x
 CMD=$1
 TMPDIR=$2
 
-if [ $CMD = bind ]; then
-BASEDIR=$3
+if [ "$CMD" = bind ]; then
+  BASEDIR=$3
 
-# Check parameters
-test -d $TMPDIR
-test "$BASEDIR"
+  # Check parameters
+  test -d "$TMPDIR"
+  test "$BASEDIR"
 
-:
-: 'Make working sub-directories'
-: 'RD is mountpoint, UD is for upper layer, WD is working space'
-:
-RD=$TMPDIR/root
-UD=$TMPDIR/storage
-WD=$TMPDIR/work
-mkdir -p $RD $UD $WD
+  :
+  : 'Make working sub-directories'
+  : 'RD is mountpoint, UD is for upper layer, WD is working space'
+  :
+  RD=$TMPDIR/root
+  UD=$TMPDIR/storage
+  WD=$TMPDIR/work
+  mkdir -p "$RD" "$UD" "$WD"
 
-if [ "$MINC_DIRECT" ]; then
-  :;: 'For direct mode, we just bind given dir to mountpoint';:
-  mount -o bind $BASEDIR $RD
-else
-  :;: 'Mount overlayed root directory';:
-  if grep -wq overlay /proc/filesystems || ! grep -q overlay /proc/filesystems; then
-    mount -t overlay -o upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD overlayfs $RD
+  if [ -n "$MINC_DIRECT" ]; then
+    :;: 'For direct mode, we just bind given dir to mountpoint';:
+    mount -o bind "$BASEDIR" "$RD"
   else
-    :;: 'Workaround for ubuntu 14.10 (out-of-tree overlayfs)';:
-    mount -t overlayfs -o upperdir=$UD,lowerdir=$BASEDIR overlayfs $RD
+    :;: 'Mount overlayed root directory';:
+    if grep -wq overlay /proc/filesystems || ! grep -q overlay /proc/filesystems; then
+      mount -t overlay -o "upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD"
+    else
+      :;: 'Workaround for ubuntu 14.10 (out-of-tree overlayfs)';:
+      mount -t overlayfs -o "upperdir=$UD,lowerdir=$BASEDIR" overlayfs "$RD"
+    fi
   fi
-fi
-elif [ $CMD = unbind ]; then
-  test -d $TMPDIR/root
-  mountpoint $TMPDIR/root > /dev/null && umount $TMPDIR/root || echo -n ""
+elif [ "$CMD" = unbind ]; then
+  test -d "$TMPDIR/root"
+  mountpoint "$TMPDIR/root" > /dev/null && umount "$TMPDIR/root" ||:
 fi

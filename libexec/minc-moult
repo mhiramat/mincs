@@ -6,66 +6,66 @@
 
 # Normalize ARCH and setup qemu related variables
 prepare_arch() { # arch
-  ARCH=$1
-  HOSTARCH=`uname -m`
+  ARCH=${1:-}
+  HOSTARCH=$(uname -m)
   [ -z "$ARCH" ] && ARCH=$HOSTARCH
-  NR_CPUS=`nproc` || NR_CPUS=1
+  NR_CPUS=$(nproc 2>/dev/null) || NR_CPUS=1
   case "$ARCH" in
   x86_64|amd64)
     ARCH=x86_64
     QEMU_TTY=ttyS0
     QEMU_ARCH=$ARCH
-    QEMU_OPT="$QEMU_OPT -M pc -enable-kvm"
+    QEMU_OPT="${QEMU_OPT:-} -M pc -enable-kvm"
     ;;
   i[3456]86)
     ARCH=i386
     QEMU_TTY=ttyS0
     QEMU_ARCH=$ARCH
-    QEMU_OPT="$QEMU_OPT -M pc -enable-kvm"
+    QEMU_OPT="${QEMU_OPT:-} -M pc -enable-kvm"
     ;;
   arm|armv7l)
     ARCH=arm
     QEMU_TTY=ttyAMA0
     QEMU_ARCH=$ARCH
-    QEMU_OPT="$QEMU_OPT -M virt"
-    [ $NR_CPUS -gt 3 ] && NR_CPUS=2 ||:
+    QEMU_OPT="${QEMU_OPT:-} -M virt"
+    [ "$NR_CPUS" -gt 3 ] && NR_CPUS=2 ||:
     ;;
   aarch64|arm64)
     ARCH=arm64
     QEMU_TTY=ttyAMA0
     QEMU_ARCH=aarch64
-    QEMU_OPT="$QEMU_OPT -M virt -M gic-version=3 -cpu cortex-a57"
+    QEMU_OPT="${QEMU_OPT:-} -M virt -M gic-version=3 -cpu cortex-a57"
     ;;
   um|uml)
     ARCH=um
     QEMU_TTY=tty0
-    UM_OPT=""
     ;;
   # we only support ppc64le
   powerpc64|ppc64|ppc64le|powerpc64le|powerpc|ppc)
     ARCH=powerpc
     QEMU_TTY=ttyS0
     QEMU_ARCH=ppc64le
-    QEMU_OPT="$QEMU_OPT -M pseries -cpu POWER7"
+    QEMU_OPT="${QEMU_OPT:-} -M pseries -cpu POWER7"
     ;;
   # we only support riscv64
   riscv64|riscv)
     ARCH=riscv
     QEMU_TTY=ttyS0
     QEMU_ARCH=riscv64
-    QEMU_OPT="$QEMU_OPT -M virt -cpu rv64"
+    QEMU_OPT="${QEMU_OPT:-} -M virt -cpu rv64"
     ;;
   loongarch64|loongarch)
     ARCH=loongarch
     QEMU_TTY=ttyS0
     QEMU_ARCH=loongarch64
-    QEMU_OPT="$QEMU_OPT -M virt "
+    QEMU_OPT="${QEMU_OPT:-} -M virt "
     ;;
   s390|s390x)
     ARCH=s390
+    # shellcheck disable=SC2034
     QEMU_TTY=ttyS0
     QEMU_ARCH=s390x
-    QEMU_OPT="$QEMU_OPT -M s390-ccw-virtio -cpu max,zpci=on"
+    QEMU_OPT="${QEMU_OPT:-} -M s390-ccw-virtio -cpu max,zpci=on"
     ;;
   *)
     echo "Sorry, $ARCH is not supported yet."
@@ -78,19 +78,20 @@ prepare_arch() { # arch
 # "root=/dev/ram0 rootfstype=ext2" to kernel_opt
 minc_moult() { # arch virtdir kernel_opt
   ERMINEDIR=$LIBEXEC/ermine
-  prepare_arch $1
-  [ $ARCH = "um" ] && exec $ERMINEDIR/vmlinuz.$ARCH mem=2G \
-	  initrd=$ERMINEDIR/initramfs.$ARCH hostfs=$2 con0=fd:0,fd:1 con1=null con=pts $3 console=ttyS0
-  if [ "$MINC_IP" ]; then
+  prepare_arch "$1"
+  [ "$ARCH" = "um" ] && exec "$ERMINEDIR/vmlinuz.$ARCH" mem=2G \
+	  initrd="$ERMINEDIR/initramfs.$ARCH" hostfs="$2" con0=fd:0,fd:1 con1=null con=pts "$3" console=ttyS0
+  if [ -n "${MINC_IP:-}" ]; then
     :;: 'Setup qemu network option with scripts';:
     [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
     QEMU_OPT="$QEMU_OPT \
 	    -netdev type=tap,script=$LIBEXEC/ermine-ifup,downscript=no,id=net0 \
 	    -device virtio-net-pci,netdev=net0"
   fi
-  exec qemu-system-${QEMU_ARCH} $QEMU_OPT -m 2G \
-    -kernel $ERMINEDIR/vmlinuz.$ARCH -initrd $ERMINEDIR/initramfs.$ARCH \
-    -smp $NR_CPUS -nographic -append "$3 console=tty0" -device virtio-rng-pci \
-    -virtfs local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap
+  # shellcheck disable=SC2086
+  exec "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m 2G \
+    -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
+    -smp "$NR_CPUS" -nographic -append "$3 console=tty0" -device virtio-rng-pci \
+    -virtfs "local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
 }
 
