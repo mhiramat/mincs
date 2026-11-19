@@ -3,7 +3,7 @@
 #
 # Copyright (C) 2015 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
-LIBEXEC=`dirname $0`
+LIBEXEC=$(dirname "$0")
 MINCHUNT=$LIBEXEC/minc-hunt
 
 # usage: minc-leash ROOTDIR [COMMAND]
@@ -12,9 +12,9 @@ test "$MINC_DEBUG" && set -x
 
 # wash : wash up the given environment variables
 wash() { # pattern
-  [ "$MINC_FTRACE" ] && $MINCHUNT
-  for i in `env | grep $1 | cut -f 1 -d=`; do
-    unset $i
+  [ -n "${MINC_FTRACE:-}" ] && "$MINCHUNT"
+  for i in $(env | grep "$1" | cut -f 1 -d=); do
+    unset "$i"
   done
 }
 
@@ -25,15 +25,18 @@ if test ! -d "$RD" ; then
 fi
 shift 1
 
-if test "$MINC_PIVOT" -ne 1 && which capsh > /dev/null 2>&1; then
+CAPSH_EXEC=
+CAPSH_SHELL_OPT=
+if test "${MINC_PIVOT:-0}" -ne 1 && command -v capsh > /dev/null 2>&1; then
   :;: 'Drop cap_sys_chroot to prohibit chroot-breakout';:
-  MINC_DROPCAPS="$MINC_DROPCAPS,cap_sys_chroot"
-  :;: 'Check capsh --exec is supported';:
-  CAPSH_EXEC=
-  if capsh -h | grep -q "^ *--exec" ; then
+  MINC_DROPCAPS="${MINC_DROPCAPS:+$MINC_DROPCAPS,}cap_sys_chroot"
+  :;: 'Check capsh --exec or --shell is supported';:
+  if capsh -h 2>&1 | grep -q "^ *--exec" ; then
     CAPSH_EXEC=1
-  elif [ ! -x $RD/bin/bash ]; then
-    if capsh -h | grep -q "SHELL" && test -x $RD/bin/sh ; then
+  elif [ ! -x "$RD/bin/bash" ]; then
+    if capsh -h 2>&1 | grep -q -- "--shell=" && test -x "$RD/bin/sh" ; then
+      CAPSH_SHELL_OPT="--shell=/bin/sh"
+    elif capsh -h 2>&1 | grep -q "SHELL" && test -x "$RD/bin/sh" ; then
       :;: 'If there is no bash but capsh supports $SHELL, use /bin/sh to run';:
       export SHELL=/bin/sh
     else
@@ -43,7 +46,7 @@ if test "$MINC_PIVOT" -ne 1 && which capsh > /dev/null 2>&1; then
   fi
 else
   :;: 'No capsh found, fallback to chroot + pivot_root magic';:
-  if [ "$MINC_DROPCAPS" ]; then
+  if [ -n "$MINC_DROPCAPS" ]; then
     echo "Error: Failed to drop capabilities because there is no capsh."
     exit 1
   fi
@@ -51,17 +54,21 @@ else
 fi
 
 if [ $# -eq 0 ]; then
-  :;: 'No command specifed, use $SHELL instead';:
-  CMD=$SHELL
+  :;: 'No command specified, use $SHELL instead';:
+  CMD=${SHELL:-/bin/sh}
+  if [ ! -x "$RD/$CMD" ] && [ -x "$RD/bin/sh" ]; then
+    CMD=/bin/sh
+  fi
 else
   CMD=$1; shift 1
 fi
 
+BG="${MINC_BACKGROUND:-}"
 OPT=
-if [ -z "$MINC_DROPCAPS" -o "$MINC_USERSPEC" ]; then
+if [ -z "$MINC_DROPCAPS" ] || [ -n "${MINC_USERSPEC:-}" ]; then
   :;: 'If the rootfs is initramfs, we can not use pivot_root';:
   if mount | grep -q ^"rootfs on / " ; then
-    if test $MINC_PIVOT -eq 1 ; then
+    if test "${MINC_PIVOT:-0}" -eq 1 ; then
       echo "Error: pivot_root is not available because rootfs is initramfs"
       exit 1
     else
@@ -69,7 +76,7 @@ if [ -z "$MINC_DROPCAPS" -o "$MINC_USERSPEC" ]; then
     fi
   else
     :;: 'To unmount all unused mountpoints, use pivot_root to change root';:
-    cd $RD
+    cd "$RD"
     mkdir -p .orig
     pivot_root . .orig
     PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -81,37 +88,45 @@ if [ -z "$MINC_DROPCAPS" -o "$MINC_USERSPEC" ]; then
   fi
 
   :;: 'Ensure chroot command is available';:
-  which chroot > /dev/null || (echo "Error: No chroot found"; exit 1)
+  command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found"; exit 1; }
 
   :;: 'No capability change. Use chroot to run given command in a container';:
-  test "$MINC_USERSPEC" && OPT="--userspec $MINC_USERSPEC"
-  RUN="$MINC_DEBUG_PREFIX chroot $OPT $RD"
+  test -n "${MINC_USERSPEC:-}" && OPT="--userspec $MINC_USERSPEC"
+  RUN="${MINC_DEBUG_PREFIX:-} chroot $OPT $RD"
 
 else
 
   :;: 'If we need to drop capabilities, use capsh to run given command';:
-  if [ "$MINC_USERSPEC" ]; then
+  if [ -n "${MINC_USERSPEC:-}" ]; then
     :;: 'Setup userspec option';:
-    OPT=`echo $MINC_USERSPEC | \
-      awk 'BEGIN{FS=":"} {if (NF==2) print "--gid="$2; print "--uid="$1}'`
+    OPT=$(printf "%s\n" "$MINC_USERSPEC" | \
+      awk 'BEGIN{FS=":"} {if (NF==2) print "--gid="$2; print "--uid="$1}')
   fi
-  [ "$CAPSH_EXEC" ] && OPT="$OPT --exec"
-  RUN="$MINC_DEBUG_PREFIX capsh --chroot=$RD $OPT --drop=$MINC_DROPCAPS -- "
+  [ -n "$CAPSH_SHELL_OPT" ] && OPT="$OPT $CAPSH_SHELL_OPT"
+  [ -n "$CAPSH_EXEC" ] && OPT="$OPT --exec"
+  RUN="${MINC_DEBUG_PREFIX:-} capsh --chroot=$RD $OPT --drop=$MINC_DROPCAPS -- "
   if [ -z "$CAPSH_EXEC" ]; then
     :;: 'Wash out the environment variables for MINCS';:
     wash "^MINC_"
     :;: 'If capsh does not support --exec, run it with sh -c ';:
-    exec $RUN -c "exec $CMD $*"
+    if [ -n "$BG" ]; then
+      # shellcheck disable=SC2086
+      exec $RUN -c 'exec "$@"' sh "$CMD" "$@" >> "$RD/dev/console" 2>&1
+    else
+      # shellcheck disable=SC2086
+      exec $RUN -c 'exec "$@"' sh "$CMD" "$@"
+    fi
   fi
 fi
 
-BG="$MINC_BACKGROUND"
 :;: 'Wash out the environment variables for MINCS';:
 wash "^MINC_"
 if [ -n "$BG" ]; then
   :;: 'Execute with new tty in new rootfs' ;:
-  exec $RUN $CMD $@ >> $RD/dev/console 2>&1
+  # shellcheck disable=SC2086
+  exec $RUN "$CMD" "$@" >> "$RD/dev/console" 2>&1
 else
   :;: 'Execute given command in new rootfs';:
-  exec $RUN $CMD $@
+  # shellcheck disable=SC2086
+  exec $RUN "$CMD" "$@"
 fi

@@ -7,22 +7,22 @@
 set -e
 test "$MINC_DEBUG" && set -x
 
-:;: 'Get ftrace directory via debugfs or tracefs mountpoint';:
-DEBUGDIR=`grep -w debugfs /proc/mounts | cut -f2 -d' ' | head -1`
-if [ -d "$DEBUGDIR" ]; then
-  TRACEDIR=`grep -w tracefs /proc/mounts | cut -f2 -d' ' | head -1`
-else
-  TRACEDIR=$DEBUGDIR/tracing
+:;: 'Get ftrace directory via tracefs or debugfs mountpoint';:
+TRACEDIR=$(awk '$3 == "tracefs" {print $2; exit}' /proc/mounts)
+if [ -z "$TRACEDIR" ] || [ ! -d "$TRACEDIR" ]; then
+  DEBUGDIR=$(awk '$3 == "debugfs" {print $2; exit}' /proc/mounts)
+  [ -n "$DEBUGDIR" ] && TRACEDIR="$DEBUGDIR/tracing"
 fi
-if [ ! -d "$TRACEDIR" ]; then
+if [ -z "$TRACEDIR" ] || [ ! -d "$TRACEDIR" ]; then
   echo "NO tracedir found. Please make sure to mount debugfs or tracefs"
   exit 1
 fi
 
-cd $TRACEDIR
+cd "$TRACEDIR"
 :;: 'Setup pid filter for event and ftrace and trace forked processes';:
-echo $MINC_PID > set_event_pid
-echo $MINC_PID > set_ftrace_pid
+echo "$MINC_PID" > set_event_pid
+echo "$MINC_PID" > set_ftrace_pid
 echo 1 > options/event-fork
 :;: 'Run user-given script';:
-. $MINC_FTRACE
+# shellcheck disable=SC1090
+. "$MINC_FTRACE"
