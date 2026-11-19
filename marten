@@ -1,9 +1,8 @@
 #!/bin/sh
-#  marten : Manager of image archives and temporary-containers 
+#  marten : Manager of image archives and temporary-containers
 
 set -e -u
-MINC=`dirname $0`/minc
-LIBEXEC=`dirname $0`/libexec
+LIBEXEC=$(dirname "$0")/libexec
 MINCFARM=$LIBEXEC/minc-farm
 MINCSMGL=$LIBEXEC/minc-smuggler
 
@@ -17,7 +16,7 @@ usage() { # [error messages]
   echo "    rm UUID             Remove specified container"
   echo "    rmi UUID            Remove specified image"
   echo "    pull [USER/]NAME[:TAG] Import a docker image from Dockerhub"
-  echo "    import DIR|IMAGE    Import DIR or Dokcer IMAGE as an image"
+  echo "    import DIR|IMAGE    Import DIR or Docker IMAGE as an image"
   echo "    commit UUID         Commit specified container to image"
   echo "    rename UUID NAME    Rename given UUID container to NAME"
   echo "    renamei UUID NAME   Rename given UUID image to NAME"
@@ -41,39 +40,74 @@ do_list() { # command [opts..]
     esac
     shift 1
   done
-  $MINCFARM $cmd
+  "$MINCFARM" "$cmd"
 }
 
 import_docker() {
   FILE=$1
+  [ -f "$FILE" ] || usage "Error: $FILE does not exist"
   OPT=
   case $FILE in
-  *tar.gz) OPT="-z" ;;
-  *tar.bz) OPT="-j" ;;
+  *.tar.gz|*.tgz) OPT="-z" ;;
+  *.tar.bz|*.tar.bz2|*.tbz2) OPT="-j" ;;
+  *.tar.xz|*.txz) OPT="-J" ;;
   esac
-  NAME=`tar $OPT -xf $FILE repositories -O | jq -r "keys[0]" `
-  IMAGE=`tar $OPT -xf $FILE repositories -O | jq -r ".[] | .[]" `
-  if [ -z "$NAME" -o -z "$IMAGE" ]; then
+
+  if tar $OPT -tf "$FILE" manifest.json >/dev/null 2>&1; then
+    MANIFEST_JSON=$(tar $OPT -xf "$FILE" manifest.json -O)
+    REPO_TAG=$(printf "%s\n" "$MANIFEST_JSON" | jq -r '.[0].RepoTags[0] // empty')
+    if [ -n "$REPO_TAG" ] && [ "$REPO_TAG" != "null" ]; then
+      NAME=${REPO_TAG%%:*}
+      NAME=${NAME##*/}
+    else
+      NAME=$(basename "$FILE" | sed 's/\.\(tar\(\.\(gz\|bz2\?\|xz\)\)\?\|tgz\|tbz2\|txz\)$//')
+    fi
+    LAYERS=$(printf "%s\n" "$MANIFEST_JSON" | jq -r '.[0].Layers[] // empty')
+    [ -z "$LAYERS" ] && usage "$FILE is not a valid docker image archive"
+    echo "Importing image: $NAME"
+    LAST_LAYER=$(printf "%s\n" "$LAYERS" | tail -n 1)
+    for layer in $LAYERS; do
+      tmproot=$(mktemp -d)
+      tar $OPT -xf "$FILE" "$layer" -O | tar -x -C "$tmproot"
+      case "$layer" in
+        */layer.tar) id=${layer%/layer.tar}; id=${id##*/} ;;
+        blobs/sha256/*) id=${layer#blobs/sha256/} ;;
+        *) id=$(printf "%s" "$layer" | sha256sum | cut -f 1 -d " ") ;;
+      esac
+      export MINC_IMPORT_UUID="$id"
+      if [ "$layer" = "$LAST_LAYER" ]; then
+        export MINC_IMPORT_NAME="$NAME"
+      fi
+      "$MINCFARM" import "$tmproot"
+      export MINC_BASE_UUID="$id"
+      rm -rf "$tmproot"
+    done
+    exit 0
+  fi
+
+  NAME=$(tar $OPT -xf "$FILE" repositories -O 2>/dev/null | jq -r "keys[0]") || NAME=
+  IMAGE=$(tar $OPT -xf "$FILE" repositories -O 2>/dev/null | jq -r ".[] | .[]") || IMAGE=
+  if [ -z "$NAME" ] || [ -z "$IMAGE" ]; then
     usage "$FILE is not a docker image"
   fi
   echo "Importing image: $NAME"
 
   IDS=
   ID=$IMAGE
-  while [ "$ID" -a "$ID" != "null" ]; do
+  while [ -n "$ID" ] && [ "$ID" != "null" ]; do
     IDS="$ID $IDS"
-    ID=`tar $OPT -xf $FILE $ID/json -O | jq -r ".parent"`
+    ID=$(tar $OPT -xf "$FILE" "$ID/json" -O | jq -r ".parent")
   done
   for id in $IDS; do
-    tmproot=`mktemp -d`
-    tar $OPT -xf $FILE $id/layer.tar -O | tar -x -C $tmproot
-    export MINC_IMPORT_UUID=$id
-    if [ $id = $IMAGE ]; then
-      export MINC_IMPORT_NAME=$NAME
+    tmproot=$(mktemp -d)
+    tar $OPT -xf "$FILE" "$id/layer.tar" -O | tar -x -C "$tmproot"
+    export MINC_IMPORT_UUID="$id"
+    if [ "$id" = "$IMAGE" ]; then
+      export MINC_IMPORT_NAME="$NAME"
     fi
-    $MINCFARM import $tmproot
-    export MINC_BASE_UUID=$id
-    rm -rf $tmproot
+    "$MINCFARM" import "$tmproot"
+    export MINC_BASE_UUID="$id"
+    rm -rf "$tmproot"
   done
   exit 0
 }
@@ -83,25 +117,29 @@ pull_docker() {
   NAME=${1%%:*}
   USER=${NAME%%/*}
   test -z "$NAME" && usage
-  test -z "$TAG" -o "$TAG" = "$NAME" && TAG=latest
-  test -z "$USER" -o "$USER" = "$NAME" && NAME="library/$NAME"
+  if [ -z "$TAG" ] || [ "$TAG" = "$NAME" ]; then
+    TAG=latest
+  fi
+  if [ -z "$USER" ] || [ "$USER" = "$NAME" ]; then
+    NAME="library/$NAME"
+  fi
   echo "Trying to pull $NAME:$TAG"
-  TMPDIR=`mktemp -d backyard-XXXXXX`
-  $MINCSMGL $NAME $TAG $TMPDIR
+  TMPDIR=$(mktemp -d backyard-XXXXXX)
+  "$MINCSMGL" "$NAME" "$TAG" "$TMPDIR"
   echo "Pulled. Importing image: $NAME"
-  LASTID=`cat $TMPDIR/manifest.json | jq -r .layers[].digest | tail -n 1`
+  LASTID=$(jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | tail -n 1)
   LASTID=${LASTID##*:}
-  cat $TMPDIR/manifest.json | jq -r .layers[].digest | while read d; do
-    tmproot=`mktemp -d $TMPDIR/layer-root-XXXXXX`
+  jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | while read -r d; do
+    tmproot=$(mktemp -d "$TMPDIR/layer-root-XXXXXX")
     ID=${d##*:}
-    tar --force-local -xf $TMPDIR/$d -C $tmproot
-    export MINC_IMPORT_UUID=$ID
-    test "$ID" = "$LASTID" && export MINC_IMPORT_NAME=${NAME##*/}
-    $MINCFARM import $tmproot
-    export MINC_BASE_UUID=$ID
-    rm -rf $tmproot
+    tar --force-local -xf "$TMPDIR/$d" -C "$tmproot"
+    export MINC_IMPORT_UUID="$ID"
+    test "$ID" = "$LASTID" && export MINC_IMPORT_NAME="${NAME##*/}"
+    "$MINCFARM" import "$tmproot"
+    export MINC_BASE_UUID="$ID"
+    rm -rf "$tmproot"
   done
-  rm -rf $TMPDIR
+  rm -rf "$TMPDIR"
   exit 0
 }
 
@@ -116,37 +154,55 @@ test $# -eq 0 && usage
 cmd=$1
 shift 1
 case $cmd in
+  -h|--help)
+  usage
+  ;;
   lc|list|li|images)
-  do_list $cmd $*
+  do_list "$cmd" "$@"
   ;;
   pull)
-  pull_docker $1
+  [ $# -ge 1 ] || usage "Error: pull requires an image tag"
+  pull_docker "$1"
   ;;
   import)
-  test -d $1 || import_docker $1
-  $MINCFARM import $1
+  [ $# -ge 1 ] || usage "Error: import requires a directory or archive"
+  test -d "$1" || import_docker "$1"
+  "$MINCFARM" import "$1"
   ;;
   commit)
-  $MINCFARM commit $1
+  [ $# -ge 1 ] || usage "Error: commit requires a container UUID"
+  "$MINCFARM" commit "$1"
   ;;
   rm|rmi)
-  $MINCFARM $cmd $1
+  [ $# -ge 1 ] || usage "Error: $cmd requires a UUID"
+  "$MINCFARM" "$cmd" "$1"
   ;;
   rename|renamei|tag)
-  test $cmd = "rename" && cmd="dir" || cmd="idir"
+  [ $# -ge 2 ] || usage "No uuid/name was given."
+  if [ "$cmd" = "rename" ]; then
+    cmd="dir"
+  else
+    cmd="idir"
+  fi
   UUID=$1
   NAME=$2
-  test -z "$UUID" -o -z "$NAME" && usage "No uuid/name was given."
-  DIR=`$MINCFARM $cmd $UUID`
+  if [ -z "$UUID" ] || [ -z "$NAME" ]; then
+    usage "No uuid/name was given."
+  fi
+  DIR=$("$MINCFARM" "$cmd" "$UUID") || usage "$UUID is not found."
   if [ -d "$DIR" ]; then
-    $MINCFARM $cmd $NAME > /dev/null && usage "$NAME is already used."
-    test $cmd = "idir" && ( echo "$NAME" > $DIR/name ) || \
-        ( echo "$NAME" > $DIR/utsname)
+    "$MINCFARM" "$cmd" "$NAME" > /dev/null 2>&1 && usage "$NAME is already used."
+    if [ "$cmd" = "idir" ]; then
+      echo "$NAME" > "$DIR/name"
+    else
+      echo "$NAME" > "$DIR/utsname"
+    fi
   else
     usage "$UUID is not found."
   fi
   ;;
   *)
   usage
+  ;;
 esac
 

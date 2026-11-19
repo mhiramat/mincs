@@ -1,52 +1,75 @@
 #!/bin/sh
 # minc-smuggler: Transfer images from Docker Registry server
 
+oci_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    armv7l|arm|armhf|armel) echo arm ;;
+    i[3456]86) echo 386 ;;
+    ppc64le|ppc64el) echo ppc64le ;;
+    riscv64) echo riscv64 ;;
+    s390x) echo s390x ;;
+    loongarch64) echo loongarch64 ;;
+    *) uname -m ;;
+  esac
+}
+
 get_pull_token() { # repository
   curl -f -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$1:pull" | jq -r .token
 }
 
-get_manifest() { # repository tag token
-  curl -f -s -H "Authorization: Bearer $3" \
-	  -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
-	  https://index.docker.io/v2/$1/manifests/$2
+get_manifest() { # repository tag_or_digest token
+  curl -f -s -L -H "Authorization: Bearer $3" \
+	  -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+	  "https://index.docker.io/v2/$1/manifests/$2"
 }
 
 get_config() { # manifest repo token
-  DIGEST_CONFIG=`jq -r .config.digest < $1`
-  MEDIA=`jq -r .config.mediaType < $1`
+  DIGEST_CONFIG=$(jq -r .config.digest < "$1")
+  MEDIA=$(jq -r .config.mediaType < "$1")
   curl -f -# -L -H "Authorization: Bearer $3" \
 	  -H "Accept: $MEDIA" \
-	  https://index.docker.io/v2/$2/blobs/$DIGEST_CONFIG
+	  "https://index.docker.io/v2/$2/blobs/$DIGEST_CONFIG"
 }
 
 pull_layer() { # digest repo token
-  echo Downloading $1
-  curl -f -# -# -OL -H "Authorization: Bearer $3" \
-	  -H "Accept: application/vnd.docker.image.rootfs.diff.tar.gzip" \
-	  https://index.docker.io/v2/$2/blobs/$1
+  echo "Downloading $1"
+  curl -f -# -L -o "$1" -H "Authorization: Bearer $3" \
+	  -H "Accept: application/vnd.oci.image.layer.v1.tar+gzip, application/vnd.docker.image.rootfs.diff.tar.gzip" \
+	  "https://index.docker.io/v2/$2/blobs/$1"
 }
 
 pull_layers() { # manifest repo token
-  jq -r .layers[].digest < $1 | while read d; do pull_layer $d $2 $3 ; done
+  jq -r '.layers[].digest' < "$1" | while read -r d; do pull_layer "$d" "$2" "$3" ; done
 }
 
 set -e
-[ "$MINC_DEBUG" ] && set -x
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
-REPO=$1
-TAG=$2
-DLDIR=$3
-if [ -z "$REPO" -o -z "$TAG" -o ! -d "$3" ]; then
+REPO=${1:-}
+TAG=${2:-}
+DLDIR=${3:-}
+if [ -z "$REPO" ] || [ -z "$TAG" ] || [ ! -d "$DLDIR" ]; then
   echo "Usage: $0 REPOSITORY TAG DLDIR"
   exit 1
 fi
 
-TOKEN=`get_pull_token $REPO`
-cd $DLDIR
+TOKEN=$(get_pull_token "$REPO")
+cd "$DLDIR"
 echo "Downloading manifest.json"
-get_manifest $REPO $TAG $TOKEN > manifest.json
+get_manifest "$REPO" "$TAG" "$TOKEN" > manifest.json
+if jq -e '.manifests != null' < manifest.json >/dev/null 2>&1; then
+  ARCH=$(oci_arch)
+  SUB_DIGEST=$(jq -r --arg arch "$ARCH" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' < manifest.json | head -n 1)
+  if [ -z "$SUB_DIGEST" ] || [ "$SUB_DIGEST" = "null" ]; then
+    echo "Error: No linux/$ARCH manifest found for $REPO:$TAG" 1>&2
+    exit 1
+  fi
+  get_manifest "$REPO" "$SUB_DIGEST" "$TOKEN" > manifest.json
+fi
 echo "Downloading config.json"
-get_config manifest.json $REPO $TOKEN > config.json
-pull_layers manifest.json $REPO $TOKEN
+get_config manifest.json "$REPO" "$TOKEN" > config.json
+pull_layers manifest.json "$REPO" "$TOKEN"
 
 exit 0
