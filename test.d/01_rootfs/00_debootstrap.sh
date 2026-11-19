@@ -3,7 +3,7 @@
 
 ROOTFS=$SHARED_DIR/rootfs
 
-if [ ! -d $ROOTFS ] ; then
-  mkdir -p $ROOTFS
-  $TOP_DIR/samples/scripts/build-debian-rootfs.sh $ROOTFS --deb stretch
+if [ ! -d "$ROOTFS" ] ; then
+  mkdir -p "$ROOTFS"
+  "$TOP_DIR/samples/scripts/build-debian-rootfs.sh" "$ROOTFS" --deb stable
 fi

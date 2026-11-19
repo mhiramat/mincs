@@ -6,6 +6,6 @@ rando(){
 }
 
 NAME=hoge-$(rando)
-NAME2=$(./minc --name $NAME hostname)
+NAME2=$(./minc --name "$NAME" hostname)
 
-test $NAME = $NAME2
+test "$NAME" = "$NAME2"

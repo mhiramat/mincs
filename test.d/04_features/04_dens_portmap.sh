@@ -1,0 +1,24 @@
+#!/bin/sh
+# description: Test minc-dens portmap parser and IP lease management
+
+. ./libexec/minc-dens
+
+# Verify portmap parsing with 1, 2, and 3 colon-separated fields
+test "$(_parse_portmap 8080)" = "8080 8080 tcp"
+test "$(_parse_portmap 8080:80)" = "8080 80 tcp"
+test "$(_parse_portmap 8080:80:tcp)" = "8080 80 tcp"
+test "$(_parse_portmap 5353:53:udp)" = "5353 53 udp"
+
+# Verify IP lease allocation and release
+MINC_LEASE=$(mktemp "$SHARED_DIR/lease-XXXXXX")
+init_minclease
+IP1=$(_get_unused_ipaddr veth0-test1)
+IP2=$(_get_unused_ipaddr veth0-test2)
+test "$IP1" = "192.168.139.2/24"
+test "$IP2" = "192.168.139.3/24"
+
+delmincip veth0-test1
+IP3=$(_get_unused_ipaddr veth0-test3)
+test "$IP3" = "192.168.139.2/24"
+
+rm -f "$MINC_LEASE"

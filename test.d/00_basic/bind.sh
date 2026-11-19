@@ -8,10 +8,10 @@ rando(){
 DIR=$(mktemp -d /tmp/bindtest.XXXXXX)
 
 KEY=$(rando)
-echo $KEY > $DIR/hello
+echo "$KEY" > "$DIR/hello"
 
-KEY2=$(./minc --bind $DIR:/bindtest cat /bindtest/hello)
+KEY2=$(./minc --bind "$DIR:/bindtest" cat /bindtest/hello)
 
-test $KEY -eq $KEY2
+test "$KEY" -eq "$KEY2"
 
-rm -rf $DIR
+rm -rf "$DIR"

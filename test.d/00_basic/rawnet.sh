@@ -1,6 +1,6 @@
 #!/bin/sh
 # description: Test raw netns
 
-LN=$(./minc --net raw ip link | grep '^[0-9]*:' | wc -l)
+LN=$(./minc --net raw ip link | grep -c '^[0-9]*:')
 
-test $LN -eq 1
+test "$LN" -eq 1
