@@ -6,12 +6,12 @@
 set -e
 
 abspath() {
-  (cd $1; pwd)
+  (cd "$1" && pwd)
 }
 
 # Workspaces
-TOPDIR=`dirname $0`
-TOPDIR=`abspath $TOPDIR`
+TOPDIR=$(dirname "$0")
+TOPDIR=$(abspath "$TOPDIR")
 WORKDIR=$TOPDIR/work
 DLDIR=$TOPDIR/download
 LIBEXEC=$TOPDIR/libexec
@@ -21,10 +21,10 @@ DESTDIR=$LIBEXEC/ermine
 get_latest_kernel_url() {
   case "$LINUX_BRANCH" in
     longterm)
-    curl -s -L http://www.kernel.org/ | grep -m 1 -A 3 'longterm:' | tail -n 1 | cut -d\" -f 2
+    curl -s -L https://www.kernel.org/ | grep -m 1 -A 3 'longterm:' | tail -n 1 | cut -d\" -f 2
     ;;
     stable|master)
-    curl -s -L http://www.kernel.org/ | grep -m 1 -A 1 'id="latest_link"' | tail -n 1 | cut -d\" -f 2
+    curl -s -L https://www.kernel.org/ | grep -m 1 -A 1 'id="latest_link"' | tail -n 1 | cut -d\" -f 2
     ;;
     *)
     echo "Error: $LINUX_BRANCH is not supported to download"
@@ -35,32 +35,24 @@ get_latest_kernel_url() {
 
 # Download sources
 LINUX_URL=""
-BUSYBOX_URL=git://git.busybox.net/busybox.git
+BUSYBOX_URL=https://git.busybox.net/busybox.git
 LIBCAP_URL=https://github.com/mhiramat/libcap/archive/capsh-exec-v1.zip
 UM_LINUX_URL=https://github.com/mhiramat/linux/archive/um-quiet.zip
-IPTABLES_URL=http://www.netfilter.org/projects/iptables/files/iptables-1.6.1.tar.bz2
-IPROUTE2_URL=https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-4.9.0.tar.xz
+IPTABLES_URL=https://www.netfilter.org/projects/iptables/files/iptables-1.8.10.tar.xz
+IPROUTE2_URL=https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-6.1.0.tar.xz
 
 # Cross tools
-GCC_arm64_URL=https://developer.arm.com/-/media/Files/downloads/gnu-a/8.2-2019.01/gcc-arm-8.2-2019.01-x86_64-aarch64-linux-gnu.tar.xz
-#GCC_arm64_URL=https://developer.arm.com/-/media/Files/downloads/gnu-a/10.3-2021.07/binrel/gcc-arm-10.3-2021.07-x86_64-aarch64-none-linux-gnu.tar.xz
 CROSS_COMPILE_arm64=aarch64-linux-gnu-
-#GCC_arm_URL=https://developer.arm.com/-/media/Files/downloads/gnu-a/10.3-2021.07/binrel/gcc-arm-10.3-2021.07-x86_64-arm-none-eabi.tar.xz
-GCC_arm_URL=arm-linux-gnueabi-
 CROSS_COMPILE_arm=arm-linux-gnueabi-
-#GCC_arm_URL=https://download.01.org/0day-ci/cross-package/gcc-11.2.0-nolibc/x86_64-gcc-11.2.0-nolibc_arm-linux-gnueabi.tar.xz
-GCC_ppc64le_URL=arm-linux-gnueabi-
 CROSS_COMPILE_ppc64le=powerpc64le-linux-gnu-
-GCC_riscv_URL=riscv64-linux-gnu-
 CROSS_COMPILE_riscv=riscv64-linux-gnu-
 GCC_loongarch_URL=https://github.com/loongson/build-tools/releases/download/2022.08.11/loongarch64-clfs-5.1-cross-tools-gcc-glibc.tar.xz
 CROSS_COMPILE_loongarch=loongarch64-unknown-linux-gnu-
-GCC_s390x_URL=s390x-linux-gnu-
 CROSS_COMPILE_s390x=s390x-linux-gnu-
 
 # Build params
-JOBS=`nproc`
-JOBS=`expr $JOBS \* 2`
+JOBS=$(nproc)
+JOBS=$((JOBS * 2))
 BUILD_MOD=no
 BUILD_NET=no
 INCREMENTAL=no
@@ -88,28 +80,28 @@ user_post_install_module() { #
 }
 
 cleanup_workdir() {
-  rm -rf $WORKDIR
+  rm -rf "$WORKDIR"
 }
 cleanup_dldir() {
-  rm -rf $DLDIR
+  rm -rf "$DLDIR"
 }
 cleanup_destdir() {
-  rm -rf $DESTDIR
+  rm -rf "$DESTDIR"
 }
 
 prepare_workspaces() {
-  mkdir -p $DLDIR
-  mkdir -p $WORKDIR
-  mkdir -p $DESTDIR
+  mkdir -p "$DLDIR"
+  mkdir -p "$WORKDIR"
+  mkdir -p "$DESTDIR"
 }
 
 extract_source() { # file todir
  echo "Extracting $1"
  case $1 in
  *.tar*|*tgz)
-   tar -xf $1 -C $2 --no-same-owner ;;
+   tar -xf "$1" -C "$2" --no-same-owner ;;
  *.zip)
-   unzip -q -d $2 $1 ;;
+   unzip -q -d "$2" "$1" ;;
  *)
    echo "$1 is not supported archive format."
    exit 1 ;;
@@ -117,36 +109,37 @@ extract_source() { # file todir
 }
 
 download_source() { # url todir
-  (cd $DLDIR
+  (cd "$DLDIR"
   target=${1##*/}
-  if [ ! -f $target ]; then
+  if [ ! -f "$target" ]; then
     echo "Downloading $1"
-    wget -c $1
+    wget -c "$1"
   fi
-  if [ ! -d $2 ]; then
-    mkdir -p $2
-    extract_source $target $2
+  if [ ! -d "$2" ]; then
+    mkdir -p "$2"
+    extract_source "$target" "$2"
   fi
   )
 }
 
 git_source() { # url todir [branch]
-  if [ ! -d $2 ]; then
-    mkdir $2
-    OPT= ; [ "$3" ] && OPT="-b $3"
-    (cd $2; git clone --depth=1 $OPT $1 )
+  if [ ! -d "$2" ]; then
+    mkdir "$2"
+    OPT= ; [ -n "${3:-}" ] && OPT="-b $3"
+    # shellcheck disable=SC2086
+    (cd "$2" && git clone --depth=1 $OPT "$1" )
   fi
 }
 
 file_source() { # url todir
   path=${1#*/}
-  if [ ! -d $2 ]; then
-    mkdir -p $2
-    if [ -f $path ]; then
-      extract_source $path $2
-    elif [ -d $path ]; then
+  if [ ! -d "$2" ]; then
+    mkdir -p "$2"
+    if [ -f "$path" ]; then
+      extract_source "$path" "$2"
+    elif [ -d "$path" ]; then
       echo "Link $path"
-      ln -s $path $2/
+      ln -s "$path" "$2/"
     else
       echo "Error: File not found: $path" && exit 1
     fi
@@ -156,60 +149,61 @@ file_source() { # url todir
 setup_source() { # url todir [branch]
   scheme=${1%%:/*}
   ext=${1##*.}
-  [ $ext = "git" ] && scheme=git
+  [ "$ext" = "git" ] && scheme=git
   case $scheme in
   http|https|ftp)
-    download_source $1 $2
+    download_source "$1" "$2"
     ;;
   git)
-    git_source $1 $2 $3
+    git_source "$1" "$2" "${3:-}"
     ;;
   file)
-    file_source $1 $2
+    file_source "$1" "$2"
     ;;
   esac
 }
 
 kconfig_set() { # entry value
-  sed -i "/.*CONFIG_${1}[= ].*/d" $OUTDIR/.config
-  echo "CONFIG_${1}=${2}" >> $OUTDIR/.config
+  sed -i "/.*CONFIG_${1}[= ].*/d" "$OUTDIR/.config"
+  echo "CONFIG_${1}=${2}" >> "$OUTDIR/.config"
 }
 
 kconfig_string() { # entry string
-  kconfig_set $1 \"$2\"
+  kconfig_set "$1" "\"$2\""
 }
 
 kconfigs_y() { # entries
   while [ $# -ne 0 ]; do
-    kconfig_set ${1} y
+    kconfig_set "${1}" y
     shift 1
   done
 }
 
 kconfigs_n() { # entries
   while [ $# -ne 0 ]; do
-    kconfig_set ${1} n
+    kconfig_set "${1}" n
     shift 1
   done
 }
 
 kconfigs_m() { # entries
   while [ $# -ne 0 ]; do
-    kconfig_set ${1} m
+    kconfig_set "${1}" m
     shift 1
   done
 }
 
 merge_config() { # configfile
-  cat $1 | while read cfg; do
+  while read -r cfg; do
     _cfg=${cfg#CONFIG_}
-    kconfig_set ${_cfg%%=*} ${_cfg#*=}
-  done
+    kconfig_set "${_cfg%%=*}" "${_cfg#*=}"
+  done < "$1"
 }
 
 configure_kernel() { # outdir
-  make defconfig O=$1 $LLVM_OPT
-  user_configure_kernel $1
+  # shellcheck disable=SC2086
+  make defconfig O="$1" $LLVM_OPT
+  user_configure_kernel "$1"
   kconfig_string DEFAULT_HOSTNAME "ermine"
   # fundamental features
   kconfigs_y NET NET_CORE NETDEVICES TTY INET IP_PNP IP_PNP_DHCP BINFMT_ELF
@@ -237,7 +231,7 @@ configure_kernel() { # outdir
       NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_STATE
   fi
 
-  if [ $ARCH = um ]; then
+  if [ "$ARCH" = um ]; then
     # config user mode linux configs
     kconfigs_y HOSTFS UML_NET UML_NET_TUNTAP PTY_CHAN NULL_CHAN TTY_CHAN \
 	    BINFMT_MISC BLOCK BLK_DEV BLK_DEV_INITRD
@@ -250,46 +244,51 @@ configure_kernel() { # outdir
       NETWORK_FILESYSTEMS NET_9P NET_9P_VIRTIO 9P_FS 9P_FS_POSIX_ACL \
       PCI_HOST_GENERIC PCI_HOST_GENERIC HW_RANDOM_VIRTIO
   fi
-  if [ $ARCH = arm -o $ARCH = arm64 ]; then
+  if [ "$ARCH" = arm ] || [ "$ARCH" = arm64 ]; then
     kconfigs_y ARM_AMBA SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
 	    RTC_DRV_PL031 RTC_HCTOSYS
-  elif [ $ARCH = x86_64 -o $ARCH = i386 ]; then
+  elif [ "$ARCH" = x86_64 ] || [ "$ARCH" = i386 ]; then
     kconfigs_y SERIAL_8250 SERIAL_8250_CONSOLE
   fi
-  make olddefconfig O=$1 $LLVM_OPT
+  # shellcheck disable=SC2086
+  make olddefconfig O="$1" $LLVM_OPT
 }
 
 force_configure_kernel() { # outdir
-  mkdir -p $1
+  mkdir -p "$1"
   echo "Use $FORCE_KCONFIG as kconfig forcibly"
   if [ "$BUILD_MOD" = no ]; then
-    cat $FORCE_KCONFIG | sed s/=m$/=n/ > $1/.config
+    sed s/=m$/=n/ < "$FORCE_KCONFIG" > "$1/.config"
   else
-    cat $FORCE_KCONFIG > $1/.config
+    cat "$FORCE_KCONFIG" > "$1/.config"
   fi
-  make olddefconfig O=$1 $LLVM_OPT
+  # shellcheck disable=SC2086
+  make olddefconfig O="$1" $LLVM_OPT
 }
 
 make_cmd() {
-  if [ $CHECK_WARN = yes ]; then
-    make $* W=1
+  if [ "$CHECK_WARN" = yes ]; then
+    make "$@" W=1
   else
-    make $*
-  fi 
+    make "$@"
+  fi
 }
 
 build_kernel() { # workdir rebuild
   VMLINUZ=$DESTDIR/vmlinuz.$ARCH
-  export OUTDIR=$1/build-${ARCH}/
-  export KBUILD_DIR=$OUTDIR
-  export KERNEL_DIR=$1/linux*/
-  [ -f $VMLINUZ -a "$2" -eq 0 ] && return 0
-  [ "$2" -ne 0 -a "$INCREMENTAL" = "no" ] && rm -rf $OUTDIR
-  (cd $1/linux*/
-  if [ -f "$FORCE_KCONFIG" ]; then
-    force_configure_kernel $OUTDIR
+  export OUTDIR="$1/build-${ARCH}/"
+  export KBUILD_DIR="$OUTDIR"
+  for kdir in "$1"/linux*/; do
+    export KERNEL_DIR="$kdir"
+    break
+  done
+  [ -f "$VMLINUZ" ] && [ "$2" -eq 0 ] && return 0
+  [ "$2" -ne 0 ] && [ "$INCREMENTAL" = "no" ] && rm -rf "$OUTDIR"
+  (cd "$KERNEL_DIR"
+  if [ -n "$FORCE_KCONFIG" ] && [ -f "$FORCE_KCONFIG" ]; then
+    force_configure_kernel "$OUTDIR"
   else
-    configure_kernel $OUTDIR
+    configure_kernel "$OUTDIR"
   fi
   if [ "$BUILD_MOD" = no ]; then
     MOD_OPT=""
@@ -299,57 +298,66 @@ build_kernel() { # workdir rebuild
 
   case $ARCH in
     x86_64|i386)
-    make_cmd bzImage $MOD_OPT -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/x86/boot/bzImage $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd bzImage $MOD_OPT -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/x86/boot/bzImage" "$VMLINUZ"
     ;;
     arm)
-    make_cmd zImage $MOD_OPT -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/arm/boot/zImage $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd zImage $MOD_OPT -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/arm/boot/zImage" "$VMLINUZ"
     ;;
     arm64)
-    make_cmd Image.gz $MOD_OPT -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/arm64/boot/Image.gz $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd Image.gz $MOD_OPT -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/arm64/boot/Image.gz" "$VMLINUZ"
     ;;
     um)
-    make_cmd vmlinux $MOD_OPT -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/vmlinux $VMLINUZ
-    strip $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd vmlinux $MOD_OPT -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/vmlinux" "$VMLINUZ"
+    strip "$VMLINUZ"
     ;;
     powerpc)
-    make_cmd all -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/powerpc/boot/zImage.pseries $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd all -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/powerpc/boot/zImage.pseries" "$VMLINUZ"
     ;;
     riscv)
-    make_cmd all -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/riscv/boot/Image $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd all -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/riscv/boot/Image" "$VMLINUZ"
     ;;
     loongarch)
-    make_cmd all -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/loongarch/boot/vmlinuz $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd all -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/loongarch/boot/vmlinuz" "$VMLINUZ"
     ;;
     s390)
-    make_cmd all -j $JOBS O=$OUTDIR $LLVM_OPT
-    cp -f $OUTDIR/arch/s390/boot/bzImage $VMLINUZ
+    # shellcheck disable=SC2086
+    make_cmd all -j "$JOBS" O="$OUTDIR" $LLVM_OPT
+    cp -f "$OUTDIR/arch/s390/boot/bzImage" "$VMLINUZ"
     ;;
   esac
-  user_post_build_kernel $OUTDIR $LLVM_OPT
+  # shellcheck disable=SC2086
+  user_post_build_kernel "$OUTDIR" $LLVM_OPT
   )
 }
 
 build_module() { # workdir rootfsdir
-  export OUTDIR=$1/build-${ARCH}/
-  mkdir -p $2/lib/modules
-  rm -rf $2/lib/modules/*
-  (cd $1/linux*/
-  INSTALL_MOD_PATH=$2 make modules_install -j $JOBS O=$OUTDIR
-  user_post_build_module $OUTDIR $2
+  export OUTDIR="$1/build-${ARCH}/"
+  mkdir -p "$2/lib/modules"
+  rm -rf "${2:?}/lib/modules/"*
+  (cd "$1"/linux*/
+  INSTALL_MOD_PATH=$2 make modules_install -j "$JOBS" O="$OUTDIR"
+  user_post_build_module "$OUTDIR" "$2"
   )
 }
 
 build_busybox() { # workdir rootfsdir
-  [ -d $2 ] && return 0
-  (cd $1/busybox*/
-  OUTDIR=`pwd`
+  [ -d "$2" ] && return 0
+  (cd "$1"/busybox*/
+  OUTDIR=$(pwd)
   make defconfig
   user_configure_busybox
   kconfigs_y STATIC
@@ -365,15 +373,15 @@ build_busybox() { # workdir rootfsdir
     kconfig_string EXTRA_CFLAGS "-m32"
     kconfig_string EXTRA_LDFLAGS "-m32"
   fi
-  make busybox -j $JOBS
+  make busybox -j "$JOBS"
   make install
-  cp -R _install $2
+  cp -R _install "$2"
   )
 }
 
 build_libcap() { # workdir rootfsdir
-  [ -f $2/usr/sbin/capsh ] && return 0
-  (cd $1/libcap*/
+  [ -f "$2/usr/sbin/capsh" ] && return 0
+  (cd "$1"/libcap*/
   make clean
   CC=${CROSS_COMPILE}gcc
   # This might be x86-64 host only
@@ -381,52 +389,52 @@ build_libcap() { # workdir rootfsdir
     CC="$CC -m32"
   fi
   make DYNAMIC=no BUILD_CC=gcc CC="${CC}" BUILD_GPERF=no
-  mkdir -p $2/usr/sbin/
-  cp progs/capsh $2/usr/sbin/
-  ${CROSS_COMPILE}strip $2/usr/sbin/capsh
+  mkdir -p "$2/usr/sbin/"
+  cp progs/capsh "$2/usr/sbin/"
+  "${CROSS_COMPILE}strip" "$2/usr/sbin/capsh"
   )
 }
 
 build_iptables() { # workdir rootfsdir
-  [ -f $2/sbin/iptables ] && return 0
-  (cd $1/iptables*/
+  [ -f "$2/sbin/iptables" ] && return 0
+  (cd "$1"/iptables*/
   [ -f Makefile ] && make clean ||:
   ./configure --disable-nftables --disable-ipv6 --disable-devel \
     --disable-shared --enable-static --without-pic \
-    --with-kernel=$KERNEL_DIR --with-kbuild=$KBUILD_DIR \
-    --target=${CROSS_COMPILE%*-} --host=${CROSS_COMPILE%*-} --prefix=/
+    --with-kernel="$KERNEL_DIR" --with-kbuild="$KBUILD_DIR" \
+    --target="${CROSS_COMPILE%*-}" --host="${CROSS_COMPILE%*-}" --prefix=/
   make CFLAGS="-static" LDFLAGS="-all-static"
-  make install-strip DESTDIR=$2
+  make install-strip DESTDIR="$2"
   )
 }
 
 build_iproute2() { # workdir rootfsdir
-  [ -L $2/sbin/ip ] && rm $2/sbin/ip
-  [ -f $2/sbin/ip ] && return 0
-  (cd $1/iproute2*/
+  [ -L "$2/sbin/ip" ] && rm "$2/sbin/ip"
+  [ -f "$2/sbin/ip" ] && return 0
+  (cd "$1"/iproute2*/
   make clean
-  rm -f */static-syms.o */static-syms.h
-  export CC=${CROSS_COMPILE}gcc
-  export AR=${CROSS_COMPILE}ar
+  rm -f ./*/static-syms.o ./*/static-syms.h
+  export CC="${CROSS_COMPILE}gcc"
+  export AR="${CROSS_COMPILE}ar"
   ./configure
   export CFLAGS="-static"
   export LDFLAGS="-static"
-  make LIBDIR=$GCCLIBDIR SHARED_LIBS=n TC_CONFIG_ELF=n HAVE_SELINUX=n HAVE_LATEX=n HAVE_BERKELEY_DB=n -j $JOBS
+  make LIBDIR="$GCCLIBDIR" SHARED_LIBS=n TC_CONFIG_ELF=n HAVE_SELINUX=n HAVE_LATEX=n HAVE_BERKELEY_DB=n -j "$JOBS"
   set -xv
-  cp -f ip/ip $2/sbin/ip
-  ${CROSS_COMPILE}strip $2/sbin/ip
+  cp -f ip/ip "$2/sbin/ip"
+  "${CROSS_COMPILE}strip" "$2/sbin/ip"
   )
 }
 
 install_mincs() { # rootfsdir
-  (cd $TOPDIR
+  (cd "$TOPDIR"
   PREFIX=$1/usr/ LIBEXEC=/usr/libexec ./install.sh
-  rm -rf $1/usr/libexec/ermine
+  rm -rf "$1/usr/libexec/ermine"
   )
 }
 
 setup_rootfs() { # rootfsdir
-  (cd $1
+  (cd "$1"
   mkdir -p dev sys proc mnt tmp etc var/run
   chmod 1777 tmp
 
@@ -471,7 +479,7 @@ mount_host() {
   else
     mount -t 9p -o trans=virtio,version=9p2000.L,posixacl,cache=none minc /mnt
   fi
-  return $?
+  return \$?
 }
 
 run_minc() {
@@ -512,22 +520,29 @@ EOF
 }
 
 pack_initramfs() { # rootfsdir
-  (cd $1
-   find . | cpio -H newc -o | gzip > $DESTDIR/initramfs.$ARCH
+  (cd "$1"
+   find . | cpio -H newc -o | gzip > "$DESTDIR/initramfs.$ARCH"
   )
 }
 
 # Include prepare_arch and minc_moult
-. $LIBEXEC/minc-moult
+# shellcheck disable=SC1091
+. "$LIBEXEC/minc-moult"
+
+TRAPCMD=
+cleanup_breeder() {
+  [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+}
+trap cleanup_breeder EXIT
 
 enable_network() {
-  . $LIBEXEC/minc-dens
+  # shellcheck disable=SC1091
+  . "$LIBEXEC/minc-dens"
   mkmincbr
   :;: 'Setup ip addr for ermine kernel';:
   export MINC_NETNSIF="tap-minc$$"
   TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
-  trap "$TRAPCMD" EXIT
-  setmincip $MINC_NETNSIF
+  setmincip "$MINC_NETNSIF"
   MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::eth0::8.8.8.8:"
 }
 
@@ -543,7 +558,7 @@ test_run() {
     shift 2
     ;;
     --work)
-    WORKDIR=`abspath $2`
+    WORKDIR=$(abspath "$2")
     shift 2
     ;;
     --net)
@@ -561,25 +576,26 @@ test_run() {
 
   prepare_arch "$ARCH" # to get QEMU_TTY
 
-  QEMU_OPT="$@"	# minc_moult calls prepare_arch to setup QEMU_OPT again.
-  (minc_moult "$ARCH" $WORKDIR \
-	  "ro console=${QEMU_TTY} ${MINC_KERNEL_OPT} ${OPT_CMDLINE}")
+  # shellcheck disable=SC2034
+  QEMU_OPT="$*"	# minc_moult calls prepare_arch to setup QEMU_OPT again.
+  (minc_moult "$ARCH" "$WORKDIR" \
+	  "ro console=${QEMU_TTY} ${MINC_KERNEL_OPT:-} ${OPT_CMDLINE:-}")
   setterm --linewrap on
 }
 
 run_selfbuild() {
-  if [ -d "$1" ]; then
+  if [ -n "${1:-}" ] && [ -d "$1" ]; then
     echo "Use $1 as a new world"
     NEWDIR=$1
     shift 1
   else
     echo "Making a new world: it may take a while"
-    mkdir -p $WORKDIR/debian
-    sudo debootstrap --include=wget,build-essential,git,gawk,cpio,bc,unzip jessie\
-         $WORKDIR/debian
+    mkdir -p "$WORKDIR/debian"
+    sudo debootstrap --include=wget,build-essential,git,gawk,cpio,bc,unzip stable \
+         "$WORKDIR/debian"
     NEWDIR=$WORKDIR/debian
   fi
-  ${TOPDIR}/minc --nopriv $NEWDIR -b ${TOPDIR}:/opt /opt/ermine-breeder build $@
+  "${TOPDIR}/minc" --nopriv "$NEWDIR" -b "${TOPDIR}:/opt" /opt/ermine-breeder build "$@"
 }
 
 usage() {
@@ -622,7 +638,7 @@ EOF
   ;;
   selfbuild)
   shift 1
-  run_selfbuild $*
+  run_selfbuild "$@"
   exit 0
   ;;
   testrun)
@@ -665,26 +681,34 @@ case $1 in
   ;;
   *)
   usage
+  ;;
 esac
 shift 1
 done
 
 
-if [ "$ARCH" = all ]; then
-  [ "$CONFIG" ] && CONFOPT=`echo "$CONFIG" | xargs echo " --config " `
-  $0 --arch x86_64 $CONFOPT
-  $0 --arch arm $CONFOPT
-  $0 --arch arm64 $CONFOPT
-  $0 --arch um $CONFOPT
+if [ "${ARCH:-}" = all ]; then
+  CONFOPT=
+  [ -n "$CONFIG" ] && CONFOPT=$(printf "%s\n" "$CONFIG" | xargs echo " --config ")
+  # shellcheck disable=SC2086
+  "$0" --arch x86_64 $CONFOPT
+  # shellcheck disable=SC2086
+  "$0" --arch arm $CONFOPT
+  # shellcheck disable=SC2086
+  "$0" --arch arm64 $CONFOPT
+  # shellcheck disable=SC2086
+  "$0" --arch um $CONFOPT
   exit $?
 fi
 
 # User config
 if [ -z "$CONFIG" ]; then
-  [ -f $TOPDIR/ermine.config ] && . $TOPDIR/ermine.config
+  # shellcheck disable=SC1091
+  [ -f "$TOPDIR/ermine.config" ] && . "$TOPDIR/ermine.config"
 else
   for conf in $CONFIG; do
-    . $conf
+    # shellcheck disable=SC1090
+    . "$conf"
   done
 fi
 
@@ -695,12 +719,12 @@ IPTABLESDIR=$WORKDIR/iptables
 IPROUTE2DIR=$WORKDIR/iproute2
 ROOTFSDIR=$WORKDIR/rootfs
 
-prepare_arch $ARCH
+prepare_arch "${ARCH:-}"
 export ARCH
 case "$ARCH" in
   x86_64)
   export CROSS_COMPILE=
-  if [ $HOSTARCH != $ARCH ]; then
+  if [ "$HOSTARCH" != "$ARCH" ]; then
     echo "Sorry, $ARCH does not support cross build."
     exit 1
   fi
@@ -711,7 +735,7 @@ case "$ARCH" in
   ;;
   arm)
   export CROSS_COMPILE=$CROSS_COMPILE_arm
-  GCC_URL= #$GCC_arm_URL
+  GCC_URL=
   ;;
   arm64)
   export CROSS_COMPILE=$CROSS_COMPILE_arm64
@@ -729,20 +753,24 @@ case "$ARCH" in
   export CROSS_COMPILE=$CROSS_COMPILE_loongarch
   GCC_URL=$GCC_loongarch_URL
   ;;
+  s390|s390x)
+  export CROSS_COMPILE=$CROSS_COMPILE_s390x
+  GCC_URL=
+  ;;
 esac
 
 prepare_workspaces
 
-if [ $HOSTARCH != $ARCH ]; then
+if [ "$HOSTARCH" != "$ARCH" ]; then
   ROOTFSDIR=$WORKDIR/rootfs-$ARCH
 fi
 
-if [ -n "$GCC_URL" ]; then
+if [ -n "${GCC_URL:-}" ]; then
   GCCDIR=$WORKDIR/gcc-$ARCH
-  setup_source $GCC_URL $GCCDIR
-  GCCBINDIR=`ls -d $GCCDIR/*/bin` || GCCBINDIR=`ls -d $GCCDIR/*/*/bin`
+  setup_source "$GCC_URL" "$GCCDIR"
+  GCCBINDIR=$(ls -d "$GCCDIR"/*/bin) || GCCBINDIR=$(ls -d "$GCCDIR"/*/*/bin)
   export GCCLIBDIR="${GCCBINDIR%/bin}/${CROSS_COMPILE%-}/libc/usr/lib"
-  export PATH="$PATH:"$GCCBINDIR
+  export PATH="$PATH:$GCCBINDIR"
 else
   export GCCLIBDIR="/usr/lib"
 fi
@@ -753,45 +781,45 @@ if [ "$ARCH" = "um" ]; then
   echo "Note: LINUX_URL is replaced by $UM_LINUX_URL, since um-quiet series is not merged yet."
 elif [ -z "$LINUX_URL" ]; then
   # Setup the latest kernel url here to avoid accessing kernel.org for testrun
-  LINUX_URL=`get_latest_kernel_url`
+  LINUX_URL=$(get_latest_kernel_url)
 fi
-setup_source $LINUX_URL $LINUXDIR $LINUX_BRANCH
-setup_source $BUSYBOX_URL $BUSYBOXDIR
-setup_source $LIBCAP_URL $LIBCAPDIR
+setup_source "$LINUX_URL" "$LINUXDIR" "$LINUX_BRANCH"
+setup_source "$BUSYBOX_URL" "$BUSYBOXDIR"
+setup_source "$LIBCAP_URL" "$LIBCAPDIR"
 if [ "$BUILD_NET" = yes ] ; then
-  setup_source $IPTABLES_URL $IPTABLESDIR
-  setup_source $IPROUTE2_URL $IPROUTE2DIR
+  setup_source "$IPTABLES_URL" "$IPTABLESDIR"
+  setup_source "$IPROUTE2_URL" "$IPROUTE2DIR"
 fi
 
 echo "Kernel build"
-build_kernel $LINUXDIR $REBUILD_KERNEL
+build_kernel "$LINUXDIR" "$REBUILD_KERNEL"
 
 echo "busybox build"
-build_busybox $BUSYBOXDIR $ROOTFSDIR
+build_busybox "$BUSYBOXDIR" "$ROOTFSDIR"
 
 echo "libcap build"
-build_libcap $LIBCAPDIR $ROOTFSDIR
+build_libcap "$LIBCAPDIR" "$ROOTFSDIR"
 
 if [ "$BUILD_NET" = "yes" ]; then
-  build_iptables $IPTABLESDIR $ROOTFSDIR
-  build_iproute2 $IPROUTE2DIR $ROOTFSDIR
+  build_iptables "$IPTABLESDIR" "$ROOTFSDIR"
+  build_iproute2 "$IPROUTE2DIR" "$ROOTFSDIR"
 fi
 
 if [ "$BUILD_MOD" = "yes" ]; then
   echo "kernel module install"
-  build_module $LINUXDIR $ROOTFSDIR
+  build_module "$LINUXDIR" "$ROOTFSDIR"
 fi
 
 echo "install MINCS"
-install_mincs $ROOTFSDIR
+install_mincs "$ROOTFSDIR"
 
 echo "setup rootfs"
-setup_rootfs $ROOTFSDIR
+setup_rootfs "$ROOTFSDIR"
 
 echo "pack initramfs"
-pack_initramfs $ROOTFSDIR
+pack_initramfs "$ROOTFSDIR"
 
-ls -sh $DESTDIR
+ls -sh "$DESTDIR"
 echo "Done"
 
 exit 0
