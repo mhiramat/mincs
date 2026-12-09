@@ -14,7 +14,11 @@ usage() { # [error messages]
   echo "    lc or list          List containers"
   echo "    li or images        List images"
   echo "    rm UUID             Remove specified container"
-  echo "    rmi UUID            Remove specified image"
+  echo "    rmi [-f] UUID       Remove specified image (-f forces removal of dependents)"
+  echo "    exec UUID [CMD...]  Execute a command inside a running container (via nsenter)"
+  echo "    stop UUID           Gracefully stop a running container (SIGTERM -> SIGKILL)"
+  echo "    kill UUID [SIG]     Send a signal to a running container (default: KILL)"
+  echo "    logs [-f] [--debug] UUID  Show container stdout/stderr log (-f to follow)"
   echo "    pull [USER/]NAME[:TAG] Import a docker image from Dockerhub"
   echo "    import DIR|IMAGE    Import DIR or Docker IMAGE as an image"
   echo "    commit UUID         Commit specified container to image"
@@ -159,6 +163,115 @@ pull_docker() {
 }
 
 
+# Enter a running container's namespaces using nsenter(1).
+do_exec() { # UUID [CMD [ARGS...]]
+  [ $# -ge 1 ] || usage "Error: exec requires a container UUID or name"
+  _target=$1
+  shift 1
+  _dir=$("$MINCFARM" dir "$_target") || usage "Error: container $_target not found"
+  if [ ! -s "$_dir/pid" ]; then
+    echo "Error: container $_target is not running (no pid file)" 1>&2
+    exit 1
+  fi
+  _pid=$(cat "$_dir/pid")
+  if ! kill -0 "$_pid" 2>/dev/null; then
+    echo "Error: container $_target (pid $_pid) is not running" 1>&2
+    exit 1
+  fi
+  command -v nsenter > /dev/null 2>&1 || { echo "Error: nsenter command not found" 1>&2; exit 1; }
+  if [ $# -eq 0 ]; then
+    set -- /bin/sh
+  fi
+  # "-a" enters all namespaces (mount, UTS, IPC, net, PID, user, cgroup) of the
+  # target container process. Rootless mode preserves credentials when entering
+  # the container's user namespace.
+  if [ "$(id -u)" -ne 0 ]; then
+    exec nsenter -t "$_pid" -a --preserve-credentials -- "$@"
+  else
+    exec nsenter -t "$_pid" -a -- "$@"
+  fi
+}
+
+# Send a signal to a running container, using Cgroup v2 cgroup.kill (Linux 5.14+)
+# for reliable whole-container termination on SIGKILL when available.
+do_kill() { # UUID [SIG]
+  [ $# -ge 1 ] || usage "Error: kill requires a container UUID or name"
+  _target=$1
+  _sig=${2:-KILL}
+  _dir=$("$MINCFARM" dir "$_target") || usage "Error: container $_target not found"
+  if [ "$_sig" = "KILL" ] || [ "$_sig" = "SIGKILL" ] || [ "$_sig" = "9" ]; then
+    if [ -s "$_dir/cgroup" ]; then
+      _cg=$(cat "$_dir/cgroup")
+      if [ -w "$_cg/cgroup.kill" ]; then
+        echo 1 > "$_cg/cgroup.kill"
+        return 0
+      fi
+    fi
+  fi
+  if [ ! -s "$_dir/pid" ]; then
+    echo "Error: container $_target is not running" 1>&2
+    exit 1
+  fi
+  _pid=$(cat "$_dir/pid")
+  kill "-$_sig" "$_pid"
+}
+
+# Gracefully stop a running container (SIGTERM, wait up to 5s, then SIGKILL).
+do_stop() { # UUID
+  [ $# -ge 1 ] || usage "Error: stop requires a container UUID or name"
+  _target=$1
+  _dir=$("$MINCFARM" dir "$_target") || usage "Error: container $_target not found"
+  if [ ! -s "$_dir/pid" ]; then
+    echo "Error: container $_target is not running" 1>&2
+    exit 1
+  fi
+  _pid=$(cat "$_dir/pid")
+  if ! kill -0 "$_pid" 2>/dev/null; then
+    return 0
+  fi
+  kill -TERM "$_pid" 2>/dev/null ||:
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    kill -0 "$_pid" 2>/dev/null || return 0
+    sleep 0.5 2>/dev/null || sleep 1
+    _i=$((_i + 1))
+  done
+  do_kill "$_target" KILL
+}
+
+# Display (or follow with -f) a background container's log output.
+do_logs() { # [-f] [--debug] UUID
+  _follow=0
+  _logname=log
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      -f|--follow)
+        _follow=1
+        shift 1
+        ;;
+      --debug)
+        _logname=debug
+        shift 1
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  [ $# -ge 1 ] || usage "Error: logs requires a container UUID or name"
+  _dir=$("$MINCFARM" dir "$1") || usage "Error: container $1 not found"
+  _logfile="$_dir/$_logname"
+  if [ ! -f "$_logfile" ]; then
+    echo "Error: no $_logname file found for container $1" 1>&2
+    exit 1
+  fi
+  if [ "$_follow" -eq 1 ]; then
+    tail -f "$_logfile"
+  else
+    cat "$_logfile"
+  fi
+}
+
 [ $# -eq 0 ] && usage
 if [ "$1" = "--debug" ] ; then
   export MINC_DEBUG=1
@@ -190,7 +303,19 @@ case $cmd in
     ;;
   rm|rmi)
     [ $# -ge 1 ] || usage "Error: $cmd requires a UUID"
-    "$MINCFARM" "$cmd" "$1"
+    "$MINCFARM" "$cmd" "$@"
+    ;;
+  exec)
+    do_exec "$@"
+    ;;
+  stop)
+    do_stop "$@"
+    ;;
+  kill)
+    do_kill "$@"
+    ;;
+  logs)
+    do_logs "$@"
     ;;
   rename|renamei|tag)
     [ $# -ge 2 ] || usage "No uuid/name was given."
