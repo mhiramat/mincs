@@ -159,6 +159,25 @@ forward_sig() {
 trap 'forward_sig INT' INT
 trap 'forward_sig QUIT' QUIT
 
+# Determine user-namespace mapping flags for rootless execution:
+# - With util-linux >= 2.38 and /etc/subuid configured, "--map-auto" delegates
+#   subordinate UID/GID ranges via newuidmap/newgidmap so multi-UID workloads
+#   (e.g. apt, chown, --user) work inside the rootless container.
+# - Otherwise fall back to single-UID "--map-root-user" mapping.
+build_rootless_unshare_opts() {
+  _opts="--map-root-user"
+  if unshare --help 2>&1 | grep -q -- "--map-auto"; then
+    _me=$(id -un 2>/dev/null || id -u)
+    _uid=$(id -u)
+    if [ -r /etc/subuid ] && grep -qE "^(${_me}|${_uid}):" /etc/subuid && \
+       [ -r /etc/subgid ] && grep -qE "^(${_me}|${_uid}):" /etc/subgid && \
+       command -v newuidmap > /dev/null 2>&1 && command -v newgidmap > /dev/null 2>&1; then
+      _opts="$_opts --map-auto"
+    fi
+  fi
+  printf "%s\n" "$_opts"
+}
+
 :;: 'Enter new namespace and execute command';:
 # Create isolated namespaces:
 #   -i (IPC), -u (UTS), -m (Mount), -p (PID), -f (fork child into new PID ns)
@@ -168,6 +187,8 @@ UNSHARE_OPT="-iumpf"
 if unshare --help 2>&1 | grep -q -- "-C"; then
   UNSHARE_OPT="$UNSHARE_OPT -C"
 fi
-[ -n "${MINC_NOPRIV:-}" ] && UNSHARE_OPT="$UNSHARE_OPT --map-root-user"
+if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+  UNSHARE_OPT="$UNSHARE_OPT $(build_rootless_unshare_opts)"
+fi
 # shellcheck disable=SC2086
 $IP_NETNS unshare $UNSHARE_OPT "$MINCCORE" "$@"

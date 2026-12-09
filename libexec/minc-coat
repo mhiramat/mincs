@@ -31,6 +31,19 @@ if [ "$CMD" = bind ]; then
   if [ -n "${MINC_DIRECT:-}" ]; then
     :;: 'For direct mode, we just bind given dir to mountpoint';:
     mount -o bind "$BASEDIR" "$RD"
+  elif [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    :;: 'Mount unprivileged overlayfs (Linux 5.11+ userxattr) or fuse-overlayfs';:
+    # Since Linux 5.11, OverlayFS can be mounted inside a user namespace using
+    # "userxattr" (stores whiteout/opaque metadata in user.overlay.* xattrs
+    # instead of privileged trusted.overlay.* xattrs).
+    if ! mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD" 2>/dev/null; then
+      if command -v fuse-overlayfs > /dev/null 2>&1; then
+        fuse-overlayfs -o "lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"
+      else
+        echo "Error: Rootless OverlayFS failed (requires Linux >= 5.11 with userxattr or fuse-overlayfs). Use -D for direct bind mount." 1>&2
+        exit 1
+      fi
+    fi
   else
     :;: 'Mount overlayed root directory';:
     if grep -wq overlay /proc/filesystems || ! grep -q overlay /proc/filesystems; then

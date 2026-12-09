@@ -58,7 +58,7 @@ usage() { # [error messages]
   echo "    --pid-max MAX	PID limitation by cgroups"
   echo "    --cross ARCH	Make a cross-arch container by using qemu-user-mode"
   echo "    --arch ARCH		Alias of --cross"
-  echo "    --nopriv DIR	Run MINC without root privilege on given <DIR>"
+  echo "    --nopriv DIR	Run MINC in rootless mode on given <DIR> (alias; auto-enabled for non-root)"
   echo "    --qemu		Run MINC in qemu-kvm instead of chroot"
   echo "    --um		Run MINC in user-mode-linux instead of chroot"
   echo "    --ftrace SCRIPT     Set ftrace pid filter and run SCRIPT to setup"
@@ -103,7 +103,18 @@ abspath2() { # host_dir [container_path]
   fi
 }
 
-TMPDIR=${XDG_RUNTIME_DIR:-/var/run}
+if [ "$(id -u)" -ne 0 ]; then
+  # Automatically enable rootless mode when invoked by a non-root user
+  TMPDIR=${XDG_RUNTIME_DIR:-/tmp/mincs-$(id -u)}
+  mkdir -p "$TMPDIR"
+  chmod 700 "$TMPDIR" 2>/dev/null ||:
+  export MINC_ROOTLESS=1
+  export MINC_NOPRIV=1
+else
+  TMPDIR=${XDG_RUNTIME_DIR:-/var/run}
+  export MINC_ROOTLESS=
+  export MINC_NOPRIV=
+fi
 
 KEEPDIR=0
 USE_FARM=
@@ -129,7 +140,6 @@ export MINC_CPU_SHARES=
 export MINC_CPU_QUOTA=
 export MINC_PID_MAX=
 export MINC_CROSS_QEMU=
-export MINC_NOPRIV=
 export MINC_QEMU=
 export MINC_PORT_MAP=
 MINC_ARCH=$(uname -m)
@@ -372,9 +382,9 @@ $_env_entry"
     ;;
   --nopriv)
     [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    # Backward-compatible alias for rootless execution on a given rootfs dir
+    export MINC_ROOTLESS=1
     export MINC_NOPRIV=1
-    export MINC_DIRECT=1
-    export MINC_OPT_PTY=1
     minc_set_rootfs "$1"
     shift 1
     ;;
