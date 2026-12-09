@@ -16,6 +16,7 @@
 ! ./minc --cross
 ! ./minc --env
 ! ./minc --workdir
+! ./minc --dns
 ! ./minc -X
 
 # marten subcommands without required args should fail cleanly

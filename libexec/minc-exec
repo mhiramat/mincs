@@ -97,7 +97,31 @@ else
   IP_NETNS=
 fi
 
-echo nameserver 8.8.8.8 > "$MINC_TMPDIR/resolv.conf"
+:;: 'Generate container /etc/resolv.conf';:
+# Build resolv.conf:
+#   1. If --dns was passed, use the user-specified nameservers.
+#   2. Otherwise inherit non-loopback nameservers from the host (checking
+#      systemd-resolved's upstream resolv.conf first because 127.0.0.53 is
+#      unreachable from an isolated network namespace).
+#   3. Fall back to 8.8.8.8 if no usable nameserver is found.
+: > "$MINC_TMPDIR/resolv.conf"
+if [ -n "${MINC_DNS:-}" ]; then
+  for _ns in $MINC_DNS; do
+    echo "nameserver $_ns" >> "$MINC_TMPDIR/resolv.conf"
+  done
+else
+  _host_resolv=/etc/resolv.conf
+  if [ -r /run/systemd/resolve/resolv.conf ]; then
+    _host_resolv=/run/systemd/resolve/resolv.conf
+  fi
+  if [ -r "$_host_resolv" ]; then
+    awk '/^[[:space:]]*nameserver[[:space:]]+/ && $2 !~ /^(127\.|::1)/ { print "nameserver", $2 }' \
+      "$_host_resolv" >> "$MINC_TMPDIR/resolv.conf"
+  fi
+  if [ ! -s "$MINC_TMPDIR/resolv.conf" ]; then
+    echo "nameserver 8.8.8.8" > "$MINC_TMPDIR/resolv.conf"
+  fi
+fi
 [ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
 echo "127.0.0.1	localhost" > "$MINC_TMPDIR/hosts"
 ip a | grep -w inet | sed 's/.*inet \([0-9.]*\)[^0-9]*.*/\1/' | xargs printf "%s\t$MINC_UTSNAME\n" >> "$MINC_TMPDIR/hosts"
