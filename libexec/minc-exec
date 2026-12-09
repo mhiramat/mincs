@@ -25,8 +25,12 @@ env | grep ^MINC_ > "$MINC_TMPDIR/settings"
 
 TRAPCMD=${MINC_BACKGROUND:-}
 cleanup_exec() {
+  _rc=$?
   rm -f "$MINC_TMPDIR/pid"
-  [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+  if [ -n "$TRAPCMD" ]; then
+    eval "$TRAPCMD"
+  fi
+  return "$_rc"
 }
 trap cleanup_exec EXIT
 

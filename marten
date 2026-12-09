@@ -47,6 +47,17 @@ do_list() { # command [opts..]
   "$MINCFARM" "$cmd"
 }
 
+# Remove a directory safely, falling back to unshare --map-auto in rootless
+# mode when extracted layers contain subuid-owned files.
+rm_rf_safe() { # dir
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
+}
+
 # extract_layer_tar: extract a layer tar stream from stdin into target dir.
 # When running rootless, try extracting inside a user namespace with --map-auto
 # so file ownerships map cleanly into subordinate UIDs; fall back to
@@ -99,7 +110,7 @@ import_docker() {
       fi
       "$MINCFARM" import "$tmproot"
       export MINC_BASE_UUID="$id"
-      rm -rf "$tmproot"
+      rm_rf_safe "$tmproot"
     done
     exit 0
   fi
@@ -126,7 +137,7 @@ import_docker() {
     fi
     "$MINCFARM" import "$tmproot"
     export MINC_BASE_UUID="$id"
-    rm -rf "$tmproot"
+    rm_rf_safe "$tmproot"
   done
   exit 0
 }
@@ -156,9 +167,9 @@ pull_docker() {
     [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="${NAME##*/}"
     "$MINCFARM" import "$tmproot"
     export MINC_BASE_UUID="$ID"
-    rm -rf "$tmproot"
+    rm_rf_safe "$tmproot"
   done
-  rm -rf "$TMPDIR"
+  rm_rf_safe "$TMPDIR"
   exit 0
 }
 

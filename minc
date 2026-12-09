@@ -414,9 +414,24 @@ $_env_entry"
 esac
 done
 
+# Remove a temporary directory safely, falling back to unshare --map-auto in
+# rootless mode when overlayfs/fuse-overlayfs created files owned by subuids.
+rm_rf_safe() { # dir
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
+}
+
 TRAPCMD=
 cleanup_minc() {
-  [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+  _rc=$?
+  if [ -n "$TRAPCMD" ]; then
+    eval "$TRAPCMD"
+  fi
+  return "$_rc"
 }
 trap cleanup_minc EXIT
 
@@ -429,7 +444,7 @@ if [ -z "$USE_FARM" ]; then
   fi
   :;: 'Trap the program exit and remove the working directory';:
   if [ "$KEEPDIR" -eq 0 ]; then
-    TRAPCMD="rm -rf \"$MINC_TMPDIR\""
+    TRAPCMD="rm_rf_safe \"$MINC_TMPDIR\""
   fi
   if [ -n "$MINC_SSHFS_HOST" ]; then
     mkdir -p "$MINC_TMPDIR/sshfs"
