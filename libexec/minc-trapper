@@ -15,42 +15,42 @@ set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
 
 usage() { # [error messages]
-  test $# -ne 0 && echo "Error: $*"
+  [ $# -ne 0 ] && echo "Error: $*"
   echo "minc-trapper: Mini container dependency trapper"
   echo "Usage: $0 [-r rootdir] <minc-tempdir> <command>"
   exit $#
 }
 
-test $# -lt 2 && usage "$0 requires at least 2 arguments."
+[ $# -lt 2 ] && usage "$0 requires at least 2 arguments."
 
 MINC_BASEDIR=/
 while [ $# -ne 0 ] && [ -n "$1" ]; do
-case $1 in
--h|--help)
-  usage
-  ;;
--r|--rootdir)
-  MINC_BASEDIR=$2
-  if [ ! -d "$MINC_BASEDIR" ]; then
-    MINC_BASEDIR=$("$MINCFARM" imagestack "$MINC_BASEDIR")
-    export MINC_BASEDIR
-    test -z "$MINC_BASEDIR" && usage "$2 is not a directory"
-  fi
-  shift 2
-  ;;
-*)
-  break
-  ;;
-esac
+  case $1 in
+    -h|--help)
+      usage
+      ;;
+    -r|--rootdir)
+      MINC_BASEDIR=$2
+      if [ ! -d "$MINC_BASEDIR" ]; then
+        MINC_BASEDIR=$("$MINCFARM" imagestack "$MINC_BASEDIR")
+        export MINC_BASEDIR
+        [ -z "$MINC_BASEDIR" ] && usage "$2 is not a directory"
+      fi
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
 done
 
-test $# -lt 2 && usage "$0 requires <minc-tempdir> and <command>."
+[ $# -lt 2 ] && usage "$0 requires <minc-tempdir> and <command>."
 
 MINC_TMPDIR=$1
 TARGET=$MINC_TMPDIR/storage
 shift 1
-test -d "$MINC_TMPDIR" || usage "$MINC_TMPDIR is not a directory"
-test -d "$TARGET" || usage "$MINC_TMPDIR is not a minc tempdir"
+[ -d "$MINC_TMPDIR" ] || usage "$MINC_TMPDIR is not a directory"
+[ -d "$TARGET" ] || usage "$MINC_TMPDIR is not a minc tempdir"
 
 # Run once to trace open files
 TRACEOUT=$(mktemp /tmp/traceout-XXXXXXXX)
@@ -65,16 +65,16 @@ export MINC_BASEDIR
 export MINC_TMPDIR
 
 export MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"
-test "${MINC_IGNORE_STATE:-0}" -ne 0 && set +e
+[ "${MINC_IGNORE_STATE:-0}" -ne 0 ] && set +e
 "$MINCEXEC" "$@"
-test "${MINC_IGNORE_STATE:-0}" -ne 0 && set -e
+[ "${MINC_IGNORE_STATE:-0}" -ne 0 ] && set -e
 trap - INT
 
-getreqlibs(){ # binary
+getreqlibs() { # binary
   objdump -p "$1" 2>/dev/null | awk '/NEEDED/{print $2}' | xargs
 }
 
-getinterp(){ # binary
+getinterp() { # binary
   readelf -l "$1" 2>/dev/null | awk -F': ' '/Requesting program interpreter/{sub(/\]$/, "", $2); print $2}'
 }
 
@@ -83,7 +83,7 @@ libpath() { # libname
 }
 
 fileexist() { # path
-  test -f "$1" || test -L "$1"
+  [ -f "$1" ] || [ -L "$1" ]
 }
 
 isabspath() { # file
@@ -100,7 +100,7 @@ mincinst() { # libpath
   # symlink must be followed
   orig=$(readlink "$MINC_TMPDIR/root/$1") || return 0
   isabspath "$orig" || orig=$dir/$orig
-  test -n "$orig" && mincinst "$orig"
+  [ -n "$orig" ] && mincinst "$orig"
   return 0
 }
 
@@ -125,16 +125,16 @@ $(find "$TARGET" -type f)
 EOF
 
 # Loop until all dependency is solved.
-while test -n "${LIBS##* }"; do
-_LIBS=
-for i in $LIBS; do
-  # Copy required libraries.
-  p=$(libpath "$i")
-  test -n "$p" || continue
-  mincinst "$p" || continue
-  _LIBS="$_LIBS $(getreqlibs "$MINC_TMPDIR/root/$p")"
-done
-LIBS=$_LIBS
+while [ -n "${LIBS##* }" ]; do
+  _LIBS=
+  for i in $LIBS; do
+    # Copy required libraries.
+    p=$(libpath "$i")
+    [ -n "$p" ] || continue
+    mincinst "$p" || continue
+    _LIBS="$_LIBS $(getreqlibs "$MINC_TMPDIR/root/$p")"
+  done
+  LIBS=$_LIBS
 done
 
 # Copy ELF loader(s)

@@ -22,7 +22,7 @@ set -e
 set -u
 
 usage() { # [error messages]
-  test $# -ne 0 && echo "$*"
+  [ $# -ne 0 ] && echo "$*"
   echo "$0 - Build a self-executable containered application"
   echo "Usage: $0 [options] <rootdir> [command]"
   echo " options:"
@@ -67,50 +67,52 @@ export MINC_SSHFS_HOST=
 SCRIPT=
 TMPDIR=
 
-test $# -eq 0 && usage
+[ $# -eq 0 ] && usage
 while [ $# -ne 0 ]; do
-case $1 in
--h|--help)
-  usage
-  ;;
--o|--output)
-  [ $# -ge 2 ] || usage "Error: $1 requires an argument"
-  OUTFILE=$2
-  shift 2
-  ;;
--s|--script)
-  [ $# -ge 2 ] || usage "Error: $1 requires an argument"
-  SCRIPT=$2
-  shift 2
-  ;;
--f|--format)
-  [ $# -ge 2 ] || usage "Error: $1 requires an argument"
-  FORMAT=$2
-  case "$2" in sh|squashfs|sfs|tgz) ;;
-  *) usage "$2 is not supported format " ;; esac
-  shift 2
-  ;;
--t|--tempdir)
-  [ $# -ge 2 ] || usage "Error: $1 requires an argument"
-  TMPDIR=$2
-  shift 2
-  ;;
---debug)
-  set -x
-  export MINC_DEBUG=1
-  shift 1
-  ;;
---ignore-state)
-  export MINC_IGNORE_STATE=1
-  shift 1
-  ;;
-*)
-  break
-  ;;
-esac
+  case $1 in
+    -h|--help)
+      usage
+      ;;
+    -o|--output)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      OUTFILE=$2
+      shift 2
+      ;;
+    -s|--script)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      SCRIPT=$2
+      shift 2
+      ;;
+    -f|--format)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      FORMAT=$2
+      case "$2" in
+        sh|squashfs|sfs|tgz) ;;
+        *) usage "$2 is not supported format " ;;
+      esac
+      shift 2
+      ;;
+    -t|--tempdir)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      TMPDIR=$2
+      shift 2
+      ;;
+    --debug)
+      set -x
+      export MINC_DEBUG=1
+      shift 1
+      ;;
+    --ignore-state)
+      export MINC_IGNORE_STATE=1
+      shift 1
+      ;;
+    *)
+      break
+      ;;
+  esac
 done
 
-test $# -eq 0 && usage
+[ $# -eq 0 ] && usage
 
 USE_FARM=no
 if [ ! -d "$1" ]; then

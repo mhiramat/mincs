@@ -19,7 +19,7 @@ wash() { # pattern
 }
 
 RD=$1
-if test ! -d "$RD" ; then
+if [ ! -d "$RD" ]; then
   echo "Error: $RD is not a directory."
   exit 1
 fi
@@ -27,16 +27,16 @@ shift 1
 
 CAPSH_EXEC=
 CAPSH_SHELL_OPT=
-if test "${MINC_PIVOT:-0}" -ne 1 && command -v capsh > /dev/null 2>&1; then
+if [ "${MINC_PIVOT:-0}" -ne 1 ] && command -v capsh > /dev/null 2>&1; then
   :;: 'Drop cap_sys_chroot to prohibit chroot-breakout';:
   MINC_DROPCAPS="${MINC_DROPCAPS:+${MINC_DROPCAPS},}cap_sys_chroot"
   :;: 'Check capsh --exec or --shell is supported';:
   if capsh -h 2>&1 | grep -q "^ *--exec" ; then
     CAPSH_EXEC=1
   elif [ ! -x "$RD/bin/bash" ]; then
-    if capsh -h 2>&1 | grep -q -- "--shell=" && test -x "$RD/bin/sh" ; then
+    if capsh -h 2>&1 | grep -q -- "--shell=" && [ -x "$RD/bin/sh" ]; then
       CAPSH_SHELL_OPT="--shell=/bin/sh"
-    elif capsh -h 2>&1 | grep -q "SHELL" && test -x "$RD/bin/sh" ; then
+    elif capsh -h 2>&1 | grep -q "SHELL" && [ -x "$RD/bin/sh" ]; then
       :;: 'If there is no bash but capsh supports $SHELL, use /bin/sh to run';:
       export SHELL=/bin/sh
     else
@@ -68,7 +68,7 @@ OPT=
 if [ -z "$MINC_DROPCAPS" ] || [ -n "${MINC_USERSPEC:-}" ]; then
   :;: 'If the rootfs is initramfs, we can not use pivot_root';:
   if mount | grep -q ^"rootfs on / " ; then
-    if test "${MINC_PIVOT:-0}" -eq 1 ; then
+    if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
       echo "Error: pivot_root is not available because rootfs is initramfs"
       exit 1
     else
@@ -91,7 +91,7 @@ if [ -z "$MINC_DROPCAPS" ] || [ -n "${MINC_USERSPEC:-}" ]; then
   command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found"; exit 1; }
 
   :;: 'No capability change. Use chroot to run given command in a container';:
-  test -n "${MINC_USERSPEC:-}" && OPT="--userspec $MINC_USERSPEC"
+  [ -n "${MINC_USERSPEC:-}" ] && OPT="--userspec $MINC_USERSPEC"
   RUN="${MINC_DEBUG_PREFIX:-} chroot $OPT $RD"
 
 else

@@ -7,7 +7,7 @@ MINCFARM=$LIBEXEC/minc-farm
 MINCSMGL=$LIBEXEC/minc-smuggler
 
 usage() { # [error messages]
-  test $# -ne 0 && echo "$*"
+  [ $# -ne 0 ] && echo "$*"
   echo "$0 - Manager of image archives and temporary-containers"
   echo "Usage: $0 [action] <command> [argument...]"
   echo " commands:"
@@ -116,7 +116,7 @@ pull_docker() {
   TAG=${1##*:}
   NAME=${1%%:*}
   USER=${NAME%%/*}
-  test -z "$NAME" && usage
+  [ -z "$NAME" ] && usage
   if [ -z "$TAG" ] || [ "$TAG" = "$NAME" ]; then
     TAG=latest
   fi
@@ -134,7 +134,7 @@ pull_docker() {
     ID=${d##*:}
     tar --force-local -xf "$TMPDIR/$d" -C "$tmproot"
     export MINC_IMPORT_UUID="$ID"
-    test "$ID" = "$LASTID" && export MINC_IMPORT_NAME="${NAME##*/}"
+    [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="${NAME##*/}"
     "$MINCFARM" import "$tmproot"
     export MINC_BASE_UUID="$ID"
     rm -rf "$tmproot"
@@ -144,65 +144,65 @@ pull_docker() {
 }
 
 
-test $# -eq 0 && usage
+[ $# -eq 0 ] && usage
 if [ "$1" = "--debug" ] ; then
   export MINC_DEBUG=1
   set -x
   shift 1
 fi
-test $# -eq 0 && usage
+[ $# -eq 0 ] && usage
 cmd=$1
 shift 1
 case $cmd in
   -h|--help)
-  usage
-  ;;
+    usage
+    ;;
   lc|list|li|images)
-  do_list "$cmd" "$@"
-  ;;
+    do_list "$cmd" "$@"
+    ;;
   pull)
-  [ $# -ge 1 ] || usage "Error: pull requires an image tag"
-  pull_docker "$1"
-  ;;
+    [ $# -ge 1 ] || usage "Error: pull requires an image tag"
+    pull_docker "$1"
+    ;;
   import)
-  [ $# -ge 1 ] || usage "Error: import requires a directory or archive"
-  test -d "$1" || import_docker "$1"
-  "$MINCFARM" import "$1"
-  ;;
+    [ $# -ge 1 ] || usage "Error: import requires a directory or archive"
+    [ -d "$1" ] || import_docker "$1"
+    "$MINCFARM" import "$1"
+    ;;
   commit)
-  [ $# -ge 1 ] || usage "Error: commit requires a container UUID"
-  "$MINCFARM" commit "$1"
-  ;;
+    [ $# -ge 1 ] || usage "Error: commit requires a container UUID"
+    "$MINCFARM" commit "$1"
+    ;;
   rm|rmi)
-  [ $# -ge 1 ] || usage "Error: $cmd requires a UUID"
-  "$MINCFARM" "$cmd" "$1"
-  ;;
+    [ $# -ge 1 ] || usage "Error: $cmd requires a UUID"
+    "$MINCFARM" "$cmd" "$1"
+    ;;
   rename|renamei|tag)
-  [ $# -ge 2 ] || usage "No uuid/name was given."
-  if [ "$cmd" = "rename" ]; then
-    cmd="dir"
-  else
-    cmd="idir"
-  fi
-  UUID=$1
-  NAME=$2
-  if [ -z "$UUID" ] || [ -z "$NAME" ]; then
-    usage "No uuid/name was given."
-  fi
-  DIR=$("$MINCFARM" "$cmd" "$UUID") || usage "$UUID is not found."
-  if [ -d "$DIR" ]; then
-    "$MINCFARM" "$cmd" "$NAME" > /dev/null 2>&1 && usage "$NAME is already used."
-    if [ "$cmd" = "idir" ]; then
-      echo "$NAME" > "$DIR/name"
+    [ $# -ge 2 ] || usage "No uuid/name was given."
+    if [ "$cmd" = "rename" ]; then
+      cmd="dir"
     else
-      echo "$NAME" > "$DIR/utsname"
+      cmd="idir"
     fi
-  else
-    usage "$UUID is not found."
-  fi
-  ;;
+    UUID=$1
+    NAME=$2
+    if [ -z "$UUID" ] || [ -z "$NAME" ]; then
+      usage "No uuid/name was given."
+    fi
+    DIR=$("$MINCFARM" "$cmd" "$UUID") || usage "$UUID is not found."
+    if [ -d "$DIR" ]; then
+      "$MINCFARM" "$cmd" "$NAME" > /dev/null 2>&1 && usage "$NAME is already used."
+      if [ "$cmd" = "idir" ]; then
+        echo "$NAME" > "$DIR/name"
+      else
+        echo "$NAME" > "$DIR/utsname"
+      fi
+    else
+      usage "$UUID is not found."
+    fi
+    ;;
   *)
-  usage
-  ;;
+    usage
+    ;;
 esac
 

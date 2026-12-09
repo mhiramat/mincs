@@ -17,8 +17,8 @@ set -eu
 trap '' INT QUIT
 
 :;: "Ensure parameters are set";:
-test "${MINC_BASEDIR:-}"
-test -d "${MINC_TMPDIR:-}"
+[ -n "${MINC_BASEDIR:-}" ]
+[ -d "${MINC_TMPDIR:-}" ]
 
 :;: "Save current setting parameters" ;:
 env | grep ^MINC_ > "$MINC_TMPDIR/settings"

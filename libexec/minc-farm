@@ -37,8 +37,8 @@ usage() {
 # UUID/umount   <- umount command
 
 _fabricate() { # image-id
-  test "$1"
-  test -d "$MINCS_IMAGES/$1/root"
+  [ -n "$1" ]
+  [ -d "$MINCS_IMAGES/$1/root" ]
   printf "%s" "$MINCS_IMAGES/$1/root"
   if [ -f "$MINCS_IMAGES/$1/baseid" ]; then
     BASEID=$(cat "$MINCS_IMAGES/$1/baseid")
@@ -53,7 +53,7 @@ fabricate() { # image-id
 
 # Import a rootdir to the image directory
 import() { # rootdir
-  test -d "$1"
+  [ -d "$1" ]
   if [ -n "${MINC_IMPORT_UUID:-}" ] ;then
     UUID=$MINC_IMPORT_UUID
   else
@@ -74,7 +74,7 @@ import() { # rootdir
 
 # Delivering new container directory
 deliver() { # base-uuid
-  test "$1"
+  [ -n "$1" ]
   BASEID=$1
   UUID=$(head -c 16K /dev/urandom | sha256sum | cut -f 1 -d " ")
   TMPDIR=$MINCS_CONTAINERS/$UUID
@@ -84,7 +84,7 @@ deliver() { # base-uuid
 }
 
 unbind() { # uuid
-  test "$1"
+  [ -n "$1" ]
   UUID=$1
   TMPDIR=$MINCS_CONTAINERS/$UUID
   "$MINCCOAT" unbind "$TMPDIR"
@@ -92,9 +92,9 @@ unbind() { # uuid
 
 # Remove a container
 remove() { # uuid
-  test "$1"
+  [ -n "$1" ]
   TMPDIR=$MINCS_CONTAINERS/$1
-  test -d "$TMPDIR"
+  [ -d "$TMPDIR" ]
   if [ -f "$TMPDIR/umount" ]; then
     eval "$(cat "$TMPDIR/umount")"
   fi
@@ -110,8 +110,8 @@ find_depends() { # dir uuid
 
 # Remove an image
 remove_image() { # uuid
-  test "$1"
-  test -d "$MINCS_IMAGES/$1"
+  [ -n "$1" ]
+  [ -d "$MINCS_IMAGES/$1" ]
   DEP_IMGS=$(find_depends "$MINCS_IMAGES" "$1")
   DEP_CNTS=$(find_depends "$MINCS_CONTAINERS" "$1")
   # TBD: remove depends too if forced
@@ -124,8 +124,8 @@ remove_image() { # uuid
 
 # Commit a container as an image
 commit() { # uuid
-  test "$1"
-  test -d "$MINCS_CONTAINERS/$1/storage"
+  [ -n "$1" ]
+  [ -d "$MINCS_CONTAINERS/$1/storage" ]
   if [ -z "${MINC_IMPORT_NAME:-}" ] && [ -f "$MINCS_CONTAINERS/$1/utsname" ]; then
     MINC_IMPORT_NAME=$(cat "$MINCS_CONTAINERS/$1/utsname")
   fi
@@ -134,9 +134,9 @@ commit() { # uuid
 }
 
 pull_image() { # UUID
-  test "$1"
+  [ -n "$1" ]
   BASEDIR=$MINCS_IMAGES/$1
-  test -d "$BASEDIR"
+  [ -d "$BASEDIR" ]
 }
 
 LONG=""
@@ -150,12 +150,12 @@ list_containers() {
   echo "ID	$LONG	PID	NAME"
   cd "$MINCS_CONTAINERS"
   for i in */ ; do
-    test "$i" = '*/' && break
+    [ "$i" = '*/' ] && break
     ID=$(printf "%s" "${i%/}" | cut -b "$WINDOW")
     NAME="<noname>"
     PID=""
-    test -f "$i/utsname" && NAME=$(cat "$i/utsname")
-    test -f "$i/pid" && PID=$(cat "$i/pid")
+    [ -f "$i/utsname" ] && NAME=$(cat "$i/utsname")
+    [ -f "$i/pid" ] && PID=$(cat "$i/pid")
     echo "$ID	$PID	$NAME"
   done
 }
@@ -164,27 +164,27 @@ list_images() {
   echo "ID	$LONG	SIZE	NAME"
   cd "$MINCS_IMAGES"
   for i in */; do
-    test "$i" = '*/' && break
+    [ "$i" = '*/' ] && break
     ID=$(printf "%s" "${i%/}" | cut -b "$WINDOW")
     NAME="(noname)"
-    test -f "$i/name" && NAME=$(cat "$i/name")
+    [ -f "$i/name" ] && NAME=$(cat "$i/name")
     SIZE=$(du -sh "$i/root" | (read -r sz _ && echo "$sz"))
     echo "$ID	$SIZE	$NAME"
   done
 }
 
 check_dir() { # dirname UUID
-  test "$2"
-  test -d "$1/$2"
+  [ -n "$2" ]
+  [ -d "$1/$2" ]
   echo "$1/$2"
 }
 
 c2uuid() { # container-id
-  test "$1"
+  [ -n "$1" ]
   cd "$MINCS_CONTAINERS/"
   for i in *; do
-    test "$i" = '*' && break
-    if test -f "$i/utsname" && test "$(cat "$i/utsname")" = "$1"; then
+    [ "$i" = '*' ] && break
+    if [ -f "$i/utsname" ] && [ "$(cat "$i/utsname")" = "$1" ]; then
       echo "$i"; return 0
     fi
   done
@@ -197,11 +197,11 @@ c2uuid() { # container-id
 }
 
 i2uuid() { # image-id
-  test "$1"
+  [ -n "$1" ]
   cd "$MINCS_IMAGES/"
   for i in *; do
-    test "$i" = '*' && break
-    if test -f "$i/name" && test "$(cat "$i/name")" = "$1"; then
+    [ "$i" = '*' ] && break
+    if [ -f "$i/name" ] && [ "$(cat "$i/name")" = "$1" ]; then
       echo "$i"; return 0
     fi
   done
@@ -213,68 +213,68 @@ i2uuid() { # image-id
   return 1
 }
 
-test $# -eq 0 && usage
+[ $# -eq 0 ] && usage
 cmd=$1
 shift 1
 case $cmd in
   lc|list)
-  list_containers
-  ;;
+    list_containers
+    ;;
   li|images)
-  list_images
-  ;;
+    list_images
+    ;;
   import) # DIR
-  import "$1"
-  ;;
+    import "$1"
+    ;;
   commit) # COID
-  UUID=$(c2uuid "$1")
-  commit "$UUID"
-  ;;
+    UUID=$(c2uuid "$1")
+    commit "$UUID"
+    ;;
   fork) # IMID
-  UUID=$(i2uuid "$1")
-  deliver "$UUID"
-  ;;
+    UUID=$(i2uuid "$1")
+    deliver "$UUID"
+    ;;
   bind) # COID
-  UUID=$(c2uuid "$1")
-  DIR=$(check_dir "$MINCS_CONTAINERS" "$UUID")
-  BASEID=$(cat "$DIR/baseid")
-  LOWERS=$(fabricate "$BASEID")
-  "$MINCCOAT" bind "$DIR" "$LOWERS"
-  echo "$UUID"
-  ;;
+    UUID=$(c2uuid "$1")
+    DIR=$(check_dir "$MINCS_CONTAINERS" "$UUID")
+    BASEID=$(cat "$DIR/baseid")
+    LOWERS=$(fabricate "$BASEID")
+    "$MINCCOAT" bind "$DIR" "$LOWERS"
+    echo "$UUID"
+    ;;
   unbind) # COID
-  UUID=$(c2uuid "$1")
-  unbind "$UUID"
-  ;;
+    UUID=$(c2uuid "$1")
+    unbind "$UUID"
+    ;;
   rm) # COID
-  UUID=$(c2uuid "$1")
-  remove "$UUID"
-  ;;
+    UUID=$(c2uuid "$1")
+    remove "$UUID"
+    ;;
   rmi) # IMID
-  UUID=$(i2uuid "$1")
-  remove_image "$UUID"
-  ;;
+    UUID=$(i2uuid "$1")
+    remove_image "$UUID"
+    ;;
   pull) # IMID
-  UUID=$(i2uuid "$1")
-  pull_image "$UUID"
-  echo "$UUID"
-  ;;
+    UUID=$(i2uuid "$1")
+    pull_image "$UUID"
+    echo "$UUID"
+    ;;
   dir) # COID
-  check_dir "$MINCS_CONTAINERS" "$(c2uuid "$1")"
-  ;;
+    check_dir "$MINCS_CONTAINERS" "$(c2uuid "$1")"
+    ;;
   idir) # IMID
-  check_dir "$MINCS_IMAGES" "$(i2uuid "$1")"
-  ;;
+    check_dir "$MINCS_IMAGES" "$(i2uuid "$1")"
+    ;;
   imagestack) # IMID
-  fabricate "$(i2uuid "$1")"
-  ;;
+    fabricate "$(i2uuid "$1")"
+    ;;
   baseid) # COID
-  UUID=$(c2uuid "$1")
-  DIR=$(check_dir "$MINCS_CONTAINERS" "$UUID")
-  cat "$DIR/baseid"
-  ;;
+    UUID=$(c2uuid "$1")
+    DIR=$(check_dir "$MINCS_CONTAINERS" "$UUID")
+    cat "$DIR/baseid"
+    ;;
   *)
-  exit 0
-  ;;
+    exit 0
+    ;;
 esac
 

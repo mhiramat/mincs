@@ -43,8 +43,8 @@ RD=$MINC_TMPDIR/root
 mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc"
 
 bindmount() { # dir
-  if test -e "$1"; then
-    (test -e "$RD$1" || touch "$RD$1") && mount --bind "$1" "$RD$1"
+  if [ -e "$1" ]; then
+    ([ -e "$RD$1" ] || touch "$RD$1") && mount --bind "$1" "$RD$1"
   fi
 }
 
@@ -53,11 +53,11 @@ bindmounts() { # dir(s)
 }
 
 bindmount2() { # hostpath containerpath
-  test -d "$1" && mkdir -p "$RD$2"
+  [ -d "$1" ] && mkdir -p "$RD$2"
   if [ -L "$RD$2" ]; then
     if [ -n "${MINC_DIRECT:-}" ]; then
       echo "Error: $2 is a symbolic link in container rootfs."\
-	   " We can not bind mount on it."
+        " We can not bind mount on it."
       return 1
     else
       rm "$RD$2"
@@ -68,7 +68,7 @@ bindmount2() { # hostpath containerpath
     mkdir -p "$(dirname "$RD$2")"
     touch "$RD$2"
   fi
-  test -e "$1" && mount --bind "$1" "$RD$2"
+  [ -e "$1" ] && mount --bind "$1" "$RD$2"
 }
 
 user_bindmount() {
@@ -155,7 +155,7 @@ else
 
   :;: 'Bind fundamental device files to new /dev';:
   bindmounts /dev/null /dev/zero /dev/random /dev/urandom
-  test -d /dev/mqueue && mkdir "$RD/dev/mqueue" && bindmount /dev/mqueue
+  [ -d /dev/mqueue ] && mkdir "$RD/dev/mqueue" && bindmount /dev/mqueue
   # TODO: Add other devices here
 fi
 

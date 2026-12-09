@@ -16,7 +16,7 @@ set -e
 set -u
 
 usage() { # [error messages]
-  test $# -ne 0 && echo "$*"
+  [ $# -ne 0 ] && echo "$*"
   echo "$0 - Run given command in a temporary namespace"
   echo "Usage: $0 [options] <command> [argument...]"
   echo " options:"
@@ -153,33 +153,34 @@ parse_sshfs() { # sshfs-path
 }
 
 minc_set_rootfs() {
-    export MINC_BASEDIR="$1"
-    case $MINC_BASEDIR in
-      sshfs://*) :;: 'Use sshfs' ;:
-        command -v sshfs > /dev/null 2>&1 || usage "Error: No sshfs command"
-        parse_sshfs "$1" || usage "Error: $1 is not sshfs"
-        return 0
+  export MINC_BASEDIR="$1"
+  case $MINC_BASEDIR in
+    sshfs://*) :;: 'Use sshfs' ;:
+      command -v sshfs > /dev/null 2>&1 || usage "Error: No sshfs command"
+      parse_sshfs "$1" || usage "Error: $1 is not sshfs"
+      return 0
       ;;
-    esac
-    if [ ! -d "$MINC_BASEDIR" ]; then
-      # ensure the given id image exists
-      "$MINCFARM" pull "$MINC_BASEDIR" > /dev/null || \
-        usage "Error: no such image: $MINC_BASEDIR"
-      USE_FARM=image
-    else
-      MINC_BASEDIR=$(abspath "$MINC_BASEDIR")
-    fi
+  esac
+  if [ ! -d "$MINC_BASEDIR" ]; then
+    # ensure the given id image exists
+    "$MINCFARM" pull "$MINC_BASEDIR" > /dev/null || \
+      usage "Error: no such image: $MINC_BASEDIR"
+    USE_FARM=image
+  else
+    MINC_BASEDIR=$(abspath "$MINC_BASEDIR")
+  fi
 }
 
 # Parse options
 while [ "$#" -ne 0 ]; do
-cmd=$1
-case "$cmd" in [!-]*) # User given command
-    break ;;
-esac
+  cmd=$1
+  case "$cmd" in
+    [!-]*) # User given command
+      break ;;
+  esac
 
-shift 1
-case "$cmd" in
+  shift 1
+  case "$cmd" in
   --keep|-k) # Keep the temporary directory
     KEEPDIR=1
     ;;
