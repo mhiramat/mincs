@@ -25,8 +25,9 @@ decrypt() {
   FILE=$(tar tf "$1" | grep -v ^password.enc)
   DECFILE=$(printf "%s\n" "$FILE" | sed 's/\.enc$//')
   tar xf "$1"
-  openssl rsautl -decrypt -inkey "$CLIENT_PRIKEY" -in password.enc -out password
-  openssl enc -d -aes-256-cbc -kfile password -in "$FILE" -out "$DECFILE"
+  # Decrypt symmetric key with RSA private key (pkeyutl replaces deprecated rsautl)
+  openssl pkeyutl -decrypt -inkey "$CLIENT_PRIKEY" -in password.enc -out password
+  openssl enc -d -aes-256-cbc -pbkdf2 -kfile password -in "$FILE" -out "$DECFILE"
   return $?
 }
 

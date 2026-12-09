@@ -31,8 +31,10 @@ echo "$TARGET.tar"
 if [ -n "$CLIENT_PUBKEY" ] && [ -f "$CLIENT_PUBKEY" ]; then
   echo "Encrypt the $TARGET for $CLIENT_PUBKEY"
   gen_pass 32 > password
-  openssl rsautl -encrypt -pubin -inkey "$CLIENT_PUBKEY" -in password > password.enc
-  openssl enc -e -aes-256-cbc -kfile password -in "$TARGET.tar" -out "$TARGET.enc"
+  # Encrypt symmetric key with RSA public key (pkeyutl replaces deprecated rsautl)
+  openssl pkeyutl -encrypt -pubin -inkey "$CLIENT_PUBKEY" -in password -out password.enc
+  # Encrypt archive with AES-256-CBC using PBKDF2 key derivation
+  openssl enc -e -aes-256-cbc -pbkdf2 -kfile password -in "$TARGET.tar" -out "$TARGET.enc"
   tar cf "$TARGET.enc.tar" "$TARGET.enc" password.enc
   echo "$TARGET.enc.tar"
 fi
