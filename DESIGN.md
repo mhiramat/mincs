@@ -9,9 +9,9 @@ Unlike monolithic container engines written in Go or C++ that depend on long-run
 1. **Pure POSIX Shell (`#!/bin/sh`)**:
    Every script in MINCS targets a strict POSIX-compliant shell (`dash`, BusyBox `ash`, etc.). It avoids Bash-specific extensions (arrays, `[[ ... ]]`, process substitution, `echo -n`) so that MINCS can run inside minimal embedded Linux systems, initramfs environments, and BusyBox-based micro-VMs (such as **Ermine**).
 2. **Daemonless & Transparent**:
-   Containers are ordinary Linux processes created by composing standard kernel primitives via command-line utilities (`unshare`, `mount`, `ip`, `iptables`, `capsh`, `chroot`, `pivot_root`). Every step of container creation is human-readable and debuggable with `--debug` (`set -x`).
+   Containers are ordinary Linux processes created by composing standard kernel primitives via command-line utilities (`unshare`, `mount`, `ip`, `nft`/`iptables`, `setpriv`, `nsenter`, `pivot_root`, `chroot`). Every step of container creation is human-readable and debuggable with `--debug` (`set -x`).
 3. **Minimal Dependency Footprint**:
-   Core container execution (`minc --minimum`) requires only a POSIX shell, `util-linux` (or BusyBox >= 1.25), and optional `libcap` (`capsh`).
+   Core container execution (`minc --minimum`) requires only a POSIX shell and `util-linux` (or BusyBox >= 1.25 with `setpriv`). No external `libcap` (`capsh`) dependency is required.
 4. **Composable Modular Architecture**:
    Frontend CLI tools (`minc`, `marten`, `polecat`, `ermine-breeder`) delegate specialized responsibilities to single-purpose helper scripts under `libexec/`.
 
@@ -35,9 +35,9 @@ Unlike monolithic container engines written in Go or C++ that depend on long-run
 |  minc-exec     : Host-side setup (netns, cgroups, ftrace, unshare)    |
 |  minc-core     : Namespace-internal setup (mounts, /dev, /proc, /sys) |
 |  minc-coat     : OverlayFS / bind-mount rootfs lifecycle manager      |
-|  minc-leash    : Capability dropping (capsh), pivot_root, and chroot  |
-|  minc-cage     : Resource limits via Cgroups (v1 and v2 unified)      |
-|  minc-dens     : Bridge networking, veth pairs, IP leases, and NAT    |
+|  minc-leash    : pivot_root/chroot and setpriv(1) capability/UID drop |
+|  minc-cage     : Resource limits via Cgroups (v1, v2, and rootless)   |
+|  minc-dens     : Bridge networking, veth, flocked IP leases, nft/NAT  |
 |  minc-farm     : Layered image & container storage (/var/lib/mincs)   |
 |  minc-smuggler : Docker Registry v2 / OCI manifest & blob downloader  |
 |  minc-trapper  : Dynamic file & shared library tracer via strace      |
@@ -56,20 +56,22 @@ Running a container with `minc` progresses through four distinct stages across n
    - Registers cleanup traps (or delegates cleanup to background execution when `-B` is used).
 
 2. **`libexec/minc-exec` (Host-Side Resource & Namespace Entry)**:
-   - Configures host-side network namespaces (`ip netns`), virtual Ethernet pairs (`veth`), bridge attachment, and DNAT port mappings via `minc-dens`.
-   - Configures CPU affinity (`taskset`) and Cgroup resource limits via `minc-cage`.
-   - Enters new Linux namespaces (`UTS`, `IPC`, `USER`, `MOUNT`, `PID`) using `unshare -iumpf` and invokes `minc-core`.
+   - Configures host-side network namespaces (`ip netns`), virtual Ethernet pairs (`veth`), bridge attachment, and DNAT port mappings via `minc-dens` (or rootless `pasta` / `slirp4netns`).
+   - Configures CPU affinity (`taskset`) and Cgroup resource limits via `minc-cage` (including rootless Cgroup v2 delegation).
+   - Enters new Linux namespaces (`UTS`, `IPC`, `USER`, `MOUNT`, `PID`, and `CGROUP` via `unshare -iumpf -C`, plus `--map-root-user --map-auto` in rootless mode) and invokes `minc-core`.
 
 3. **`libexec/minc-core` (Container World Assembly)**:
    - Records the container's host-namespace PID from `/proc/self/stat` before remounting `/proc`.
    - Sets the container UTS hostname and makes the mount namespace private (`mount --make-rprivate /`).
-   - Invokes `minc-coat` to mount an OverlayFS (or direct bind mount) over `$MINC_BASEDIR` using `$MINC_TMPDIR/storage` (upperdir) and `$MINC_TMPDIR/work` (workdir).
-   - Populates `/dev` (synthetic `tmpfs` with fundamental devices and a new `devpts` instance, or `devtmpfs`), mounts a fresh `/proc`, binds `/sys` and user-specified `--bind` paths, and mounts a container-private `/tmp`.
-   - If `--qemu` or `--um` is active, hands off execution to `minc-moult` to boot an Ermine micro-VM sharing the container rootfs over VirtFS (9p) or UML `hostfs`.
+   - Invokes `minc-coat` to mount an OverlayFS (using `userxattr` or `fuse-overlayfs` in rootless mode, or direct bind mount) over `$MINC_BASEDIR` using `$MINC_TMPDIR/storage` (upperdir) and `$MINC_TMPDIR/work` (workdir).
+   - Populates `/dev` (synthetic `tmpfs` with fundamental devices, `/dev/shm`, `/dev/fd` symlinks, and a private `devpts` instance, or `devtmpfs`), mounts a fresh `/proc` with read-only kernel control paths and masked diagnostic files, binds `/sys` and user-specified `--bind` (supporting `:ro`) paths, mounts a container-private `/tmp`, and optionally remounts rootfs read-only (`--readonly`).
+   - If `--qemu` or `--um` is active, hands off execution to `minc-moult` to boot an Ermine micro-VM sharing the container rootfs over VirtIO-FS (`virtiofsd`), VirtIO 9p, or UML `hostfs`.
 
 4. **`libexec/minc-leash` (Privilege Reduction & Process Execution)**:
-   - Drops dangerous capabilities (always dropping `cap_sys_chroot` to prevent chroot breakout, plus any user-specified `--nocaps`) using `capsh`, or performs a `pivot_root` + lazy unmount of the old root when `capsh` is unavailable or `--pivot` is requested.
-   - Scrubs internal `MINC_*` environment variables (`wash "^MINC_"`) and `exec`s the target command inside the container rootfs.
+   - Configures host-side ftrace PID filters (`minc-hunt`) before switching root.
+   - Switches root via `pivot_root` + lazy unmount of `/.orig` (falling back to `chroot` on initramfs or under host-side `strace`).
+   - Drops capabilities (always dropping `sys_chroot`, plus user-specified `--nocaps`), switches UID/GID (`--user`), and optionally enables `no_new_privs` (`--no-new-privs`) using `setpriv(1)`.
+   - Scrubs internal `MINC_*` environment variables (`wash "^MINC_"`), applies `-e/--env` overrides, and `exec`s the target command inside the container rootfs.
 
 ---
 
@@ -130,7 +132,8 @@ To keep MINCS maintainable, portable, and reliable across modern and embedded Li
    - **Educational Comments**: MINCS serves as a readable reference for learning how Linux containers work under the hood. Keep clear `#` comments explaining kernel primitives and preserve `:;: 'Step description' ;:` trace markers so `--debug` (`set -x`) output reads like a step-by-step walkthrough.
 
 2. **Modern Linux Kernel & Userspace Compatibility**:
-   - **Cgroups v1 & v2**: `minc-cage` detects `/sys/fs/cgroup/cgroup.controllers` at runtime to support unified Cgroup v2 hierarchies (`memory.max`, `cpu.weight`, `cpu.max`, `pids.max`) while retaining Cgroup v1 support for older kernels.
-   - **Networking via `iproute2`**: `minc-dens` uses `ip link ... type bridge` natively when `brctl` (`bridge-utils`) is unavailable, maintaining compatibility with BusyBox `brctl`.
-   - **OCI & Docker Registry Standards**: `minc-smuggler` and `marten` support OCI image indexes, multi-arch manifest lists, and modern `docker save` archives (`manifest.json`).
-   - **Upstream `libcap`**: `minc-leash` supports modern `capsh --shell=/bin/sh` so containers without `/bin/bash` still benefit from capability dropping.
+   - **Cgroups v1 & v2 (Root & Rootless)**: `minc-cage` detects `/sys/fs/cgroup/cgroup.controllers` at runtime for unified Cgroup v2 (`memory.max`, `cpu.weight`, `cpu.max`, `pids.max`), supports rootless delegated hierarchies via `/proc/self/cgroup`, and retains Cgroup v1 compatibility.
+   - **Networking via `iproute2` & `nftables`**: `minc-dens` prefers `nft` (`table ip mincs`) and `ip link ... type bridge` with `flock`-protected IP leases, retaining `iptables` and `brctl` fallbacks. Rootless mode uses `pasta` or `slirp4netns`.
+   - **Rootless Containers**: Non-root invocations automatically use `unshare --map-root-user --map-auto`, Linux 5.11+ `userxattr` OverlayFS (with `fuse-overlayfs` fallback), XDG storage (`~/.local/share/mincs`), and `squashfuse`/`unsquashfs` for `polecat`.
+   - **Unified `setpriv(1)` Privilege Control**: `minc-leash` uses `setpriv` (available in both `util-linux` and BusyBox) for capability dropping, UID/GID switching, and `--no-new-privs`, eliminating the external `libcap`/`capsh` dependency.
+   - **Micro-VM Modernization**: `minc-moult` and `ermine-breeder` build from upstream Linux (including UML), use BusyBox `setpriv`, support `virtiofs` (with 9p fallback), and support rootless QEMU user-mode networking.
