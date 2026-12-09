@@ -52,6 +52,24 @@ bindmounts() { # dir(s)
   for d in "$@"; do bindmount "$d"; done
 }
 
+# Bind-mount a path inside the container and immediately remount it read-only.
+# On Linux, bind mounts require a two-step mount(--bind) + mount(remount,ro,bind)
+# sequence to apply the MS_RDONLY flag independently of the source mount.
+bindmount_ro() { # path
+  if [ -e "$RD$1" ]; then
+    if mount --bind "$RD$1" "$RD$1" 2>/dev/null; then
+      mount -o remount,ro,bind "$RD$1" 2>/dev/null ||:
+    fi
+  fi
+}
+
+# Mask sensitive host procfs entries by bind-mounting /dev/null over them.
+mask_path() { # path
+  if [ -f "$RD$1" ]; then
+    mount --bind /dev/null "$RD$1" 2>/dev/null ||:
+  fi
+}
+
 bindmount2() { # hostpath containerpath
   [ -d "$1" ] && mkdir -p "$RD$2"
   if [ -L "$RD$2" ]; then
@@ -154,15 +172,30 @@ else
   ln -s /dev/pts/ptmx "$RD/dev/ptmx"
 
   :;: 'Bind fundamental device files to new /dev';:
-  bindmounts /dev/null /dev/zero /dev/random /dev/urandom
+  bindmounts /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty
+  # Standard POSIX file descriptor symlinks inside /dev
+  ln -s /proc/self/fd "$RD/dev/fd"
+  ln -s /proc/self/fd/0 "$RD/dev/stdin"
+  ln -s /proc/self/fd/1 "$RD/dev/stdout"
+  ln -s /proc/self/fd/2 "$RD/dev/stderr"
+  # Container-private POSIX shared memory (/dev/shm)
+  mkdir -p "$RD/dev/shm"
+  mount -t tmpfs -o nosuid,nodev,noexec tmpfs "$RD/dev/shm"
   [ -d /dev/mqueue ] && mkdir "$RD/dev/mqueue" && bindmount /dev/mqueue
-  # TODO: Add other devices here
 fi
 
 :;: 'Do not bind procfs, since it shows outside pids';:
 mount -t proc -o ro,nosuid,nodev,noexec proc /proc
 mount -t proc -o rw,nosuid,nodev,noexec,relatime proc "$RD/proc"
-bindmounts /proc/sys /proc/sysrq-trigger /proc/irq /proc/bus
+# Make kernel control paths under /proc read-only inside the container so
+# container processes cannot modify host sysctls or trigger sysrq.
+for _p in /proc/sys /proc/sysrq-trigger /proc/irq /proc/bus; do
+  bindmount_ro "$_p"
+done
+# Mask host-wide diagnostic files that could leak host memory or kernel info.
+for _p in /proc/kcore /proc/keys /proc/timer_list /proc/sched_debug; do
+  mask_path "$_p"
+done
 [ -z "${MINC_NOPRIV:-}" ] && bindmount /sys
 
 if [ -z "${MINC_NOPRIV:-}" ] && [ -n "${MINC_MNT_DEBUGFS:-}" ]; then

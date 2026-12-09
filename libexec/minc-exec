@@ -136,7 +136,14 @@ trap 'forward_sig INT' INT
 trap 'forward_sig QUIT' QUIT
 
 :;: 'Enter new namespace and execute command';:
-UNSHARE_OPT=
-[ -n "${MINC_NOPRIV:-}" ] && UNSHARE_OPT=--map-root-user
+# Create isolated namespaces:
+#   -i (IPC), -u (UTS), -m (Mount), -p (PID), -f (fork child into new PID ns)
+#   -C (Cgroup namespace, when supported by unshare and the kernel) so the
+#      container sees its own cgroup as / instead of the host hierarchy.
+UNSHARE_OPT="-iumpf"
+if unshare --help 2>&1 | grep -q -- "-C"; then
+  UNSHARE_OPT="$UNSHARE_OPT -C"
+fi
+[ -n "${MINC_NOPRIV:-}" ] && UNSHARE_OPT="$UNSHARE_OPT --map-root-user"
 # shellcheck disable=SC2086
-$IP_NETNS unshare $UNSHARE_OPT -iumpf "$MINCCORE" "$@"
+$IP_NETNS unshare $UNSHARE_OPT "$MINCCORE" "$@"
