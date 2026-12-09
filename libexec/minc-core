@@ -91,11 +91,21 @@ bindmount2() { # hostpath containerpath
 
 user_bindmount() {
   if [ -n "${MINC_RWBIND:-}" ]; then
-    :;: 'Bind user-defined directories';:
+    :;: 'Bind user-defined directories (supports optional :ro suffix)';:
     for i in $MINC_RWBIND; do
+      _ro=0
+      case "$i" in
+        *:ro)
+          _ro=1
+          i=${i%:ro}
+          ;;
+      esac
       host_p=${i%%:*}
       cont_p=${i#*:}
       bindmount2 "$host_p" "$cont_p"
+      if [ "$_ro" -eq 1 ]; then
+        mount -o remount,ro,bind "$RD$cont_p"
+      fi
     done
   fi
 }
@@ -208,5 +218,10 @@ mount -t tmpfs tmpfs "$RD/tmp"
 
 user_bindmount
 
-:;: 'Exec leash (chroot/capsh) to run command in new rootfs';:
+if [ "${MINC_READONLY:-0}" -ne 0 ]; then
+  :;: 'Remount container rootfs read-only (sub-mounts like /tmp remain rw)';:
+  mount -o remount,ro,bind "$RD"
+fi
+
+:;: 'Exec leash (pivot_root/setpriv) to run command in new rootfs';:
 exec "$MINCLEASH" "$RD" "$@"

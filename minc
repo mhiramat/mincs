@@ -33,8 +33,12 @@ usage() { # [error messages]
   echo "    -n or --net	[MODE]	Use network namespace and specify mode"
   echo "                        MODE: raw[,interface] dens"
   echo "    -c or --cpu MASK	Set CPU mask"
-  echo "    -b or --bind HOSTPATH[:PATH]"
-  echo "        		Bind HOSTPATH to PATH in container"
+  echo "    -b or --bind HOSTPATH[:PATH[:ro]]"
+  echo "        		Bind HOSTPATH to PATH in container (append :ro for read-only)"
+  echo "    -e or --env KEY=VAL	Set environment variable inside container"
+  echo "    -w or --workdir DIR	Set initial working directory inside container"
+  echo "    --readonly		Mount container rootfs read-only"
+  echo "    --no-new-privs	Prevent container processes from gaining new privileges"
   echo "    -p or --port HOSTPORT:PORT[:udp]"
   echo "        		Bind HOSTPORT to PORT in container"
   echo "                        This implies using dens mode"
@@ -133,6 +137,10 @@ export MINC_BACKGROUND=
 export MINC_PIVOT=0
 export MINC_SSHFS_HOST=
 export MINC_FTRACE=
+export MINC_ENV_LIST=
+export MINC_WORKDIR=
+export MINC_READONLY=0
+export MINC_NO_NEW_PRIVS=0
 
 parse_sshfs() { # sshfs-path
   :;: "Parse sshfs://[USER@]HOST[:PORT]/[PATH]" ;:
@@ -212,15 +220,59 @@ while [ "$#" -ne 0 ]; do
     ;;
   --bind|-b)
     [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
-    host_path=${1%%:*}
-    cont_path=${1#*:}
-    if [ "$host_path" != "$1" ]; then
+    # Support HOSTPATH, HOSTPATH:CONTPATH, and HOSTPATH:CONTPATH:ro
+    bind_arg=$1
+    bind_mode=
+    case "$bind_arg" in
+      *:ro)
+        bind_mode=":ro"
+        bind_arg=${bind_arg%:ro}
+        ;;
+      *:rw)
+        bind_arg=${bind_arg%:rw}
+        ;;
+    esac
+    host_path=${bind_arg%%:*}
+    cont_path=${bind_arg#*:}
+    if [ "$host_path" != "$bind_arg" ]; then
       bind_spec=$(abspath2 "$host_path" "$cont_path")
     else
       bind_spec=$(abspath2 "$host_path")
     fi
-    export MINC_RWBIND="$MINC_RWBIND $bind_spec"
+    export MINC_RWBIND="$MINC_RWBIND ${bind_spec}${bind_mode}"
     shift 1
+    ;;
+  --env|-e)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    case "$1" in
+      *=*)
+        _env_entry=$1
+        ;;
+      *)
+        # Inherit current host value when only KEY is passed
+        _env_val=$(eval "printf '%s' \"\${$1:-}\"")
+        _env_entry="$1=$_env_val"
+        ;;
+    esac
+    if [ -n "$MINC_ENV_LIST" ]; then
+      MINC_ENV_LIST="$MINC_ENV_LIST
+$_env_entry"
+    else
+      MINC_ENV_LIST="$_env_entry"
+    fi
+    export MINC_ENV_LIST
+    shift 1
+    ;;
+  --workdir|-w)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    export MINC_WORKDIR="$1"
+    shift 1
+    ;;
+  --readonly)
+    export MINC_READONLY=1
+    ;;
+  --no-new-privs)
+    export MINC_NO_NEW_PRIVS=1
     ;;
   --background|-B)
     MINC_BACKGROUND=":;: 'Exit.';:"

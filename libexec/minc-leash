@@ -30,6 +30,20 @@ wash() { # pattern
   done
 }
 
+# apply_env_list: export newline-delimited KEY=VAL pairs requested via -e/--env
+# after internal MINC_* variables have been scrubbed.
+apply_env_list() { # env_list
+  [ -n "${1:-}" ] || return 0
+  while IFS= read -r _line; do
+    [ -n "$_line" ] || continue
+    _k=${_line%%=*}
+    _v=${_line#*=}
+    export "$_k=$_v"
+  done << EOF
+$1
+EOF
+}
+
 # format_setpriv_caps: convert a comma-separated capability list into setpriv(1)
 # drop syntax (e.g. "cap_sys_admin,net_raw" -> "-sys_admin,-net_raw").
 # Accepts both legacy capsh-style "cap_*" names and bare setpriv names.
@@ -129,6 +143,7 @@ USERSPEC=${MINC_USERSPEC:-}
 NO_NEW_PRIVS=${MINC_NO_NEW_PRIVS:-0}
 DEBUG_PREFIX=${MINC_DEBUG_PREFIX:-}
 WORKDIR=${MINC_WORKDIR:-}
+ENV_LIST=${MINC_ENV_LIST:-}
 
 # Determine whether pivot_root(2) can be used:
 # - pivot_root(2) fails when the host root is initramfs ("rootfs on /").
@@ -168,6 +183,7 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS")
     :;: 'Wash out internal MINC_* environment variables';:
     wash "^MINC_"
+    apply_env_list "$ENV_LIST"
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
       exec setpriv $SP_OPTS -- "$CMD" "$@" >> /dev/console 2>&1
@@ -183,6 +199,7 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     fi
     :;: 'Wash out internal MINC_* environment variables';:
     wash "^MINC_"
+    apply_env_list "$ENV_LIST"
     if [ -n "$USERSPEC" ]; then
       command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
       if [ -n "$BG" ]; then
@@ -220,6 +237,7 @@ else
   fi
   :;: 'Wash out internal MINC_* environment variables';:
   wash "^MINC_"
+  apply_env_list "$ENV_LIST"
   if [ -n "$BG" ]; then
     # shellcheck disable=SC2086
     exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" "$CMD" "$@" >> "$RD/dev/console" 2>&1
