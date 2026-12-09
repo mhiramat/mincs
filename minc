@@ -31,7 +31,7 @@ usage() { # [error messages]
   echo "        		or use UUID named container image"
   echo "    -X or --X11		Export local X11 unix socket"
   echo "    -n or --net	[MODE]	Use network namespace and specify mode"
-  echo "                        MODE: raw[,interface] dens"
+  echo "                        MODE: raw[,interface] dens pasta slirp4netns"
   echo "    -c or --cpu MASK	Set CPU mask"
   echo "    -b or --bind HOSTPATH[:PATH[:ro]]"
   echo "        		Bind HOSTPATH to PATH in container (append :ro for read-only)"
@@ -294,7 +294,7 @@ $_env_entry"
     if [ $# -ne 0 ]; then
       case "$1" in
         -*) ;;
-        raw*|dens)
+        raw*|dens|pasta|slirp4netns)
           export MINC_NETMODE="$1"
           shift 1;;
       esac

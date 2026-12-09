@@ -66,31 +66,99 @@ if [ -n "${MINC_QEMU:-}" ]; then
   fi
 fi
 
+# Build pasta(1) port forwarding flags (-t / -u) from MINC_PORT_MAP.
+build_pasta_port_opts() { # port_map_list
+  _out=
+  for _p in $1; do
+    _proto=tcp
+    _hport=${_p%%:*}
+    _rest=${_p#*:}
+    if [ "$_rest" = "$_p" ]; then
+      _cport=$_hport
+    else
+      _cport=${_rest%%:*}
+      _p2=${_rest#*:}
+      if [ "$_p2" != "$_rest" ] && [ -n "$_p2" ]; then
+        _proto=$_p2
+      fi
+    fi
+    case "$_proto" in
+      udp) _out="$_out -u ${_hport}:${_cport}" ;;
+      *)   _out="$_out -t ${_hport}:${_cport}" ;;
+    esac
+  done
+  printf "%s\n" "$_out"
+}
+
+PASTA_CMD=
+SLIRP_NETNS=0
 if [ -n "${MINC_NETNS:-}" ]; then
-  :;: "Setup Network Namespace";:
-  ip netns add "$MINC_NETNS"
-  TRAPCMD="ip netns del $MINC_NETNS; $TRAPCMD"
-  IP_NETNS="ip netns exec $MINC_NETNS "
-  if [ "${MINC_NETMODE:-}" = dens ]; then
-    # shellcheck disable=SC1090
-    . "$MINCDENS"
-    mkmincbr
-    :;: 'Make an vether pair';:
-    export MINC_NETNSIF="veth0-$MINC_NETNS"
-    ip link add name "$MINC_NETNSIF" type veth peer name "veth1-$MINC_NETNS"
-    addmincif "veth1-$MINC_NETNS"
+  if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    # Rootless networking cannot create host bridges or "ip netns" objects.
+    # Instead, use pasta(1) (from passt, preferred) or slirp4netns(1) to give
+    # an unprivileged network namespace outbound connectivity and port forwards.
+    _rmode=${MINC_NETMODE:-}
+    if [ -z "$_rmode" ] || [ "$_rmode" = "dens" ]; then
+      if command -v pasta > /dev/null 2>&1; then
+        _rmode=pasta
+      elif command -v slirp4netns > /dev/null 2>&1; then
+        _rmode=slirp4netns
+      else
+        echo "Error: Rootless networking requires 'pasta' (passt) or 'slirp4netns' (or use --net raw)." 1>&2
+        exit 1
+      fi
+    fi
+    case "$_rmode" in
+      pasta)
+        command -v pasta > /dev/null 2>&1 || { echo "Error: 'pasta' command not found." 1>&2; exit 1; }
+        _pports=$(build_pasta_port_opts "${MINC_PORT_MAP:-}")
+        PASTA_CMD="pasta --config-net $_pports --"
+        IP_NETNS=
+        ;;
+      slirp4netns)
+        command -v slirp4netns > /dev/null 2>&1 || { echo "Error: 'slirp4netns' command not found." 1>&2; exit 1; }
+        if [ -n "${MINC_PORT_MAP:-}" ]; then
+          echo "Warning: -p/--port forwarding in rootless mode requires 'pasta'; ignoring with slirp4netns." 1>&2
+        fi
+        SLIRP_NETNS=1
+        IP_NETNS=
+        ;;
+      raw*)
+        # Isolated empty network namespace (loopback only) via unshare -n
+        SLIRP_NETNS=2
+        IP_NETNS=
+        ;;
+      *)
+        echo "Error: Unsupported rootless network mode: $_rmode" 1>&2
+        exit 1
+        ;;
+    esac
+  else
+    :;: "Setup Network Namespace";:
+    ip netns add "$MINC_NETNS"
+    TRAPCMD="ip netns del $MINC_NETNS; $TRAPCMD"
+    IP_NETNS="ip netns exec $MINC_NETNS "
+    if [ "${MINC_NETMODE:-}" = dens ]; then
+      # shellcheck disable=SC1090
+      . "$MINCDENS"
+      mkmincbr
+      :;: 'Make an vether pair';:
+      export MINC_NETNSIF="veth0-$MINC_NETNS"
+      ip link add name "$MINC_NETNSIF" type veth peer name "veth1-$MINC_NETNS"
+      addmincif "veth1-$MINC_NETNS"
 
-    :;: 'Setup container internal interface';:
-    TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
-    MINC_IP=$(addmincip "$MINC_NETNSIF" "$MINC_NETNS")
-    echo "$MINC_IP" > "$MINC_TMPDIR/ipv4"
+      :;: 'Setup container internal interface';:
+      TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
+      MINC_IP=$(addmincip "$MINC_NETNSIF" "$MINC_NETNS")
+      echo "$MINC_IP" > "$MINC_TMPDIR/ipv4"
 
-    port_mapping
-  else # raw mode
-    IF=${MINC_NETMODE#raw,}
-    if [ -n "$IF" ] && [ "$IF" != "${MINC_NETMODE:-}" ]; then
-      :;: "Move $IF to $MINC_NETNS namespace" ;:
-      ip link set "$IF" netns "$MINC_NETNS"
+      port_mapping
+    else # raw mode
+      IF=${MINC_NETMODE#raw,}
+      if [ -n "$IF" ] && [ "$IF" != "${MINC_NETMODE:-}" ]; then
+        :;: "Move $IF to $MINC_NETNS namespace" ;:
+        ip link set "$IF" netns "$MINC_NETNS"
+      fi
     fi
   fi
 else
@@ -190,5 +258,25 @@ fi
 if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
   UNSHARE_OPT="$UNSHARE_OPT $(build_rootless_unshare_opts)"
 fi
+if [ "$SLIRP_NETNS" -ne 0 ]; then
+  # Create an unprivileged network namespace directly with unshare -n
+  UNSHARE_OPT="$UNSHARE_OPT -n"
+fi
+if [ "$SLIRP_NETNS" -eq 1 ]; then
+  # Attach slirp4netns to the container PID once minc-core writes $MINC_TMPDIR/pid
+  (
+    _tries=0
+    while [ ! -s "$MINC_TMPDIR/pid" ] && [ "$_tries" -lt 100 ]; do
+      sleep 0.05 2>/dev/null || sleep 1
+      _tries=$((_tries + 1))
+    done
+    if [ -s "$MINC_TMPDIR/pid" ]; then
+      _cpid=$(cat "$MINC_TMPDIR/pid")
+      exec slirp4netns --configure --mtu=65520 "$_cpid" tap0 > /dev/null 2>&1
+    fi
+  ) &
+  _slirp_pid=$!
+  TRAPCMD="kill $_slirp_pid 2>/dev/null ||:; $TRAPCMD"
+fi
 # shellcheck disable=SC2086
-$IP_NETNS unshare $UNSHARE_OPT "$MINCCORE" "$@"
+$PASTA_CMD $IP_NETNS unshare $UNSHARE_OPT "$MINCCORE" "$@"
