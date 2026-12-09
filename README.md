@@ -14,23 +14,52 @@ some tools, it is easy to run it even on busybox ( see [Ermine](#ermine) for bus
 
 ## Pre-requisites
 
-- Posix shell (dash, bash, etc)
-- coreutils
-- Util-linux ( version >= 2.24 for basic usage, and >= 2.28 for --nopriv )
-- IProute2 (for netns)
-- iptables (for netns)
-- bridge-utils (for netns)
-- Overlayfs
-- Squashfs-tools (for polecat)
-- libcap (for --nocaps option)
-- [jq](https://github.com/stedolan/jq/) (for marten)
-- docker or debootstrap (for marten)
-- qemu-user-static (for --cross)
-- qemu-system (for --qemu)
+### Core runtime (`minc`)
+- POSIX shell (`dash`, `bash`, BusyBox `ash`, etc.)
+- `coreutils`
+- `util-linux` (>= 2.24 for basic usage; >= 2.28 for `setpriv` / rootless; >= 2.38 for `--map-auto` multi-UID rootless; provides `unshare`, `setpriv`, `nsenter`, `flock`, `pivot_root`)
+- OverlayFS (Linux >= 5.11 recommended for kernel-native `userxattr` rootless OverlayFS)
+- Or, BusyBox (>= 1.25 with `setpriv` enabled) for minimal / Ermine environments
 
-- Or, busybox ( version >= 1.25 ) and libcap (for minc/ermine)
+### Optional feature dependencies
+- **Networking (root)**: `iproute2`, `nftables` (preferred) or `iptables`, optional `bridge-utils`
+- **Rootless containers**: `uidmap` (`newuidmap`/`newgidmap` for multi-UID mapping), `passt` (`pasta`, preferred) or `slirp4netns` (for rootless `--net`/`-p`), `fuse-overlayfs` (fallback on kernels < 5.11)
+- **Image management (`marten`)**: `curl`, `jq`, `tar`, optional `debootstrap`
+- **Self-executable bundler (`polecat`)**: `squashfs-tools` (`mksquashfs`, `unsquashfs`), `strace`, `binutils` (`objdump`, `readelf`), optional `squashfuse` (for rootless execution)
+- **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-static`, `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
+- **Signed packages (`sigpack`)**: `openssl`
 
 ## Install MINCS
+
+### Installing dependent packages
+
+On Debian / Ubuntu:
+
+```sh
+# Core + networking + marten
+sudo apt install util-linux iproute2 nftables curl jq
+
+# Optional: full rootless support (multi-UID, networking, FUSE fallbacks)
+sudo apt install uidmap passt fuse-overlayfs squashfuse
+
+# Optional: polecat, micro-VM (QEMU + virtiofs), and cross-arch
+sudo apt install squashfs-tools strace binutils qemu-system-x86 virtiofsd qemu-user-static
+```
+
+On Fedora / RHEL-based distributions:
+
+```sh
+# Core + networking + marten
+sudo dnf install util-linux iproute nftables curl jq
+
+# Optional: full rootless support
+sudo dnf install shadow-utils passt fuse-overlayfs squashfuse
+
+# Optional: polecat and micro-VM
+sudo dnf install squashfs-tools strace binutils qemu-system-x86 virtiofsd
+```
+
+### Installing MINCS scripts
 
 You can run commands in MINCS without installing, but you can also choose
 installing MINCS on your system. To install MINCS, just run `install.sh`
@@ -327,6 +356,41 @@ $ ./configure --target-list=arm-softmmu,aarch64-softmmu --enable-virtfs
 $ make
 ```
 
+
+## Troubleshooting
+
+### `unshare: write failed /proc/self/uid_map: Operation not permitted` (Ubuntu 24.04+)
+
+On Ubuntu 24.04 and newer distributions with `kernel.apparmor_restrict_unprivileged_userns = 1`, AppArmor blocks unprivileged user namespace creation for binaries that do not have an explicit `userns` profile (including `/usr/bin/unshare`).
+
+**Recommended fix** — install the sample AppArmor profile from `samples/apparmor/unshare`:
+
+```sh
+sudo cp samples/apparmor/unshare /etc/apparmor.d/unshare
+sudo apparmor_parser -r /etc/apparmor.d/unshare
+```
+
+**Alternative (temporary, for development machines)** — disable the sysctl restriction:
+
+```sh
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
+
+### Multi-UID operations (`apt`, `chown`, `--user`) fail in rootless mode
+
+Ensure `uidmap` (`newuidmap` / `newgidmap`) is installed and your user has subordinate UID/GID ranges in `/etc/subuid` and `/etc/subgid` (e.g. `username:100000:65536`). When `util-linux >= 2.38` and `newuidmap` are available, `minc` automatically enables `unshare --map-auto`.
+
+### Rootless Cgroup v2 resource limits fail (`not writable`)
+
+Unprivileged users can only create cgroups under a delegated cgroup v2 subtree. Launch `minc` inside a delegated systemd user scope:
+
+```sh
+systemd-run --user --scope -p Delegate=yes ./minc --mem-limit 256M ...
+```
+
+### Rootless networking (`--net` / `-p`) reports missing tools
+
+Rootless containers cannot create host bridges or `ip netns` objects. Install `passt` (provides `pasta`, preferred, supports `-p` port forwarding) or `slirp4netns`, or use `--net raw` for an isolated loopback-only network namespace.
 
 ## License
 
