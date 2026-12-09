@@ -28,4 +28,13 @@ else
   [ "$MINC_FW" = "iptables" ]
 fi
 
-rm -f "$MINC_LEASE"
+# Verify concurrent IP lease allocations produce unique addresses
+init_minclease
+for n in 1 2 3 4 5 6; do
+  _get_unused_ipaddr "veth0-par$n" > /dev/null &
+done
+wait
+UNIQ_IPS=$(awk '{print $1}' "$MINC_LEASE" | sort -u | wc -l)
+[ "$UNIQ_IPS" -eq 6 ]
+
+rm -f "$MINC_LEASE" "${MINC_LEASE}.lock"

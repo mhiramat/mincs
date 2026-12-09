@@ -211,7 +211,28 @@ addmincif(){ # ifname
   br_addif "$MINC_BR" "$1"
 }
 
-_get_unused_ipaddr(){ # ifname
+# Run a lease-file operation under an exclusive lock so concurrent container
+# startups never allocate the same IP address or corrupt the lease file.
+_with_lease_lock() { # func [args...]
+  _lock="${MINC_LEASE}.lock"
+  if command -v flock > /dev/null 2>&1; then
+    (
+      flock -x 9
+      "$@"
+    ) 9>"$_lock"
+  else
+    # Atomic mkdir lock fallback for minimal environments without flock(1)
+    while ! mkdir "${_lock}.d" 2>/dev/null; do
+      sleep 1
+    done
+    _rc=0
+    "$@" || _rc=$?
+    rmdir "${_lock}.d" 2>/dev/null ||:
+    return "$_rc"
+  fi
+}
+
+_get_unused_ipaddr_unlocked() { # ifname
   for i in $(seq 2 128); do
     MINC_IP=$(printf "%s\n" "$MINC_BRTMP" | sed "s/X/$i/g")
     grep -sqw "$MINC_IP" "$MINC_LEASE" && continue
@@ -221,7 +242,11 @@ _get_unused_ipaddr(){ # ifname
   done
 }
 
-addmincip(){ # ifname netns
+_get_unused_ipaddr() { # ifname
+  _with_lease_lock _get_unused_ipaddr_unlocked "$1"
+}
+
+addmincip() { # ifname netns
   MINC_IP=$(_get_unused_ipaddr "$1")
   if [ -z "$MINC_IP" ]; then
     echo "Error: no available IP address remains" 1>&2
@@ -235,9 +260,14 @@ addmincip(){ # ifname netns
   printf "%s\n" "$MINC_IP" | cut -d/ -f1
 }
 
-delmincip(){ # ifname|ID
+_delmincip_unlocked() { # ifname|ID
+  [ -f "$MINC_LEASE" ] || return 0
   grep -v "$1" "$MINC_LEASE" > "${MINC_LEASE}.new" ||:
   mv "${MINC_LEASE}.new" "$MINC_LEASE"
+}
+
+delmincip() { # ifname|ID
+  _with_lease_lock _delmincip_unlocked "$1"
 }
 
 __parse_portmap() { # hport [cport [proto]]
