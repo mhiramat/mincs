@@ -6,7 +6,18 @@
 
 CGROOT=${MINC_CGROOT:-/sys/fs/cgroup}
 CGNAME=$(basename "${MINC_TMPDIR:-minc$$}")
-CGV2DIR=$CGROOT/mincs/$CGNAME
+
+# In rootless Cgroup v2 mode (when running as non-root against the real
+# /sys/fs/cgroup), locate the caller's delegated cgroup path from
+# /proc/self/cgroup instead of trying to write to the root cgroup.
+if [ -z "${MINC_CGROOT:-}" ] && [ "$(id -u)" -ne 0 ] && [ -f "$CGROOT/cgroup.controllers" ]; then
+  _self_cg=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null ||:)
+  CGV2BASE="${CGROOT}${_self_cg}"
+else
+  CGV2BASE=$CGROOT
+fi
+
+CGV2DIR=$CGV2BASE/mincs/$CGNAME
 MEMCG=$CGROOT/memory/mincs/$CGNAME
 CPUCG=$CGROOT/cpu/mincs/$CGNAME
 PIDCG=$CGROOT/pids/mincs/$CGNAME
@@ -20,7 +31,7 @@ is_cgroup_v2() {
 
 cleanup_cages() { # dirs
   if is_cgroup_v2; then
-    echo $$ > "$CGROOT/cgroup.procs" 2>/dev/null ||:
+    echo $$ > "$CGV2BASE/cgroup.procs" 2>/dev/null ||:
   else
     [ -n "${MINC_MEM_LIMIT:-}" ] && echo $$ > "$CGROOT/memory/tasks"
     if [ -n "${MINC_CPU_SHARES:-}" ] || [ -n "${MINC_CPU_QUOTA:-}" ]; then
@@ -28,12 +39,12 @@ cleanup_cages() { # dirs
     fi
     [ -n "${MINC_PID_MAX:-}" ] && echo $$ > "$CGROOT/pids/tasks"
   fi
-  rmdir "$@"
+  rmdir "$@" 2>/dev/null ||:
 }
 
 enable_v2_controller() { # controller
-  echo "+$1" > "$CGROOT/cgroup.subtree_control" 2>/dev/null ||:
-  echo "+$1" > "$CGROOT/mincs/cgroup.subtree_control" 2>/dev/null ||:
+  echo "+$1" > "$CGV2BASE/cgroup.subtree_control" 2>/dev/null ||:
+  echo "+$1" > "$CGV2BASE/mincs/cgroup.subtree_control" 2>/dev/null ||:
 }
 
 # with --prepare option, this sets up the cgroups and returns cleanup command
@@ -42,12 +53,19 @@ if [ "${1:-}" = "--prepare" ]; then
   if is_cgroup_v2; then
     if [ -n "${MINC_MEM_LIMIT:-}" ] || [ -n "${MINC_CPU_SHARES:-}" ] || \
        [ -n "${MINC_CPU_QUOTA:-}" ] || [ -n "${MINC_PID_MAX:-}" ]; then
+      if [ ! -w "$CGV2BASE" ]; then
+        echo "Error: Cgroup v2 directory $CGV2BASE is not writable. For rootless cgroups, run via: systemd-run --user --scope -p Delegate=yes minc ..." 1>&2
+        exit 1
+      fi
       mkdir -p "$CGV2DIR"
       [ -n "${MINC_MEM_LIMIT:-}" ] && enable_v2_controller memory
       if [ -n "${MINC_CPU_SHARES:-}" ] || [ -n "${MINC_CPU_QUOTA:-}" ]; then
         enable_v2_controller cpu
       fi
       [ -n "${MINC_PID_MAX:-}" ] && enable_v2_controller pids
+      if [ -n "${MINC_TMPDIR:-}" ] && [ -d "$MINC_TMPDIR" ]; then
+        echo "$CGV2DIR" > "$MINC_TMPDIR/cgroup"
+      fi
       echo "cleanup_cages $CGV2DIR"
     fi
   else
