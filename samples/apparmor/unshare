@@ -1,0 +1,14 @@
+# AppArmor profile allowing /usr/bin/unshare to create unprivileged user
+# namespaces on distributions with kernel.apparmor_restrict_unprivileged_userns=1
+# (such as Ubuntu 24.04+).
+#
+# Install:
+#   sudo cp samples/apparmor/unshare /etc/apparmor.d/unshare
+#   sudo apparmor_parser -r /etc/apparmor.d/unshare
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile unshare /usr/bin/unshare flags=(unconfined) {
+  userns,
+}
