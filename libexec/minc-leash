@@ -37,7 +37,7 @@ if [ "${MINC_PIVOT:-0}" -ne 1 ] && command -v capsh > /dev/null 2>&1; then
     if capsh -h 2>&1 | grep -q -- "--shell=" && [ -x "$RD/bin/sh" ]; then
       CAPSH_SHELL_OPT="--shell=/bin/sh"
     elif capsh -h 2>&1 | grep -q "SHELL" && [ -x "$RD/bin/sh" ]; then
-      :;: 'If there is no bash but capsh supports $SHELL, use /bin/sh to run';:
+      :;: 'If there is no bash but capsh supports SHELL, use /bin/sh to run';:
       export SHELL=/bin/sh
     else
       :;: 'We can not run (old) capsh without bash, fallback to chroot';:
@@ -54,7 +54,7 @@ else
 fi
 
 if [ $# -eq 0 ]; then
-  :;: 'No command specified, use $SHELL instead';:
+  :;: 'No command specified, use SHELL instead';:
   CMD=${SHELL:-/bin/sh}
   if [ ! -x "$RD/$CMD" ] && [ -x "$RD/bin/sh" ]; then
     CMD=/bin/sh

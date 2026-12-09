@@ -83,7 +83,7 @@ log_echo() { #@message
 }
 
 log_cat() { # @file
-  cat "$1" | tee -a "$LOG_FILE"
+  tee -a "$LOG_FILE" < "$1"
 }
 
 
@@ -100,21 +100,25 @@ send_result() { # @result-signal
   kill -s "$1" "$SIG_PID"
 }
 
+# shellcheck disable=SC2317
 test_succeed() {
   exit 0
 }
+# shellcheck disable=SC2317
 test_fail() {
   send_result "$SIG_FAIL"
   exit 0
 }
 trap 'TEST_RESULT=$SIG_FAIL' "$SIG_FAIL"
 
+# shellcheck disable=SC2317
 test_unsupported() {
   send_result "$SIG_UNSUPPORTED"
   exit 0
 }
 trap 'TEST_RESULT=$SIG_UNSUPPORTED' "$SIG_UNSUPPORTED"
 
+# shellcheck disable=SC2317
 test_unresolved() {
   send_result "$SIG_UNRESOLVED"
   exit 0

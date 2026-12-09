@@ -37,7 +37,7 @@ enable_v2_controller() { # controller
 }
 
 # with --prepare option, this sets up the cgroups and returns cleanup command
-if [ "x${1:-}" = "x--prepare" ]; then
+if [ "${1:-}" = "--prepare" ]; then
   :;: "Prepare Cgroups if needed";:
   if is_cgroup_v2; then
     if [ -n "${MINC_MEM_LIMIT:-}" ] || [ -n "${MINC_CPU_SHARES:-}" ] || \

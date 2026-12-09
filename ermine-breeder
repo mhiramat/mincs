@@ -75,6 +75,7 @@ user_post_build_kernel() {
 user_post_build_module() {
   return
 }
+# shellcheck disable=SC2317
 user_post_install_module() { #
   return
 }
@@ -186,6 +187,7 @@ kconfigs_n() { # entries
   done
 }
 
+# shellcheck disable=SC2317
 kconfigs_m() { # entries
   while [ $# -ne 0 ]; do
     kconfig_set "${1}" m
@@ -193,6 +195,7 @@ kconfigs_m() { # entries
   done
 }
 
+# shellcheck disable=SC2317
 merge_config() { # configfile
   while read -r cfg; do
     _cfg=${cfg#CONFIG_}
@@ -383,6 +386,7 @@ build_libcap() { # workdir rootfsdir
   [ -f "$2/usr/sbin/capsh" ] && return 0
   (cd "$1"/libcap*/
   make clean
+  # shellcheck disable=SC2030
   CC=${CROSS_COMPILE}gcc
   # This might be x86-64 host only
   if [ "$ARCH" = i386 ]; then
@@ -398,7 +402,9 @@ build_libcap() { # workdir rootfsdir
 build_iptables() { # workdir rootfsdir
   [ -f "$2/sbin/iptables" ] && return 0
   (cd "$1"/iptables*/
-  [ -f Makefile ] && make clean ||:
+  if [ -f Makefile ]; then
+    make clean ||:
+  fi
   ./configure --disable-nftables --disable-ipv6 --disable-devel \
     --disable-shared --enable-static --without-pic \
     --with-kernel="$KERNEL_DIR" --with-kbuild="$KBUILD_DIR" \
@@ -414,6 +420,7 @@ build_iproute2() { # workdir rootfsdir
   (cd "$1"/iproute2*/
   make clean
   rm -f ./*/static-syms.o ./*/static-syms.h
+  # shellcheck disable=SC2031
   export CC="${CROSS_COMPILE}gcc"
   export AR="${CROSS_COMPILE}ar"
   ./configure
@@ -530,6 +537,7 @@ pack_initramfs() { # rootfsdir
 . "$LIBEXEC/minc-moult"
 
 TRAPCMD=
+# shellcheck disable=SC2317
 cleanup_breeder() {
   [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
 }

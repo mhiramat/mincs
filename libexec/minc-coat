@@ -42,5 +42,7 @@ if [ "$CMD" = bind ]; then
   fi
 elif [ "$CMD" = unbind ]; then
   [ -d "$TMPDIR/root" ]
-  mountpoint "$TMPDIR/root" > /dev/null && umount "$TMPDIR/root" ||:
+  if mountpoint "$TMPDIR/root" > /dev/null; then
+    umount "$TMPDIR/root" ||:
+  fi
 fi

@@ -128,7 +128,9 @@ fi
 
 :;: 'Enable interrupts for exit' ;:
 forward_sig() {
-  [ -f "$MINC_TMPDIR/pid" ] && xargs kill "-$1" < "$MINC_TMPDIR/pid" ||:
+  if [ -f "$MINC_TMPDIR/pid" ]; then
+    xargs kill "-$1" < "$MINC_TMPDIR/pid" ||:
+  fi
 }
 trap 'forward_sig INT' INT
 trap 'forward_sig QUIT' QUIT

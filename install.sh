@@ -8,6 +8,7 @@ BINS="minc marten polecat"
 LIBS="libexec/*"
 TOPDIR=$(cd "$(dirname "$0")" && pwd)
 
+# shellcheck disable=SC1091
 . "$TOPDIR/libexec/minc-dens"
 
 UNINSTALL=

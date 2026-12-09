@@ -125,6 +125,7 @@ ROOTFS=$1
 shift 1
 
 :;: Preparing working dir ;:
+# shellcheck disable=SC2317
 cleanup_polecat() {
   [ -n "${POLECAT_CLEANUP_DIR:-}" ] && rm -rf "$POLECAT_CLEANUP_DIR"
 }
