@@ -11,6 +11,16 @@ MINC_BR=mincbr0
 MINC_BRTMP=${MINC_NETTMP:="192.168.139.X/24"}
 MINC_LEASE=/var/run/minc.lease
 
+# Select firewall backend: prefer nftables (nft) on modern Linux, fall back to
+# iptables for BusyBox / legacy systems. Can be overridden via MINC_FW.
+if [ -z "${MINC_FW:-}" ]; then
+  if command -v nft > /dev/null 2>&1; then
+    MINC_FW=nft
+  else
+    MINC_FW=iptables
+  fi
+fi
+
 BRCTL=$(command -v brctl 2>/dev/null) ||:
 if [ -n "$BRCTL" ] && [ -x "$BRCTL" ] ; then
   MINC_USE_BRCTL=yes
@@ -18,43 +28,103 @@ else
   MINC_USE_BRCTL=
 fi
 
-map_port(){ # destip hostport destport proto
-  :;: 'Ingress packet to local ip is DNAT to given container';:
-  iptables -t nat -A POSTROUTING -s "$1" -d "$1" -p "$4" -m "$4" --dport "$2" -j MASQUERADE
-  iptables -t nat -I MINCS_NAT ! -i "$MINC_BR" -p "$4" -m "$4" --dport "$2" -j DNAT --to-destination "$1:$3"
-  :;: 'From host (outside of minc container), accept it.';:
-  iptables -A MINCS -d "$1" ! -i "$MINC_BR" -o "$MINC_BR" -p "$4" -m "$4" --dport "$3" -j ACCEPT
+# Delete all nftables rules in a given chain matching a specific comment tag.
+_nft_del_by_comment() { # chain comment_tag
+  _chain=$1
+  _tag=$2
+  nft -a list chain ip mincs "$_chain" 2>/dev/null | \
+    awk -v tag="\"$_tag\"" 'index($0, tag) > 0 { for (i=1; i<=NF; i++) if ($i == "handle") print $(i+1) }' | \
+    while read -r _handle; do
+      if [ -n "$_handle" ]; then
+        nft delete rule ip mincs "$_chain" handle "$_handle" 2>/dev/null ||:
+      fi
+    done
 }
 
-unmap_port(){ # destip hostport destport proto
-  :;: 'Delete DNAT rules';:
-  iptables -t nat -D MINCS_NAT ! -i "$MINC_BR" -p "$4" -m "$4" --dport "$2" -j DNAT --to-destination "$1:$3"
-  iptables -t nat -D POSTROUTING -s "$1" -d "$1" -p "$4" -m "$4" --dport "$2" -j MASQUERADE
-  iptables -D MINCS -d "$1" ! -i "$MINC_BR" -o "$MINC_BR" -p "$4" -m "$4" --dport "$3" -j ACCEPT
+map_port() { # destip hostport destport proto
+  if [ "$MINC_FW" = "nft" ]; then
+    _tag="minc-port-$1-$2-$3-$4"
+    :;: 'Map host port to container port using nftables DNAT + hairpin MASQUERADE';:
+    nft add rule ip mincs postrouting ip saddr "$1" ip daddr "$1" "$4" dport "$2" masquerade comment "\"$_tag\""
+    nft add rule ip mincs prerouting iifname != "\"$MINC_BR\"" fib daddr type local "$4" dport "$2" dnat to "$1:$3" comment "\"$_tag\""
+    nft add rule ip mincs output ip daddr != 127.0.0.0/8 fib daddr type local "$4" dport "$2" dnat to "$1:$3" comment "\"$_tag\""
+    nft add rule ip mincs forward iifname != "\"$MINC_BR\"" oifname "\"$MINC_BR\"" ip daddr "$1" "$4" dport "$3" accept comment "\"$_tag\""
+  else
+    :;: 'Ingress packet to local ip is DNAT to given container';:
+    iptables -t nat -A POSTROUTING -s "$1" -d "$1" -p "$4" -m "$4" --dport "$2" -j MASQUERADE
+    iptables -t nat -I MINCS_NAT ! -i "$MINC_BR" -p "$4" -m "$4" --dport "$2" -j DNAT --to-destination "$1:$3"
+    :;: 'From host (outside of minc container), accept it.';:
+    iptables -A MINCS -d "$1" ! -i "$MINC_BR" -o "$MINC_BR" -p "$4" -m "$4" --dport "$3" -j ACCEPT
+  fi
+}
+
+unmap_port() { # destip hostport destport proto
+  if [ "$MINC_FW" = "nft" ]; then
+    _tag="minc-port-$1-$2-$3-$4"
+    :;: 'Delete nftables DNAT/forward rules tagged for this port mapping';:
+    _nft_del_by_comment prerouting "$_tag"
+    _nft_del_by_comment output "$_tag"
+    _nft_del_by_comment postrouting "$_tag"
+    _nft_del_by_comment forward "$_tag"
+  else
+    :;: 'Delete DNAT rules';:
+    iptables -t nat -D MINCS_NAT ! -i "$MINC_BR" -p "$4" -m "$4" --dport "$2" -j DNAT --to-destination "$1:$3"
+    iptables -t nat -D POSTROUTING -s "$1" -d "$1" -p "$4" -m "$4" --dport "$2" -j MASQUERADE
+    iptables -D MINCS -d "$1" ! -i "$MINC_BR" -o "$MINC_BR" -p "$4" -m "$4" --dport "$3" -j ACCEPT
+  fi
 }
 
 setup_nat() {
   MINC_BRNET=$(printf "%s\n" "$MINC_BRTMP" | sed s/X/0/g)
   :;: 'Setup NAT (Masquerade & local forwarding) rules';:
+  if [ "$MINC_FW" = "nft" ]; then
+    # Dedicated "table ip mincs" keeps all MINCS firewall/NAT rules isolated
+    # from host rules and allows clean teardown via "nft delete table ip mincs".
+    nft -f - << EOF
+table ip mincs {
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    iifname "$MINC_BR" accept
+    oifname "$MINC_BR" ct state related,established accept
+  }
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+  }
+  chain output {
+    type nat hook output priority -100; policy accept;
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $MINC_BRNET oifname != "$MINC_BR" masquerade
+  }
+}
+EOF
+  else
+    iptables -I FORWARD -i "$MINC_BR" -j ACCEPT
+    iptables -I FORWARD -o "$MINC_BR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+      iptables -I FORWARD -o "$MINC_BR" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    iptables -N MINCS
+    iptables -I FORWARD -o "$MINC_BR" -j MINCS
 
-  iptables -I FORWARD -i "$MINC_BR" -j ACCEPT
-  iptables -I FORWARD -o "$MINC_BR" -m state --state RELATED,ESTABLISHED -j ACCEPT
-  iptables -N MINCS
-  iptables -I FORWARD -o "$MINC_BR" -j MINCS
-
-  iptables -t nat -I POSTROUTING -s "$MINC_BRNET" ! -o "$MINC_BR" -j MASQUERADE
-  iptables -t nat -N MINCS_NAT
-  iptables -t nat -A MINCS_NAT -i "$MINC_BR" -j RETURN
-  iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j MINCS_NAT
-  iptables -t nat -A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j MINCS_NAT
+    iptables -t nat -I POSTROUTING -s "$MINC_BRNET" ! -o "$MINC_BR" -j MASQUERADE
+    iptables -t nat -N MINCS_NAT
+    iptables -t nat -A MINCS_NAT -i "$MINC_BR" -j RETURN
+    iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j MINCS_NAT
+    iptables -t nat -A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j MINCS_NAT
+  fi
   echo 1 > /proc/sys/net/ipv4/ip_forward
 }
 
 discard_nat() {
+  if [ "$MINC_FW" = "nft" ]; then
+    nft delete table ip mincs 2>/dev/null ||:
+    return 0
+  fi
   MINC_BRNET=$(printf "%s\n" "$MINC_BRTMP" | sed s/X/0/g)
   :;: 'ignore errors on discarding rules';:
   set +e
-  iptables -D FORWARD -o "$MINC_BR" -m state --state RELATED,ESTABLISHED -j ACCEPT
+  iptables -D FORWARD -o "$MINC_BR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+  iptables -D FORWARD -o "$MINC_BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
   iptables -D FORWARD -i "$MINC_BR" -j ACCEPT
   iptables -D FORWARD -o "$MINC_BR" -j MINCS
   iptables -X MINCS
@@ -113,10 +183,14 @@ setup_mincbr() {
   ip link set "$MINC_BR" up
 }
 
-mkmincbr(){
+mkmincbr() {
   if [ -d "/sys/class/net/$MINC_BR/bridge" ] || br_show | grep -qw "$MINC_BR" ; then
     ip addr show dev "$MINC_BR" | grep -wq inet || setup_mincbr
-    iptables-save | grep -qi minc || setup_nat
+    if [ "$MINC_FW" = "nft" ]; then
+      nft list table ip mincs > /dev/null 2>&1 || setup_nat
+    else
+      iptables-save | grep -qi minc || setup_nat
+    fi
   else
     :;: 'Add a bridge for mincs';:
     br_addbr "$MINC_BR"

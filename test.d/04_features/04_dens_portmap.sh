@@ -21,4 +21,11 @@ delmincip veth0-test1
 IP3=$(_get_unused_ipaddr veth0-test3)
 test "$IP3" = "192.168.139.2/24"
 
+# Verify firewall backend detection (prefers nft when available)
+if command -v nft > /dev/null 2>&1; then
+  [ "$MINC_FW" = "nft" ]
+else
+  [ "$MINC_FW" = "iptables" ]
+fi
+
 rm -f "$MINC_LEASE"
