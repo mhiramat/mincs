@@ -33,3 +33,16 @@ test "$QEMU_ARCH" = "s390x"
 
 prepare_arch uml
 test "$ARCH" = "um"
+
+# Verify VM memory sizing helper
+[ "$(resolve_vm_mem "")" = "2G" ]
+[ "$(resolve_vm_mem "512M")" = "512M" ]
+[ "$(resolve_vm_mem "536870912")" = "512M" ]
+[ "$(resolve_vm_mem "1024")" = "128M" ]
+
+# Verify rootless QEMU user-mode networking + hostfwd translation
+UNET=$(build_qemu_usernet_opts "8080:80 5353:53:udp 9000")
+printf "%s\n" "$UNET" | grep -q "user,id=net0"
+printf "%s\n" "$UNET" | grep -q "hostfwd=tcp::8080-:80"
+printf "%s\n" "$UNET" | grep -q "hostfwd=udp::5353-:53"
+printf "%s\n" "$UNET" | grep -q "hostfwd=tcp::9000-:9000"

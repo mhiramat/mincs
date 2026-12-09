@@ -1,99 +1,234 @@
 #!/bin/sh
-# minc-moult: MINC-container run in cross arch by qemu-system
+# minc-moult: MINC-container runner in micro-VM (QEMU / User-Mode Linux)
 #
 # Copyright (C) 2016 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
+#
+# Provides hardware-virtualized container isolation using Ermine (minimal
+# Linux kernel + BusyBox initramfs). Supports:
+#   - High-speed host directory sharing via virtiofs (when virtiofsd is present)
+#     with automatic fallback to VirtIO 9p (or UML hostfs).
+#   - Resource sizing from MINC_MEM_LIMIT and MINC_CPUMASK.
+#   - Rootless QEMU user-mode networking with hostfwd port mapping.
 
-# Normalize ARCH and setup qemu related variables
+# Resolve VM memory size from MINC_MEM_LIMIT (defaults to 2G).
+# Accepts suffixes (K/M/G) or raw byte counts (converted to MiB, min 128M).
+resolve_vm_mem() { # [limit]
+  _lim=${1:-}
+  if [ -z "$_lim" ]; then
+    echo "2G"
+    return 0
+  fi
+  case "$_lim" in
+    *[GgMmKk])
+      echo "$_lim"
+      ;;
+    *[!0-9]*)
+      echo "2G"
+      ;;
+    *)
+      _mb=$(( _lim / 1048576 ))
+      [ "$_mb" -lt 128 ] && _mb=128
+      echo "${_mb}M"
+      ;;
+  esac
+}
+
+# Build QEMU user-mode networking (-netdev user) option string with optional
+# hostfwd entries translated from MINC_PORT_MAP (for rootless QEMU mode).
+build_qemu_usernet_opts() { # [port_map_list]
+  _net="user,id=net0"
+  for _p in ${1:-}; do
+    _proto=tcp
+    _hport=${_p%%:*}
+    _rest=${_p#*:}
+    if [ "$_rest" = "$_p" ]; then
+      _cport=$_hport
+    else
+      _cport=${_rest%%:*}
+      _p2=${_rest#*:}
+      if [ "$_p2" != "$_rest" ] && [ -n "$_p2" ]; then
+        _proto=$_p2
+      fi
+    fi
+    _net="${_net},hostfwd=${_proto}::${_hport}-:${_cport}"
+  done
+  printf "%s\n" "$_net"
+}
+
+# Locate virtiofsd binary (may live under /usr/libexec on Debian/Fedora/Ubuntu).
+find_virtiofsd() {
+  if command -v virtiofsd > /dev/null 2>&1; then
+    command -v virtiofsd
+  elif [ -x /usr/libexec/virtiofsd ]; then
+    echo /usr/libexec/virtiofsd
+  elif [ -x /usr/lib/qemu/virtiofsd ]; then
+    echo /usr/lib/qemu/virtiofsd
+  else
+    return 1
+  fi
+}
+
+# Normalize ARCH and setup QEMU-related variables.
 prepare_arch() { # arch
   ARCH=${1:-}
   HOSTARCH=$(uname -m)
   [ -z "$ARCH" ] && ARCH=$HOSTARCH
   NR_CPUS=$(nproc 2>/dev/null) || NR_CPUS=1
+  QEMU_OPT=${QEMU_OPT:-}
+
   case "$ARCH" in
-  x86_64|amd64)
-    ARCH=x86_64
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=$ARCH
-    QEMU_OPT="${QEMU_OPT:-} -M pc -enable-kvm"
-    ;;
-  i[3456]86)
-    ARCH=i386
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=$ARCH
-    QEMU_OPT="${QEMU_OPT:-} -M pc -enable-kvm"
-    ;;
-  arm|armv7l)
-    ARCH=arm
-    QEMU_TTY=ttyAMA0
-    QEMU_ARCH=$ARCH
-    QEMU_OPT="${QEMU_OPT:-} -M virt"
-    if [ "$NR_CPUS" -gt 3 ]; then
-      NR_CPUS=2
-    fi
-    ;;
-  aarch64|arm64)
-    ARCH=arm64
-    QEMU_TTY=ttyAMA0
-    QEMU_ARCH=aarch64
-    QEMU_OPT="${QEMU_OPT:-} -M virt -M gic-version=3 -cpu cortex-a57"
-    ;;
-  um|uml)
-    ARCH=um
-    QEMU_TTY=tty0
-    ;;
-  # we only support ppc64le
-  powerpc64|ppc64|ppc64le|powerpc64le|powerpc|ppc)
-    ARCH=powerpc
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=ppc64le
-    QEMU_OPT="${QEMU_OPT:-} -M pseries -cpu POWER7"
-    ;;
-  # we only support riscv64
-  riscv64|riscv)
-    ARCH=riscv
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=riscv64
-    QEMU_OPT="${QEMU_OPT:-} -M virt -cpu rv64"
-    ;;
-  loongarch64|loongarch)
-    ARCH=loongarch
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=loongarch64
-    QEMU_OPT="${QEMU_OPT:-} -M virt "
-    ;;
-  s390|s390x)
-    ARCH=s390
-    # shellcheck disable=SC2034
-    QEMU_TTY=ttyS0
-    QEMU_ARCH=s390x
-    QEMU_OPT="${QEMU_OPT:-} -M s390-ccw-virtio -cpu max,zpci=on"
-    ;;
-  *)
-    echo "Sorry, $ARCH is not supported yet."
-    exit 1
-    ;;
+    x86_64|amd64)
+      ARCH=x86_64
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=$ARCH
+      if [ "$HOSTARCH" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        QEMU_OPT="$QEMU_OPT -M q35 -enable-kvm -cpu host"
+      else
+        QEMU_OPT="$QEMU_OPT -M q35"
+      fi
+      ;;
+    i[3456]86)
+      ARCH=i386
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=$ARCH
+      if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        QEMU_OPT="$QEMU_OPT -M pc -enable-kvm"
+      else
+        QEMU_OPT="$QEMU_OPT -M pc"
+      fi
+      ;;
+    arm|armv7l)
+      ARCH=arm
+      QEMU_TTY=ttyAMA0
+      QEMU_ARCH=$ARCH
+      QEMU_OPT="$QEMU_OPT -M virt"
+      if [ "$NR_CPUS" -gt 3 ]; then
+        NR_CPUS=2
+      fi
+      ;;
+    aarch64|arm64)
+      ARCH=arm64
+      QEMU_TTY=ttyAMA0
+      QEMU_ARCH=aarch64
+      if [ "$HOSTARCH" = "aarch64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        QEMU_OPT="$QEMU_OPT -M virt,gic-version=3 -enable-kvm -cpu host"
+      else
+        QEMU_OPT="$QEMU_OPT -M virt -M gic-version=3 -cpu cortex-a57"
+      fi
+      ;;
+    um|uml)
+      ARCH=um
+      QEMU_TTY=tty0
+      ;;
+    # we only support ppc64le
+    powerpc64|ppc64|ppc64le|powerpc64le|powerpc|ppc)
+      ARCH=powerpc
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=ppc64le
+      QEMU_OPT="$QEMU_OPT -M pseries -cpu POWER7"
+      ;;
+    # we only support riscv64
+    riscv64|riscv)
+      ARCH=riscv
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=riscv64
+      QEMU_OPT="$QEMU_OPT -M virt -cpu rv64"
+      ;;
+    loongarch64|loongarch)
+      ARCH=loongarch
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=loongarch64
+      QEMU_OPT="$QEMU_OPT -M virt"
+      ;;
+    s390|s390x)
+      ARCH=s390
+      # shellcheck disable=SC2034
+      QEMU_TTY=ttyS0
+      QEMU_ARCH=s390x
+      QEMU_OPT="$QEMU_OPT -M s390-ccw-virtio -cpu max,zpci=on"
+      ;;
+    *)
+      echo "Sorry, $ARCH is not supported yet." 1>&2
+      exit 1
+      ;;
   esac
 }
 
-# Launch qemu for given arch. If you'd like initrd, you need to pass
-# "root=/dev/ram0 rootfstype=ext2" to kernel_opt
+# Launch QEMU or UML for given arch. If you'd like initrd, pass
+# "root=/dev/ram0 rootfstype=ext2" in kernel_opt.
 minc_moult() { # arch virtdir kernel_opt
   ERMINEDIR=$LIBEXEC/ermine
   prepare_arch "$1"
-  [ "$ARCH" = "um" ] && exec "$ERMINEDIR/vmlinuz.$ARCH" mem=2G \
-	  initrd="$ERMINEDIR/initramfs.$ARCH" hostfs="$2" con0=fd:0,fd:1 con1=null con=pts "$3" console=ttyS0
+  VM_MEM=$(resolve_vm_mem "${MINC_MEM_LIMIT:-}")
+
+  if [ "$ARCH" = "um" ]; then
+    # User-Mode Linux runs the Linux kernel directly as a host process
+    exec "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
+      "initrd=$ERMINEDIR/initramfs.$ARCH" "hostfs=$2" \
+      con0=fd:0,fd:1 con1=null con=pts "$3" console=ttyS0
+  fi
+
+  # Configure VM networking:
+  # - Privileged mode with MINC_IP uses a host TAP attached to mincbr0.
+  # - Rootless mode uses QEMU user-mode networking (SLIRP) with hostfwd rules.
   if [ -n "${MINC_IP:-}" ]; then
-    :;: 'Setup qemu network option with scripts';:
+    :;: 'Setup qemu TAP network option with scripts';:
     [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
     QEMU_OPT="$QEMU_OPT \
-	    -netdev type=tap,script=$LIBEXEC/ermine-ifup,downscript=no,id=net0 \
-	    -device virtio-net-pci,netdev=net0"
+      -netdev type=tap,script=$LIBEXEC/ermine-ifup,downscript=no,id=net0 \
+      -device virtio-net-pci,netdev=net0"
+  elif [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    :;: 'Setup rootless qemu user-mode networking';:
+    _usernet=$(build_qemu_usernet_opts "${MINC_PORT_MAP:-}")
+    QEMU_OPT="$QEMU_OPT -netdev $_usernet -device virtio-net-pci,netdev=net0"
   fi
+
+  # Prefer virtiofs when virtiofsd is available (much faster than 9p);
+  # set MINC_QEMU_FS=9p to force 9p fallback.
+  VIRTIOFSD_PID=
+  VIRTIOFS_SOCK="$2/virtiofs.sock"
+  VIRTIOFSD_BIN=$(find_virtiofsd 2>/dev/null ||:)
+  if [ "${MINC_QEMU_FS:-auto}" != "9p" ] && [ -n "$VIRTIOFSD_BIN" ]; then
+    :;: 'Start virtiofsd for high-performance host directory sharing';:
+    rm -f "$VIRTIOFS_SOCK"
+    "$VIRTIOFSD_BIN" --socket-path="$VIRTIOFS_SOCK" --shared-dir="$2" \
+      --sandbox=none > /dev/null 2>&1 &
+    VIRTIOFSD_PID=$!
+    _tries=0
+    while [ ! -S "$VIRTIOFS_SOCK" ] && [ "$_tries" -lt 50 ]; do
+      sleep 0.05 2>/dev/null || sleep 1
+      _tries=$((_tries + 1))
+    done
+    if [ -S "$VIRTIOFS_SOCK" ]; then
+      FS_OPT="-object memory-backend-memfd,id=mem,size=$VM_MEM,share=on \
+        -numa node,memdev=mem \
+        -chardev socket,id=char0,path=$VIRTIOFS_SOCK \
+        -device vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=minc"
+    else
+      kill "$VIRTIOFSD_PID" 2>/dev/null ||:
+      VIRTIOFSD_PID=
+      FS_OPT="-virtfs local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
+    fi
+  else
+    FS_OPT="-virtfs local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
+  fi
+
+  if [ -n "$VIRTIOFSD_PID" ]; then
+    _rc=0
+    # shellcheck disable=SC2086
+    "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
+      -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
+      -smp "$NR_CPUS" -nographic -append "$3 console=tty0" -device virtio-rng-pci \
+      $FS_OPT || _rc=$?
+    kill "$VIRTIOFSD_PID" 2>/dev/null ||:
+    rm -f "$VIRTIOFS_SOCK"
+    return "$_rc"
+  fi
+
   # shellcheck disable=SC2086
-  exec "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m 2G \
+  exec "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
     -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
     -smp "$NR_CPUS" -nographic -append "$3 console=tty0" -device virtio-rng-pci \
-    -virtfs "local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
+    $FS_OPT
 }
-
