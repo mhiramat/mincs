@@ -4,8 +4,8 @@
 # Copyright (C) 2017 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 
-set -e
-test "$MINC_DEBUG" && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
 :;: 'Get ftrace directory via tracefs or debugfs mountpoint';:
 TRACEDIR=$(awk '$3 == "tracefs" {print $2; exit}' /proc/mounts)

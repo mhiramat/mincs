@@ -161,7 +161,7 @@ if [ -n "$SCRIPT" ] && [ -f "$SCRIPT" ]; then
   # Build install script
   cat > "$RD/install.sh" << EOF
 #!/bin/sh
-set -e
+set -eu
 . /opt/libexec/$(basename "$SCRIPT")
 install_command
 EOF
@@ -235,7 +235,7 @@ mksquashfs "$RD" "$SFS"
 SIZE=$(stat --format=%s "$SFS")
 cat > "$MINC_TMPDIR/polecat.sh" << EOF
 #!/bin/sh
-set -e
+set -eu
 SELF=\$0
 SIZE=$SIZE
 TOTAL=\$(stat --format=%s "\$SELF")
@@ -249,7 +249,7 @@ export MINC_CPUMASK=
 export MINC_NETNS=
 export MINC_NETMODE=
 export MINC_PIVOT=0
-[ "\$MINC_DEBUG" ] || export MINC_DEBUG=
+[ -n "\${MINC_DEBUG:-}" ] || export MINC_DEBUG=
 export MINC_USE_DEV=
 export MINC_MNT_DEBUGFS=
 export MINC_UTSNAME=

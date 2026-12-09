@@ -4,8 +4,8 @@
 # Copyright (C) 2015 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 
-set -e
-[ "$MINC_DEBUG" ] && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
 LIBEXEC=$(dirname "$0")
 MINCCOAT=$LIBEXEC/minc-coat
@@ -54,7 +54,7 @@ fabricate() { # image-id
 # Import a rootdir to the image directory
 import() { # rootdir
   test -d "$1"
-  if [ -n "$MINC_IMPORT_UUID" ] ;then
+  if [ -n "${MINC_IMPORT_UUID:-}" ] ;then
     UUID=$MINC_IMPORT_UUID
   else
     UUID=$(tar -c "$1" 2>/dev/null | sha256sum | cut -f 1 -d " ")
@@ -67,8 +67,8 @@ import() { # rootdir
   mkdir -p "$BASEDIR"
   cp -a "$1" "$BASEDIR/root"
   (cd "$BASEDIR" && ln -s root storage)
-  test -n "$MINC_BASE_UUID" && echo "$MINC_BASE_UUID" > "$BASEDIR/baseid"
-  test -n "$MINC_IMPORT_NAME" && echo "$MINC_IMPORT_NAME" > "$BASEDIR/name"
+  [ -n "${MINC_BASE_UUID:-}" ] && echo "$MINC_BASE_UUID" > "$BASEDIR/baseid"
+  [ -n "${MINC_IMPORT_NAME:-}" ] && echo "$MINC_IMPORT_NAME" > "$BASEDIR/name"
   echo "$UUID"
 }
 
@@ -126,7 +126,7 @@ remove_image() { # uuid
 commit() { # uuid
   test "$1"
   test -d "$MINCS_CONTAINERS/$1/storage"
-  if [ -z "$MINC_IMPORT_NAME" ] && [ -f "$MINCS_CONTAINERS/$1/utsname" ]; then
+  if [ -z "${MINC_IMPORT_NAME:-}" ] && [ -f "$MINCS_CONTAINERS/$1/utsname" ]; then
     MINC_IMPORT_NAME=$(cat "$MINCS_CONTAINERS/$1/utsname")
   fi
   MINC_BASE_UUID=$(cat "$MINCS_CONTAINERS/$1/baseid")
@@ -141,7 +141,7 @@ pull_image() { # UUID
 
 LONG=""
 WINDOW="1-12"
-if [ -n "$MINC_LONG_ID" ]; then
+if [ -n "${MINC_LONG_ID:-}" ]; then
   LONG="							"
   WINDOW="1-64"
 fi

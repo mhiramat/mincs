@@ -10,33 +10,33 @@ MINCCORE=$LIBEXEC/minc-core
 MINCDENS=$LIBEXEC/minc-dens
 
 # Exit if any errors
-set -e
-test "$MINC_DEBUG" && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
 :;: 'Ignore signal interrupts';:
 trap '' INT QUIT
 
 :;: "Ensure parameters are set";:
-test "$MINC_BASEDIR"
-test -d "$MINC_TMPDIR"
+test "${MINC_BASEDIR:-}"
+test -d "${MINC_TMPDIR:-}"
 
 :;: "Save current setting parameters" ;:
 env | grep ^MINC_ > "$MINC_TMPDIR/settings"
 
-TRAPCMD=$MINC_BACKGROUND
+TRAPCMD=${MINC_BACKGROUND:-}
 cleanup_exec() {
   rm -f "$MINC_TMPDIR/pid"
   [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
 }
 trap cleanup_exec EXIT
 
-if [ -n "$MINC_BACKGROUND" ]; then
+if [ -n "${MINC_BACKGROUND:-}" ]; then
   :;: 'Ignore SIGHUP';:
   trap "" HUP
 fi
 
 port_mapping() {
-  if [ -n "$MINC_PORT_MAP" ] ; then
+  if [ -n "${MINC_PORT_MAP:-}" ] ; then
     :;: 'Map container port to host port (DNAT)';:
     for p in $MINC_PORT_MAP; do
       addmincport "$MINC_IP" "$p"
@@ -46,8 +46,8 @@ port_mapping() {
   fi
 }
 
-if [ -n "$MINC_QEMU" ]; then
-  if [ -z "$MINC_NOPRIV" ]; then
+if [ -n "${MINC_QEMU:-}" ]; then
+  if [ -z "${MINC_NOPRIV:-}" ]; then
     # shellcheck disable=SC1090
     . "$MINCDENS"
     mkmincbr
@@ -66,7 +66,7 @@ if [ -n "$MINC_QEMU" ]; then
   fi
 fi
 
-if [ -n "$MINC_NETNS" ]; then
+if [ -n "${MINC_NETNS:-}" ]; then
   :;: "Setup Network Namespace";:
   ip netns add "$MINC_NETNS"
   TRAPCMD="ip netns del $MINC_NETNS; $TRAPCMD"
@@ -98,11 +98,11 @@ else
 fi
 
 echo nameserver 8.8.8.8 > "$MINC_TMPDIR/resolv.conf"
-[ -n "$MINC_UTSNAME" ] || MINC_UTSNAME=$(hostname)
+[ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
 echo "127.0.0.1	localhost" > "$MINC_TMPDIR/hosts"
 ip a | grep -w inet | sed 's/.*inet \([0-9.]*\)[^0-9]*.*/\1/' | xargs printf "%s\t$MINC_UTSNAME\n" >> "$MINC_TMPDIR/hosts"
 
-if [ -n "$MINC_CPUMASK" ]; then
+if [ -n "${MINC_CPUMASK:-}" ]; then
   :;: "Setup CPU limitations by CPUSET";:
   taskset -ap "$MINC_CPUMASK" $$ > /dev/null
 fi
@@ -116,7 +116,7 @@ if [ -n "$CAGECMD" ]; then
 fi
 
 if [ -n "${MINC_FTRACE:-}" ] && [ -f "$MINC_FTRACE" ]; then
-  if [ -n "$MINC_NOPRIV" ]; then
+  if [ -n "${MINC_NOPRIV:-}" ]; then
     echo "You can not control ftrace in non-privilege container"
     exit 1
   fi
@@ -135,6 +135,6 @@ trap 'forward_sig QUIT' QUIT
 
 :;: 'Enter new namespace and execute command';:
 UNSHARE_OPT=
-[ -n "$MINC_NOPRIV" ] && UNSHARE_OPT=--map-root-user
+[ -n "${MINC_NOPRIV:-}" ] && UNSHARE_OPT=--map-root-user
 # shellcheck disable=SC2086
 $IP_NETNS unshare $UNSHARE_OPT -iumpf "$MINCCORE" "$@"

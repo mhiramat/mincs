@@ -6,6 +6,8 @@
 
 # Usage: ./unpackage <target file> <host pubkey>
 
+set -eu
+
 HOST_PUBKEY=${2:-}
 CLIENT_PRIKEY=client_private.pem
 

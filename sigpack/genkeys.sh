@@ -4,6 +4,8 @@
 # Copyright (C) 2016 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 
+set -eu
+
 usage(){
   echo "$0 - create RSA keypair"
   echo "Usage: $0 key-pair-name"

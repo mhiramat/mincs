@@ -7,8 +7,8 @@ LIBEXEC=$(dirname "$0")
 MINCHUNT=$LIBEXEC/minc-hunt
 
 # usage: minc-leash ROOTDIR [COMMAND]
-set -e
-test "$MINC_DEBUG" && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
 # wash : wash up the given environment variables
 wash() { # pattern
@@ -29,7 +29,7 @@ CAPSH_EXEC=
 CAPSH_SHELL_OPT=
 if test "${MINC_PIVOT:-0}" -ne 1 && command -v capsh > /dev/null 2>&1; then
   :;: 'Drop cap_sys_chroot to prohibit chroot-breakout';:
-  MINC_DROPCAPS="${MINC_DROPCAPS:+$MINC_DROPCAPS,}cap_sys_chroot"
+  MINC_DROPCAPS="${MINC_DROPCAPS:+${MINC_DROPCAPS},}cap_sys_chroot"
   :;: 'Check capsh --exec or --shell is supported';:
   if capsh -h 2>&1 | grep -q "^ *--exec" ; then
     CAPSH_EXEC=1
@@ -46,7 +46,7 @@ if test "${MINC_PIVOT:-0}" -ne 1 && command -v capsh > /dev/null 2>&1; then
   fi
 else
   :;: 'No capsh found, fallback to chroot + pivot_root magic';:
-  if [ -n "$MINC_DROPCAPS" ]; then
+  if [ -n "${MINC_DROPCAPS:-}" ]; then
     echo "Error: Failed to drop capabilities because there is no capsh."
     exit 1
   fi

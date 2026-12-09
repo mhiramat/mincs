@@ -12,7 +12,7 @@ CPUCG=$CGROOT/cpu/mincs/$CGNAME
 PIDCG=$CGROOT/pids/mincs/$CGNAME
 CGDIRS=
 
-set -e
+set -eu
 
 is_cgroup_v2() {
   [ -f "$CGROOT/cgroup.controllers" ]
@@ -22,11 +22,11 @@ cleanup_cages() { # dirs
   if is_cgroup_v2; then
     echo $$ > "$CGROOT/cgroup.procs" 2>/dev/null ||:
   else
-    [ -n "$MINC_MEM_LIMIT" ] && echo $$ > "$CGROOT/memory/tasks"
-    if [ -n "$MINC_CPU_SHARES" ] || [ -n "$MINC_CPU_QUOTA" ]; then
+    [ -n "${MINC_MEM_LIMIT:-}" ] && echo $$ > "$CGROOT/memory/tasks"
+    if [ -n "${MINC_CPU_SHARES:-}" ] || [ -n "${MINC_CPU_QUOTA:-}" ]; then
       echo $$ > "$CGROOT/cpu/tasks"
     fi
-    [ -n "$MINC_PID_MAX" ] && echo $$ > "$CGROOT/pids/tasks"
+    [ -n "${MINC_PID_MAX:-}" ] && echo $$ > "$CGROOT/pids/tasks"
   fi
   rmdir "$@"
 }
@@ -40,22 +40,22 @@ enable_v2_controller() { # controller
 if [ "x${1:-}" = "x--prepare" ]; then
   :;: "Prepare Cgroups if needed";:
   if is_cgroup_v2; then
-    if [ -n "$MINC_MEM_LIMIT" ] || [ -n "$MINC_CPU_SHARES" ] || \
-       [ -n "$MINC_CPU_QUOTA" ] || [ -n "$MINC_PID_MAX" ]; then
+    if [ -n "${MINC_MEM_LIMIT:-}" ] || [ -n "${MINC_CPU_SHARES:-}" ] || \
+       [ -n "${MINC_CPU_QUOTA:-}" ] || [ -n "${MINC_PID_MAX:-}" ]; then
       mkdir -p "$CGV2DIR"
-      [ -n "$MINC_MEM_LIMIT" ] && enable_v2_controller memory
-      if [ -n "$MINC_CPU_SHARES" ] || [ -n "$MINC_CPU_QUOTA" ]; then
+      [ -n "${MINC_MEM_LIMIT:-}" ] && enable_v2_controller memory
+      if [ -n "${MINC_CPU_SHARES:-}" ] || [ -n "${MINC_CPU_QUOTA:-}" ]; then
         enable_v2_controller cpu
       fi
-      [ -n "$MINC_PID_MAX" ] && enable_v2_controller pids
+      [ -n "${MINC_PID_MAX:-}" ] && enable_v2_controller pids
       echo "cleanup_cages $CGV2DIR"
     fi
   else
-    [ -n "$MINC_MEM_LIMIT" ] && CGDIRS="$CGDIRS $MEMCG"
-    if [ -n "$MINC_CPU_SHARES" ] || [ -n "$MINC_CPU_QUOTA" ]; then
+    [ -n "${MINC_MEM_LIMIT:-}" ] && CGDIRS="$CGDIRS $MEMCG"
+    if [ -n "${MINC_CPU_SHARES:-}" ] || [ -n "${MINC_CPU_QUOTA:-}" ]; then
       CGDIRS="$CGDIRS $CPUCG"
     fi
-    [ -n "$MINC_PID_MAX" ] && CGDIRS="$CGDIRS $PIDCG"
+    [ -n "${MINC_PID_MAX:-}" ] && CGDIRS="$CGDIRS $PIDCG"
     if [ -n "$CGDIRS" ]; then
       # shellcheck disable=SC2086
       mkdir -p $CGDIRS
@@ -72,60 +72,60 @@ fi
 # MINC_PID_MAX - The max number of PID
 
 if is_cgroup_v2; then
-  if [ -n "$MINC_MEM_LIMIT" ] || [ -n "$MINC_CPU_SHARES" ] || \
-     [ -n "$MINC_CPU_QUOTA" ] || [ -n "$MINC_PID_MAX" ]; then
+  if [ -n "${MINC_MEM_LIMIT:-}" ] || [ -n "${MINC_CPU_SHARES:-}" ] || \
+     [ -n "${MINC_CPU_QUOTA:-}" ] || [ -n "${MINC_PID_MAX:-}" ]; then
     test -d "$CGV2DIR"
-    if [ -n "$MINC_MEM_LIMIT" ]; then
+    if [ -n "${MINC_MEM_LIMIT:-}" ]; then
       echo "$MINC_MEM_LIMIT" > "$CGV2DIR/memory.max"
-      if [ -n "$MINC_MEM_SWAP" ] && [ -f "$CGV2DIR/memory.swap.max" ]; then
+      if [ -n "${MINC_MEM_SWAP:-}" ] && [ -f "$CGV2DIR/memory.swap.max" ]; then
         echo "$MINC_MEM_SWAP" > "$CGV2DIR/memory.swap.max"
       fi
     fi
-    if [ -n "$MINC_CPU_SHARES" ]; then
+    if [ -n "${MINC_CPU_SHARES:-}" ]; then
       WEIGHT=$(( (MINC_CPU_SHARES * 100 + 512) / 1024 ))
       [ "$WEIGHT" -lt 1 ] && WEIGHT=1
       [ "$WEIGHT" -gt 10000 ] && WEIGHT=10000
       echo "$WEIGHT" > "$CGV2DIR/cpu.weight"
     fi
-    if [ -n "$MINC_CPU_QUOTA" ]; then
+    if [ -n "${MINC_CPU_QUOTA:-}" ]; then
       if [ "$MINC_CPU_QUOTA" = "-1" ]; then
         echo "max 100000" > "$CGV2DIR/cpu.max"
       else
         echo "$MINC_CPU_QUOTA 100000" > "$CGV2DIR/cpu.max"
       fi
     fi
-    if [ -n "$MINC_PID_MAX" ]; then
+    if [ -n "${MINC_PID_MAX:-}" ]; then
       echo "$MINC_PID_MAX" > "$CGV2DIR/pids.max"
     fi
     echo $$ > "$CGV2DIR/cgroup.procs"
   fi
 else
-  if [ -n "$MINC_MEM_LIMIT" ]; then
+  if [ -n "${MINC_MEM_LIMIT:-}" ]; then
     :;: 'Set cgroups memory limit';:
     test -d "$MEMCG"
     echo "$MINC_MEM_LIMIT" > "$MEMCG/memory.limit_in_bytes"
-    [ -n "$MINC_MEM_SWAP" ] && \
+    [ -n "${MINC_MEM_SWAP:-}" ] && \
       echo "$MINC_MEM_SWAP" > "$MEMCG/memory.memsw.limit_in_bytes"
-    [ -n "$MINC_MEM_KMEM" ] && \
+    [ -n "${MINC_MEM_KMEM:-}" ] && \
       echo "$MINC_MEM_KMEM" > "$MEMCG/memory.kmem.limit_in_bytes"
     echo $$ > "$MEMCG/tasks"
   fi
 
-  if [ -n "$MINC_CPU_SHARES" ]; then
+  if [ -n "${MINC_CPU_SHARES:-}" ]; then
     :;: 'Set cgroups CPU share limit';:
     test -d "$CPUCG"
     echo "$MINC_CPU_SHARES" > "$CPUCG/cpu.shares"
     echo $$ > "$CPUCG/tasks"
   fi
 
-  if [ -n "$MINC_CPU_QUOTA" ]; then
+  if [ -n "${MINC_CPU_QUOTA:-}" ]; then
     :;: 'Set cgroups CPU quota limit';:
     test -d "$CPUCG"
     echo "$MINC_CPU_QUOTA" > "$CPUCG/cpu.cfs_quota_us"
     echo $$ > "$CPUCG/tasks"
   fi
 
-  if [ -n "$MINC_PID_MAX" ]; then
+  if [ -n "${MINC_PID_MAX:-}" ]; then
     :;: 'Set cgroups max PID limit';:
     test -d "$PIDCG"
     echo "$MINC_PID_MAX" > "$PIDCG/pids.max"

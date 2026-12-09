@@ -44,7 +44,7 @@ pull_layers() { # manifest repo token
   jq -r '.layers[].digest' < "$1" | while read -r d; do pull_layer "$d" "$2" "$3" ; done
 }
 
-set -e
+set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
 
 REPO=${1:-}

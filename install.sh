@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 [ -z "${PREFIX:-}" ] && PREFIX=/usr/local
 [ -z "${LIBEXEC:-}" ] && LIBEXEC=$PREFIX/libexec
 BIN=$PREFIX/bin

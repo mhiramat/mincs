@@ -6,6 +6,8 @@
 
 # Usage: ./package <target-file> [client pubkey]
 
+set -eu
+
 HOST_PRIKEY=host_private.pem
 CLIENT_PUBKEY=${2:-}
 TARGET=${1:-}

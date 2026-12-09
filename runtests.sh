@@ -5,7 +5,7 @@
 # Copyright (C) 2017 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 
-set -e
+set -eu
 
 usage() {
   cat << EOF

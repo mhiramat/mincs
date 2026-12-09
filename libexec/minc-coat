@@ -4,16 +4,16 @@
 # Copyright (C) 2015 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 
-set -e
-test "$MINC_DEBUG" && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 
 # usage: minc-coat bind TMPDIR BASEDIR
 #        minc-coat unbind TMPDIR
-CMD=$1
-TMPDIR=$2
+CMD=${1:-}
+TMPDIR=${2:-}
 
 if [ "$CMD" = bind ]; then
-  BASEDIR=$3
+  BASEDIR=${3:-}
 
   # Check parameters
   test -d "$TMPDIR"
@@ -28,7 +28,7 @@ if [ "$CMD" = bind ]; then
   WD=$TMPDIR/work
   mkdir -p "$RD" "$UD" "$WD"
 
-  if [ -n "$MINC_DIRECT" ]; then
+  if [ -n "${MINC_DIRECT:-}" ]; then
     :;: 'For direct mode, we just bind given dir to mountpoint';:
     mount -o bind "$BASEDIR" "$RD"
   else

@@ -3,7 +3,7 @@
 # Copyright (C) 2016 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 #
-set -e
+set -eu
 
 abspath() {
   (cd "$1" && pwd)

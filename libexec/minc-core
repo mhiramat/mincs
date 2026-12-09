@@ -10,8 +10,8 @@ MINCLEASH=$LIBEXEC/minc-leash
 MINCMOULT=$LIBEXEC/minc-moult
 
 # Exit if any errors
-set -e
-test "$MINC_DEBUG" && set -x
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
 :
 : 'Get the PID in parent namespace from procfs'
 : '(At this point, we still have the procfs in original namespace)'
@@ -20,7 +20,7 @@ MINC_PID=$(cut -f 4 -d" " /proc/self/stat)
 export MINC_PID
 echo "$MINC_PID" > "$MINC_TMPDIR/pid"
 
-if [ -n "$MINC_UTSNAME" ]; then
+if [ -n "${MINC_UTSNAME:-}" ]; then
   :;: 'Setup utsname for this container';:
   hostname "$MINC_UTSNAME"
   echo "$MINC_UTSNAME" > "$MINC_TMPDIR/utsname"
@@ -55,7 +55,7 @@ bindmounts() { # dir(s)
 bindmount2() { # hostpath containerpath
   test -d "$1" && mkdir -p "$RD$2"
   if [ -L "$RD$2" ]; then
-    if [ -n "$MINC_DIRECT" ]; then
+    if [ -n "${MINC_DIRECT:-}" ]; then
       echo "Error: $2 is a symbolic link in container rootfs."\
 	   " We can not bind mount on it."
       return 1
@@ -72,7 +72,7 @@ bindmount2() { # hostpath containerpath
 }
 
 user_bindmount() {
-  if [ -n "$MINC_RWBIND" ]; then
+  if [ -n "${MINC_RWBIND:-}" ]; then
     :;: 'Bind user-defined directories';:
     for i in $MINC_RWBIND; do
       host_p=${i%%:*}
@@ -86,27 +86,27 @@ user_bindmount() {
 bindmount2 "$MINC_TMPDIR/resolv.conf" /etc/resolv.conf
 bindmount2 "$MINC_TMPDIR/hosts" /etc/hosts
 
-if [ -n "$MINC_CROSS_QEMU" ] && [ -x "$MINC_CROSS_QEMU" ]; then
+if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
   :;: 'Bind qemu-user-mode for cross-arch container';:
   mkdir -p "$RD/usr/bin/"
   [ -x "$RD/$MINC_CROSS_QEMU" ] || touch "$RD/$MINC_CROSS_QEMU"
   bindmount "$MINC_CROSS_QEMU"
 fi
 
-if [ -n "$MINC_QEMU" ]; then
+if [ -n "${MINC_QEMU:-}" ]; then
   :
   : 'Enter qemu-system or user-mode-linux container (ermine)'
   :
   # shellcheck disable=SC1090
   . "$MINCMOULT"
   MINC_GUEST_OPT="-r /mnt/root --name $(hostname)"
-  [ -n "$MINC_USE_DEV" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --usedev"
-  [ -n "$MINC_MNT_DEBUGFS" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debugfs"
-  [ "$MINC_PIVOT" -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --pivot"
+  [ -n "${MINC_USE_DEV:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --usedev"
+  [ -n "${MINC_MNT_DEBUGFS:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debugfs"
+  [ "${MINC_PIVOT:-0}" -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --pivot"
 
   :;: 'Since host mounts overlayfs on rootfs, guest skips it.';:
   MINC_GUEST_OPT="$MINC_GUEST_OPT -D"
-  [ -n "$MINC_DEBUG" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debug"
+  [ -n "${MINC_DEBUG:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debug"
   [ $# -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT \"$*\""
 
   :;: 'Prepare run.sh for qemu/um internal container';:
@@ -118,7 +118,7 @@ if [ -n "$MINC_QEMU" ]; then
 
   user_bindmount
 
-  minc_moult "$MINC_ARCH" "$MINC_TMPDIR" "ro quiet ${MINC_KERNEL_OPT:-}"
+  minc_moult "${MINC_ARCH:-}" "$MINC_TMPDIR" "ro quiet ${MINC_KERNEL_OPT:-}"
   exit $? # failsafe
 fi
 
@@ -129,7 +129,7 @@ if [ ! -L "$RD/etc/mtab" ] && [ -e "$RD/etc/mtab" ]; then
 fi
 
 :;: 'Prepare special device files';:
-if [ -n "$MINC_USE_DEV" ]; then
+if [ -n "${MINC_USE_DEV:-}" ]; then
   :;: 'Directly use devtmpfs for new /dev';:
   mount -t devtmpfs devtmpfs "$RD/dev"
 else
@@ -139,7 +139,7 @@ else
 
   :;: "Get tty or output file" ;:
   TTY=$(tty) || TTY=$(readlink "/proc/$MINC_PID/fd/1")
-  if [ -n "$MINC_OPT_PTY" ]; then
+  if [ -n "${MINC_OPT_PTY:-}" ]; then
     :;: 'This is just a quick hack to show tty in non priv container';:
     touch "$RD$TTY"; bindmount "$TTY"
     touch "$RD/dev/pts/ptmx"; bindmount /dev/pts/ptmx
@@ -163,9 +163,9 @@ fi
 mount -t proc -o ro,nosuid,nodev,noexec proc /proc
 mount -t proc -o rw,nosuid,nodev,noexec,relatime proc "$RD/proc"
 bindmounts /proc/sys /proc/sysrq-trigger /proc/irq /proc/bus
-[ -z "$MINC_NOPRIV" ] && bindmount /sys
+[ -z "${MINC_NOPRIV:-}" ] && bindmount /sys
 
-if [ -z "$MINC_NOPRIV" ] && [ -n "$MINC_MNT_DEBUGFS" ]; then
+if [ -z "${MINC_NOPRIV:-}" ] && [ -n "${MINC_MNT_DEBUGFS:-}" ]; then
   :;: 'Mount debugfs';:
   mount -t debugfs debugfs "$RD/sys/kernel/debug"
 fi
