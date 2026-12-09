@@ -17,7 +17,7 @@
 ! ./minc --env
 ! ./minc --workdir
 ! ./minc --dns
-! ./minc -X
+! DISPLAY="" ./minc -X
 
 # marten subcommands without required args should fail cleanly
 ! ./marten pull
