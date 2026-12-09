@@ -118,14 +118,16 @@ When stronger isolation or cross-kernel testing is required (`minc --qemu` or `m
 
 To keep MINCS maintainable, portable, and reliable across modern and embedded Linux systems, contributors should adhere to the following guidelines:
 
-1. **Strict POSIX Shell Compliance**:
-   - All scripts must pass `shellcheck -s sh` and `sh -n` (`dash`).
+1. **Strict POSIX Shell Compliance & Style Standards**:
+   - All scripts must pass `shellcheck -s sh` and `sh -n` (`dash`), enforced by `test.d/04_features/00_posix_syntax.sh`.
+   - Enable `set -eu` in every executable script and guard optional variables with `${VAR:-}`.
+   - Use 2-space indentation consistently and prefer `[ ... ]` over legacy `test ...` syntax.
    - Use `$(...)` instead of legacy backticks `` `...` ``.
    - Use `[ p ] && [ q ]` and `[ p ] || [ q ]` instead of non-POSIX `[ p -a q ]` / `[ p -o q ]`.
    - Use `printf` instead of `echo -n` or `echo -e`.
    - Use `command -v` instead of `which`.
    - Quote all variable expansions (`"$VAR"`) and argument lists (`"$@"`) to prevent word-splitting and unintended globbing.
-   - Guard optional variables with `${VAR:-}` when `set -u` is enabled.
+   - **Educational Comments**: MINCS serves as a readable reference for learning how Linux containers work under the hood. Keep clear `#` comments explaining kernel primitives and preserve `:;: 'Step description' ;:` trace markers so `--debug` (`set -x`) output reads like a step-by-step walkthrough.
 
 2. **Modern Linux Kernel & Userspace Compatibility**:
    - **Cgroups v1 & v2**: `minc-cage` detects `/sys/fs/cgroup/cgroup.controllers` at runtime to support unified Cgroup v2 hierarchies (`memory.max`, `cpu.weight`, `cpu.max`, `pids.max`) while retaining Cgroup v1 support for older kernels.
