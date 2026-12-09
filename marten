@@ -43,6 +43,21 @@ do_list() { # command [opts..]
   "$MINCFARM" "$cmd"
 }
 
+# extract_layer_tar: extract a layer tar stream from stdin into target dir.
+# When running rootless, try extracting inside a user namespace with --map-auto
+# so file ownerships map cleanly into subordinate UIDs; fall back to
+# --no-same-owner when unprivileged user namespaces are restricted.
+extract_layer_tar() { # target_dir
+  _dst=$1
+  if [ "$(id -u)" -eq 0 ]; then
+    tar -x -C "$_dst"
+  elif unshare --user --map-root-user --map-auto true 2>/dev/null; then
+    unshare --user --map-root-user --map-auto tar -x -C "$_dst"
+  else
+    tar --no-same-owner -x -C "$_dst"
+  fi
+}
+
 import_docker() {
   FILE=$1
   [ -f "$FILE" ] || usage "Error: $FILE does not exist"
@@ -68,7 +83,7 @@ import_docker() {
     LAST_LAYER=$(printf "%s\n" "$LAYERS" | tail -n 1)
     for layer in $LAYERS; do
       tmproot=$(mktemp -d)
-      tar $OPT -xf "$FILE" "$layer" -O | tar -x -C "$tmproot"
+      tar $OPT -xf "$FILE" "$layer" -O | extract_layer_tar "$tmproot"
       case "$layer" in
         */layer.tar) id=${layer%/layer.tar}; id=${id##*/} ;;
         blobs/sha256/*) id=${layer#blobs/sha256/} ;;
@@ -100,7 +115,7 @@ import_docker() {
   done
   for id in $IDS; do
     tmproot=$(mktemp -d)
-    tar $OPT -xf "$FILE" "$id/layer.tar" -O | tar -x -C "$tmproot"
+    tar $OPT -xf "$FILE" "$id/layer.tar" -O | extract_layer_tar "$tmproot"
     export MINC_IMPORT_UUID="$id"
     if [ "$id" = "$IMAGE" ]; then
       export MINC_IMPORT_NAME="$NAME"
@@ -124,7 +139,7 @@ pull_docker() {
     NAME="library/$NAME"
   fi
   echo "Trying to pull $NAME:$TAG"
-  TMPDIR=$(mktemp -d backyard-XXXXXX)
+  TMPDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/backyard-XXXXXX")
   "$MINCSMGL" "$NAME" "$TAG" "$TMPDIR"
   echo "Pulled. Importing image: $NAME"
   LASTID=$(jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | tail -n 1)
@@ -132,7 +147,7 @@ pull_docker() {
   jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | while read -r d; do
     tmproot=$(mktemp -d "$TMPDIR/layer-root-XXXXXX")
     ID=${d##*:}
-    tar --force-local -xf "$TMPDIR/$d" -C "$tmproot"
+    extract_layer_tar "$tmproot" < "$TMPDIR/$d"
     export MINC_IMPORT_UUID="$ID"
     [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="${NAME##*/}"
     "$MINCFARM" import "$tmproot"

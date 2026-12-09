@@ -11,11 +11,24 @@ LIBEXEC=$(dirname "$0")
 MINCCOAT=$LIBEXEC/minc-coat
 
 # Set up parameters
-MINCS_DIR=${MINCS_DIR:-/var/lib/mincs}
+# When running rootless (non-root), default to XDG_DATA_HOME (~/.local/share/mincs)
+# so regular users can manage images and containers without root privileges.
+if [ -z "${MINCS_DIR:-}" ]; then
+  if [ "$(id -u)" -ne 0 ]; then
+    MINCS_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/mincs
+  else
+    MINCS_DIR=/var/lib/mincs
+  fi
+fi
 CONFIG=/etc/mincs.conf
 if [ -f "$CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG"
+fi
+USER_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/mincs.conf
+if [ "$(id -u)" -ne 0 ] && [ -f "$USER_CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$USER_CONFIG"
 fi
 MINCS_CONTAINERS=$MINCS_DIR/containers
 MINCS_IMAGES=$MINCS_DIR/images
