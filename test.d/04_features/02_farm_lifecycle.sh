@@ -43,9 +43,23 @@ esac
 # Dependency check: cannot remove baseimg while IMG2 and mycontainer depend on it
 ! ./marten rmi baseimg
 
-# Cleanup container and images in dependency order
-./marten rm mycontainer
-./marten rmi "$IMG2"
-./marten rmi baseimg
+# Verify lc status reporting (STOPPED by default, RUNNING with live pid), logs, and stop
+./marten lc | grep "mycontainer" | grep -q "STOPPED"
+echo "hello-container-log" > "$CDIR/log"
+[ "$(./marten logs mycontainer)" = "hello-container-log" ]
+
+sleep 30 &
+DUMMY_PID=$!
+echo "$DUMMY_PID" > "$CDIR/pid"
+./marten lc | grep "mycontainer" | grep -q "RUNNING"
+./marten stop mycontainer
+! kill -0 "$DUMMY_PID" 2>/dev/null
+rm -f "$CDIR/pid"
+
+# Force-remove baseimg and all dependent images/containers via rmi -f
+./marten rmi -f baseimg
+[ ! -d "$MINCS_DIR/images/$IMG1" ]
+[ ! -d "$MINCS_DIR/images/$IMG2" ]
+[ ! -d "$CDIR" ]
 
 rm -rf "$SRC" "$MINCS_DIR"

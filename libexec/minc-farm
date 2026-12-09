@@ -121,15 +121,23 @@ find_depends() { # dir uuid
   done
 }
 
-# Remove an image
-remove_image() { # uuid
+# Remove an image (pass "1" as second arg to recursively force-remove dependents)
+remove_image() { # uuid [force]
   [ -n "$1" ]
   [ -d "$MINCS_IMAGES/$1" ]
   DEP_IMGS=$(find_depends "$MINCS_IMAGES" "$1")
   DEP_CNTS=$(find_depends "$MINCS_CONTAINERS" "$1")
-  # TBD: remove depends too if forced
-  [ -n "$DEP_CNTS" ] && error "following containers depends on $1\n $DEP_CNTS"
-  [ -n "$DEP_IMGS" ] && error "following images depends on $1\n $DEP_IMGS"
+  if [ "${2:-0}" -eq 1 ]; then
+    for _c in $DEP_CNTS; do
+      (remove "$_c")
+    done
+    for _im in $DEP_IMGS; do
+      (remove_image "$_im" 1)
+    done
+  else
+    [ -n "$DEP_CNTS" ] && error "following containers depends on $1\n $DEP_CNTS"
+    [ -n "$DEP_IMGS" ] && error "following images depends on $1\n $DEP_IMGS"
+  fi
   # This must fail if someone use it
   "$MINCCOAT" unbind "$MINCS_IMAGES/$1" || error "$1 is currently using"
   rm -rf "${MINCS_IMAGES:?}/$1"
@@ -160,16 +168,24 @@ if [ -n "${MINC_LONG_ID:-}" ]; then
 fi
 
 list_containers() {
-  echo "ID	$LONG	PID	NAME"
+  echo "ID	$LONG	PID	STATUS	NAME"
   cd "$MINCS_CONTAINERS"
   for i in */ ; do
     [ "$i" = '*/' ] && break
     ID=$(printf "%s" "${i%/}" | cut -b "$WINDOW")
     NAME="<noname>"
-    PID=""
+    PID="-"
+    STATUS="STOPPED"
     [ -f "$i/utsname" ] && NAME=$(cat "$i/utsname")
-    [ -f "$i/pid" ] && PID=$(cat "$i/pid")
-    echo "$ID	$PID	$NAME"
+    if [ -s "$i/pid" ]; then
+      PID=$(cat "$i/pid")
+      # Verify liveness with kill -0 so stale pid files from crashed containers
+      # are accurately reported as STOPPED.
+      if kill -0 "$PID" 2>/dev/null; then
+        STATUS="RUNNING"
+      fi
+    fi
+    echo "$ID	$PID	$STATUS	$NAME"
   done
 }
 
@@ -263,9 +279,14 @@ case $cmd in
     UUID=$(c2uuid "$1")
     remove "$UUID"
     ;;
-  rmi) # IMID
+  rmi) # [-f] IMID
+    FORCE=0
+    if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--force" ]; then
+      FORCE=1
+      shift 1
+    fi
     UUID=$(i2uuid "$1")
-    remove_image "$UUID"
+    remove_image "$UUID" "$FORCE"
     ;;
   pull) # IMID
     UUID=$(i2uuid "$1")
