@@ -162,7 +162,11 @@ if [ -n "${MINC_USE_DEV:-}" ]; then
   mount -t devtmpfs devtmpfs "$RD/dev"
 else
   :;: 'Make a fake /dev directory';:
-  mount -t tmpfs tmpfs "$RD/dev"
+  # Mount /dev with mode=0755 (NOT default tmpfs 1777 sticky bit): on kernels
+  # with fs.protected_regular >= 1, opening O_CREAT (> /dev/null) on a file
+  # owned by another UID (nobody in rootless mode) inside a 1777 dir fails
+  # with EACCES.
+  mount -t tmpfs -o mode=0755,nosuid tmpfs "$RD/dev"
   mkdir "$RD/dev/pts"
 
   :;: "Get tty or output file" ;:

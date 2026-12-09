@@ -168,7 +168,9 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   PATH=/bin:/sbin:/usr/bin:/usr/sbin
   export PATH
   :;: 'Make old root private and lazily unmount it to prevent root breakout';:
-  mount --make-rprivate /.orig
+  # minc-core already marked "/" rprivate; in rootless user namespaces,
+  # re-applying --make-rprivate on locked host mounts may fail (error 5005).
+  mount --make-rprivate /.orig 2>/dev/null ||:
   umount -l /.orig
   rmdir /.orig 2>/dev/null ||:
   cd "${WORKDIR:-/}"

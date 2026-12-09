@@ -38,7 +38,10 @@ if [ "$CMD" = bind ]; then
     # instead of privileged trusted.overlay.* xattrs).
     if ! mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD" 2>/dev/null; then
       if command -v fuse-overlayfs > /dev/null 2>&1; then
-        fuse-overlayfs -o "lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"
+        # squash_to_root maps unmapped host-root files (otherwise seen as
+        # nobody/overflowuid inside the user namespace) to container root (0:0),
+        # preventing copy-up ownership issues and setuid-to-nobody failures.
+        fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD" 2>/dev/null
       else
         echo "Error: Rootless OverlayFS failed (requires Linux >= 5.11 with userxattr or fuse-overlayfs). Use -D for direct bind mount." 1>&2
         exit 1
