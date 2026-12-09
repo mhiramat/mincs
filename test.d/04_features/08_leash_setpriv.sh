@@ -1,0 +1,27 @@
+#!/bin/sh
+# description: Test minc-leash setpriv capability formatting and option building
+
+# Extract helper functions from libexec/minc-leash for unit testing
+eval "$(awk '/^format_setpriv_caps\(\)/,/^}/' libexec/minc-leash)"
+eval "$(awk '/^build_setpriv_opts\(\)/,/^}/' libexec/minc-leash)"
+
+# Legacy capsh-style "cap_*" names and bare names should normalize cleanly
+[ "$(format_setpriv_caps "cap_sys_admin,CAP_NET_RAW,sys_chroot")" = "-sys_admin,-net_raw,-sys_chroot" ]
+[ "$(format_setpriv_caps "cap_sys_admin,sys_chroot" "sys_chroot")" = "-sys_admin" ]
+[ "$(format_setpriv_caps "all")" = "-all" ]
+[ "$(format_setpriv_caps "")" = "" ]
+
+if command -v setpriv > /dev/null 2>&1; then
+  # Both --nocaps and --user must work together (regression test for old capsh skip bug)
+  OPTS=$(build_setpriv_opts "-sys_admin,-sys_chroot" "1000:1234" 1)
+  printf "%s\n" "$OPTS" | grep -q -- "--bounding-set=-sys_admin,-sys_chroot"
+  printf "%s\n" "$OPTS" | grep -q -- "--reuid=1000"
+  printf "%s\n" "$OPTS" | grep -q -- "--regid=1234"
+  printf "%s\n" "$OPTS" | grep -q -- "--no-new-privs"
+
+  # UID-only userspec should set --reuid without --regid
+  OPTS_UID=$(build_setpriv_opts "-sys_chroot" "1000" 0)
+  printf "%s\n" "$OPTS_UID" | grep -q -- "--reuid=1000"
+  ! printf "%s\n" "$OPTS_UID" | grep -q -- "--regid="
+  ! printf "%s\n" "$OPTS_UID" | grep -q -- "--no-new-privs"
+fi

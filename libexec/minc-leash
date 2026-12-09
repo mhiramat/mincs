@@ -1,56 +1,115 @@
 #!/bin/sh
-# minc-leash: MINC least capability shell
+# minc-leash: MINC least-privilege root switch and command executor
 #
 # Copyright (C) 2015 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
+#
+# This script performs the final stage of container startup inside the new
+# mount/PID/UTS/IPC namespaces:
+#   1. Optionally configure host ftrace PID filters (before switching root).
+#   2. Switch root filesystem using pivot_root(2) (removing access to the host
+#      root tree so chroot-breakout is impossible), or fall back to chroot(2)
+#      when running on initramfs or under host-side tracers like strace.
+#   3. Drop Linux capabilities, switch UID/GID, and optionally enable
+#      no_new_privs via setpriv(1) (provided by util-linux and BusyBox).
+#   4. Clean up internal MINC_* environment variables and exec the target
+#      container command as PID 1 inside the container.
+
 LIBEXEC=$(dirname "$0")
 MINCHUNT=$LIBEXEC/minc-hunt
 
-# usage: minc-leash ROOTDIR [COMMAND]
+# usage: minc-leash ROOTDIR [COMMAND [ARGS...]]
 set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
 
-# wash : wash up the given environment variables
+# wash: unset all internal MINC_* environment variables before executing the
+# container workload so host configuration does not leak into the container.
 wash() { # pattern
-  [ -n "${MINC_FTRACE:-}" ] && "$MINCHUNT"
   for i in $(env | grep "$1" | cut -f 1 -d=); do
     unset "$i"
   done
 }
 
-RD=$1
-if [ ! -d "$RD" ]; then
-  echo "Error: $RD is not a directory."
+# format_setpriv_caps: convert a comma-separated capability list into setpriv(1)
+# drop syntax (e.g. "cap_sys_admin,net_raw" -> "-sys_admin,-net_raw").
+# Accepts both legacy capsh-style "cap_*" names and bare setpriv names.
+format_setpriv_caps() { # caplist [exclude_cap]
+  _list=$1
+  _excl=${2:-}
+  _out=
+  _old_ifs=$IFS
+  IFS=,
+  for _c in $_list; do
+    _c=$(printf "%s\n" "$_c" | tr '[:upper:]' '[:lower:]')
+    _c=${_c#cap_}
+    [ -z "$_c" ] && continue
+    [ "$_c" = "$_excl" ] && continue
+    _out="${_out:+${_out},}-${_c}"
+  done
+  IFS=$_old_ifs
+  printf "%s\n" "$_out"
+}
+
+# build_setpriv_opts: inspect available setpriv(1) flags (handling differences
+# between util-linux and BusyBox builds) and print the option list to stdout.
+build_setpriv_opts() { # dropcaps userspec no_new_privs
+  _dropcaps=$1
+  _userspec=$2
+  _nnp=$3
+  _help=$(setpriv --help 2>&1 ||:)
+  _opts=
+
+  if [ -n "$_dropcaps" ]; then
+    # Drop from both bounding set (prevents regaining caps on execve) and
+    # inheritable set.
+    if printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
+      _opts="$_opts --bounding-set=$_dropcaps"
+    fi
+    if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
+      _opts="$_opts --inh-caps=$_dropcaps"
+    fi
+  fi
+
+  if [ "${_nnp:-0}" -ne 0 ]; then
+    if printf "%s\n" "$_help" | grep -q -- "--no-new-privs"; then
+      _opts="$_opts --no-new-privs"
+    else
+      echo "Error: setpriv does not support --no-new-privs." 1>&2
+      return 1
+    fi
+  fi
+
+  if [ -n "$_userspec" ]; then
+    _uid=${_userspec%%:*}
+    _gid=${_userspec#*:}
+    if [ "$_gid" != "$_userspec" ] && [ -n "$_gid" ]; then
+      _opts="$_opts --regid=$_gid"
+    fi
+    if [ -n "$_uid" ]; then
+      _opts="$_opts --reuid=$_uid"
+    fi
+    # Clear supplementary groups when dropping privileges so host groups do not
+    # remain attached to the container process.
+    if printf "%s\n" "$_help" | grep -q -- "--clear-groups"; then
+      _opts="$_opts --clear-groups"
+    fi
+  fi
+
+  printf "%s\n" "$_opts"
+}
+
+RD=${1:-}
+if [ -z "$RD" ] || [ ! -d "$RD" ]; then
+  echo "Error: $RD is not a directory." 1>&2
   exit 1
 fi
 shift 1
 
-CAPSH_EXEC=
-CAPSH_SHELL_OPT=
-if [ "${MINC_PIVOT:-0}" -ne 1 ] && command -v capsh > /dev/null 2>&1; then
-  :;: 'Drop cap_sys_chroot to prohibit chroot-breakout';:
-  MINC_DROPCAPS="${MINC_DROPCAPS:+${MINC_DROPCAPS},}cap_sys_chroot"
-  :;: 'Check capsh --exec or --shell is supported';:
-  if capsh -h 2>&1 | grep -q "^ *--exec" ; then
-    CAPSH_EXEC=1
-  elif [ ! -x "$RD/bin/bash" ]; then
-    if capsh -h 2>&1 | grep -q -- "--shell=" && [ -x "$RD/bin/sh" ]; then
-      CAPSH_SHELL_OPT="--shell=/bin/sh"
-    elif capsh -h 2>&1 | grep -q "SHELL" && [ -x "$RD/bin/sh" ]; then
-      :;: 'If there is no bash but capsh supports SHELL, use /bin/sh to run';:
-      export SHELL=/bin/sh
-    else
-      :;: 'We can not run (old) capsh without bash, fallback to chroot';:
-      MINC_DROPCAPS=""
-    fi
-  fi
-else
-  :;: 'No capsh found, fallback to chroot + pivot_root magic';:
-  if [ -n "${MINC_DROPCAPS:-}" ]; then
-    echo "Error: Failed to drop capabilities because there is no capsh."
-    exit 1
-  fi
-  MINC_DROPCAPS=
+# Configure host-side ftrace PID filters while host tracefs and the ftrace
+# script are still accessible (before pivot_root detaches the host mount tree).
+if [ -n "${MINC_FTRACE:-}" ]; then
+  :;: 'Setup host ftrace PID filter before switching root';:
+  "$MINCHUNT"
 fi
 
 if [ $# -eq 0 ]; then
@@ -60,73 +119,112 @@ if [ $# -eq 0 ]; then
     CMD=/bin/sh
   fi
 else
-  CMD=$1; shift 1
+  CMD=$1
+  shift 1
 fi
 
-BG="${MINC_BACKGROUND:-}"
-OPT=
-if [ -z "$MINC_DROPCAPS" ] || [ -n "${MINC_USERSPEC:-}" ]; then
-  :;: 'If the rootfs is initramfs, we can not use pivot_root';:
-  if mount | grep -q ^"rootfs on / " ; then
-    if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
-      echo "Error: pivot_root is not available because rootfs is initramfs"
-      exit 1
-    else
-      echo "Warning: Failed to drop cap_sys_chroot. chroot breakout is available"
-    fi
-  else
-    :;: 'To unmount all unused mountpoints, use pivot_root to change root';:
-    cd "$RD"
-    mkdir -p .orig
-    pivot_root . .orig
-    PATH=/bin:/sbin:/usr/bin:/usr/sbin
-    :;: 'Now old root is under /.orig, make it private and umount all of that';:
-    mount --make-rprivate /.orig
-    umount -l /.orig
-    RD=.
-    :;: '(Note: In this case, we will use chroot in user container)';:
+BG=${MINC_BACKGROUND:-}
+DROPCAPS=${MINC_DROPCAPS:-}
+USERSPEC=${MINC_USERSPEC:-}
+NO_NEW_PRIVS=${MINC_NO_NEW_PRIVS:-0}
+DEBUG_PREFIX=${MINC_DEBUG_PREFIX:-}
+WORKDIR=${MINC_WORKDIR:-}
+
+# Determine whether pivot_root(2) can be used:
+# - pivot_root(2) fails when the host root is initramfs ("rootfs on /").
+# - Host-side tracers (MINC_DEBUG_PREFIX, e.g. strace from minc-trapper) must
+#   run from the host filesystem so they can write trace logs on the host.
+USE_PIVOT=1
+if [ -n "$DEBUG_PREFIX" ]; then
+  USE_PIVOT=0
+elif mount | grep -q '^rootfs on / '; then
+  if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
+    echo "Error: pivot_root is not available because rootfs is initramfs" 1>&2
+    exit 1
   fi
+  USE_PIVOT=0
+fi
 
-  :;: 'Ensure chroot command is available';:
-  command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found"; exit 1; }
+if [ "$USE_PIVOT" -eq 1 ]; then
+  :;: 'Switch root filesystem using pivot_root and detach host root tree';:
+  cd "$RD"
+  mkdir -p .orig
+  pivot_root . .orig
+  PATH=/bin:/sbin:/usr/bin:/usr/sbin
+  export PATH
+  :;: 'Make old root private and lazily unmount it to prevent root breakout';:
+  mount --make-rprivate /.orig
+  umount -l /.orig
+  rmdir /.orig 2>/dev/null ||:
+  cd "${WORKDIR:-/}"
 
-  :;: 'No capability change. Use chroot to run given command in a container';:
-  [ -n "${MINC_USERSPEC:-}" ] && OPT="--userspec $MINC_USERSPEC"
-  RUN="${MINC_DEBUG_PREFIX:-} chroot $OPT $RD"
-
-else
-
-  :;: 'If we need to drop capabilities, use capsh to run given command';:
-  if [ -n "${MINC_USERSPEC:-}" ]; then
-    :;: 'Setup userspec option';:
-    OPT=$(printf "%s\n" "$MINC_USERSPEC" | \
-      awk 'BEGIN{FS=":"} {if (NF==2) print "--gid="$2; print "--uid="$1}')
-  fi
-  [ -n "$CAPSH_SHELL_OPT" ] && OPT="$OPT $CAPSH_SHELL_OPT"
-  [ -n "$CAPSH_EXEC" ] && OPT="$OPT --exec"
-  RUN="${MINC_DEBUG_PREFIX:-} capsh --chroot=$RD $OPT --drop=$MINC_DROPCAPS -- "
-  if [ -z "$CAPSH_EXEC" ]; then
-    :;: 'Wash out the environment variables for MINCS';:
+  # After pivot_root, the container's own root is "/"; use setpriv(1) inside
+  # the container to drop capabilities (including sys_chroot), switch UID/GID,
+  # and optionally enable no_new_privs.
+  if command -v setpriv > /dev/null 2>&1; then
+    :;: 'Drop sys_chroot and user-specified capabilities via setpriv';:
+    ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
+    SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
+    SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS")
+    :;: 'Wash out internal MINC_* environment variables';:
     wash "^MINC_"
-    :;: 'If capsh does not support --exec, run it with sh -c ';:
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
-      exec $RUN -c 'exec "$@"' sh "$CMD" "$@" >> "$RD/dev/console" 2>&1
+      exec setpriv $SP_OPTS -- "$CMD" "$@" >> /dev/console 2>&1
     else
       # shellcheck disable=SC2086
-      exec $RUN -c 'exec "$@"' sh "$CMD" "$@"
+      exec setpriv $SP_OPTS -- "$CMD" "$@"
+    fi
+  else
+    :;: 'setpriv not found in container rootfs; fallback to direct exec/chroot';:
+    if [ -n "$DROPCAPS" ] || [ "$NO_NEW_PRIVS" -ne 0 ]; then
+      echo "Error: setpriv is required in container rootfs for --nocaps/--no-new-privs." 1>&2
+      exit 1
+    fi
+    :;: 'Wash out internal MINC_* environment variables';:
+    wash "^MINC_"
+    if [ -n "$USERSPEC" ]; then
+      command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
+      if [ -n "$BG" ]; then
+        exec chroot --userspec="$USERSPEC" / "$CMD" "$@" >> /dev/console 2>&1
+      else
+        exec chroot --userspec="$USERSPEC" / "$CMD" "$@"
+      fi
+    else
+      if [ -n "$BG" ]; then
+        exec "$CMD" "$@" >> /dev/console 2>&1
+      else
+        exec "$CMD" "$@"
+      fi
     fi
   fi
-fi
-
-:;: 'Wash out the environment variables for MINCS';:
-wash "^MINC_"
-if [ -n "$BG" ]; then
-  :;: 'Execute with new tty in new rootfs' ;:
-  # shellcheck disable=SC2086
-  exec $RUN "$CMD" "$@" >> "$RD/dev/console" 2>&1
 else
-  :;: 'Execute given command in new rootfs';:
-  # shellcheck disable=SC2086
-  exec $RUN "$CMD" "$@"
+  :;: 'Fallback to chroot (initramfs or host-side tracer mode)';:
+  command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
+  CHROOT_OPT=
+  [ -n "$USERSPEC" ] && CHROOT_OPT="--userspec=$USERSPEC"
+  SP_PREFIX=
+  if [ -n "$DROPCAPS" ] || [ "$NO_NEW_PRIVS" -ne 0 ]; then
+    if command -v setpriv > /dev/null 2>&1; then
+      # Keep sys_chroot when invoking chroot(1) from the host side.
+      SP_CAPS=$(format_setpriv_caps "$DROPCAPS" "sys_chroot")
+      SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "" "$NO_NEW_PRIVS")
+      SP_PREFIX="setpriv $SP_OPTS --"
+    else
+      echo "Error: setpriv is required for --nocaps/--no-new-privs." 1>&2
+      exit 1
+    fi
+  fi
+  if [ -z "$DEBUG_PREFIX" ]; then
+    echo "Warning: pivot_root unavailable (initramfs); chroot isolation only." 1>&2
+  fi
+  :;: 'Wash out internal MINC_* environment variables';:
+  wash "^MINC_"
+  if [ -n "$BG" ]; then
+    # shellcheck disable=SC2086
+    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" "$CMD" "$@" >> "$RD/dev/console" 2>&1
+  else
+    # shellcheck disable=SC2086
+    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" "$CMD" "$@"
+  fi
 fi
