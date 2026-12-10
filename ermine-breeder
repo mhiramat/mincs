@@ -371,7 +371,8 @@ build_module() { # workdir rootfsdir
   mkdir -p "$2/lib/modules"
   rm -rf "${2:?}/lib/modules/"*
   (cd "$1"/linux*/
-  INSTALL_MOD_PATH=$2 make modules_install -j "$JOBS" O="$OUTDIR"
+  # shellcheck disable=SC2086
+  INSTALL_MOD_PATH=$2 make modules_install -j "$JOBS" O="$OUTDIR" $LLVM_OPT
   user_post_build_module "$OUTDIR" "$2"
   )
 }
@@ -757,45 +758,99 @@ IPTABLESDIR=$WORKDIR/iptables
 IPROUTE2DIR=$WORKDIR/iproute2
 ROOTFSDIR=$WORKDIR/rootfs
 
-prepare_arch "${ARCH:-}"
-export ARCH
-case "$ARCH" in
-  x86_64)
-  export CROSS_COMPILE=
-  if [ "$HOSTARCH" != "$ARCH" ]; then
-    echo "Sorry, $ARCH does not support cross build."
+# Resolve CROSS_COMPILE prefix and optional external toolchain tarball URL for
+# the target architecture, preferring distro-installed cross-compilers.
+resolve_cross_compile() { # target_arch host_arch
+  _arch=$1
+  _host=$2
+  GCC_URL=
+  case "$_arch" in
+    x86_64)
+      if [ "$_host" = "x86_64" ]; then
+        CROSS_COMPILE=
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_x86_64:-x86_64-linux-gnu-}"
+      fi
+      ;;
+    i386|um)
+      CROSS_COMPILE=
+      ;;
+    arm)
+      if [ "$_host" = "armv7l" ] || [ "$_host" = "arm" ]; then
+        CROSS_COMPILE=
+      elif command -v "${CROSS_COMPILE_arm:-arm-linux-gnueabihf-}gcc" > /dev/null 2>&1; then
+        CROSS_COMPILE="${CROSS_COMPILE_arm:-arm-linux-gnueabihf-}"
+      elif command -v "${CROSS_COMPILE_arm_fallback:-arm-linux-gnueabi-}gcc" > /dev/null 2>&1; then
+        CROSS_COMPILE="${CROSS_COMPILE_arm_fallback:-arm-linux-gnueabi-}"
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_arm:-arm-linux-gnueabihf-}"
+      fi
+      ;;
+    arm64)
+      if [ "$_host" = "aarch64" ] || [ "$_host" = "arm64" ]; then
+        CROSS_COMPILE=
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_arm64:-aarch64-linux-gnu-}"
+      fi
+      ;;
+    powerpc)
+      if [ "$_host" = "ppc64le" ]; then
+        CROSS_COMPILE=
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_ppc64le:-powerpc64le-linux-gnu-}"
+      fi
+      ;;
+    riscv|riscv64)
+      if [ "$_host" = "riscv64" ]; then
+        CROSS_COMPILE=
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_riscv:-riscv64-linux-gnu-}"
+      fi
+      ;;
+    loongarch|loongarch64)
+      if [ "$_host" = "loongarch64" ]; then
+        CROSS_COMPILE=
+      elif command -v "${CROSS_COMPILE_loongarch:-loongarch64-linux-gnu-}gcc" > /dev/null 2>&1; then
+        CROSS_COMPILE="${CROSS_COMPILE_loongarch:-loongarch64-linux-gnu-}"
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_loongarch_fallback:-loongarch64-unknown-linux-gnu-}"
+        GCC_URL="${GCC_loongarch_URL:-}"
+      fi
+      ;;
+    s390|s390x)
+      if [ "$_host" = "s390x" ]; then
+        CROSS_COMPILE=
+      else
+        CROSS_COMPILE="${CROSS_COMPILE_s390x:-s390x-linux-gnu-}"
+      fi
+      ;;
+  esac
+  export CROSS_COMPILE
+}
+
+# Verify that the required compiler (clang for LLVM=1, or ${CROSS_COMPILE}gcc)
+# is available before starting a lengthy download/build.
+check_toolchain() {
+  if [ -n "${LLVM_OPT:-}" ]; then
+    if ! command -v clang > /dev/null 2>&1; then
+      echo "Error: clang is required when LLVM_OPT is set (e.g. apt install clang lld llvm)." 1>&2
+      exit 1
+    fi
+  fi
+  if ! command -v "${CROSS_COMPILE}gcc" > /dev/null 2>&1; then
+    _pkg="gcc"
+    if [ -n "$CROSS_COMPILE" ]; then
+      _pkg="gcc-${CROSS_COMPILE%-}"
+    fi
+    echo "Error: Compiler '${CROSS_COMPILE}gcc' not found for ARCH=$ARCH." 1>&2
+    echo "Hint: Install it with e.g. 'sudo apt install $_pkg' (or override CROSS_COMPILE_* in config)." 1>&2
     exit 1
   fi
-  ;;
-  i386|um)
-  export CROSS_COMPILE=
-  GCC_URL=
-  ;;
-  arm)
-    export CROSS_COMPILE="${CROSS_COMPILE_arm:-}"
-    GCC_URL=
-    ;;
-  arm64)
-    export CROSS_COMPILE="${CROSS_COMPILE_arm64:-}"
-    GCC_URL=
-    ;;
-  powerpc)
-    export CROSS_COMPILE="${CROSS_COMPILE_ppc64le:-}"
-    GCC_URL=
-    ;;
-  riscv|riscv64) # riscv means riscv64 for linux
-    export CROSS_COMPILE="${CROSS_COMPILE_riscv:-}"
-    GCC_URL=
-    ;;
-  loongarch|loongarch64)
-    export CROSS_COMPILE="${CROSS_COMPILE_loongarch:-}"
-    GCC_URL="${GCC_loongarch_URL:-}"
-    ;;
-  s390|s390x)
-    export CROSS_COMPILE="${CROSS_COMPILE_s390x:-}"
-    GCC_URL=
-    ;;
-esac
+}
+
+prepare_arch "${ARCH:-}"
+export ARCH
+resolve_cross_compile "$ARCH" "$HOSTARCH"
 
 prepare_workspaces
 
@@ -812,6 +867,8 @@ if [ -n "${GCC_URL:-}" ]; then
 else
   export GCCLIBDIR="/usr/lib"
 fi
+
+check_toolchain
 
 if [ -z "$LINUX_URL" ]; then
   # Resolve the latest upstream kernel url here (works for all arches including UML)
