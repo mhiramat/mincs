@@ -304,7 +304,15 @@ build_kernel() { # workdir rebuild
     export KERNEL_DIR="$kdir"
     break
   done
-  [ -f "$VMLINUZ" ] && [ "$2" -eq 0 ] && return 0
+  # Skip the kernel build only when a prebuilt image exists AND, if modules
+  # are requested, the build tree is still configured (auto.conf exists).
+  # Otherwise "make modules_install" fails on an empty/clean build directory.
+  if [ -f "$VMLINUZ" ] && [ "$2" -eq 0 ]; then
+    if [ "$BUILD_MOD" = no ] || [ -f "$OUTDIR/include/config/auto.conf" ]; then
+      return 0
+    fi
+    echo "Build tree $OUTDIR is not configured; rebuilding kernel for modules."
+  fi
   [ "$2" -ne 0 ] && [ "$INCREMENTAL" = "no" ] && rm -rf "$OUTDIR"
   (cd "$KERNEL_DIR"
   if [ -n "$FORCE_KCONFIG" ] && [ -f "$FORCE_KCONFIG" ]; then
