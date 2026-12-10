@@ -1,5 +1,6 @@
 #!/bin/sh
 # description: Test nopriv option
+# requires: root
 
 ROOTFS=$SHARED_DIR/rootfs
 
@@ -8,14 +9,18 @@ if [ ! -d "$ROOTFS" ]; then
   test_unresolved
 fi
 
-rm -f "$ROOTFS"/testfile.*
-KEY=$(mktemp "$ROOTFS/testfile.XXXXX")
+run_root rm -f "$ROOTFS"/testfile.*
+KEY=$(run_root mktemp "$ROOTFS/testfile.XXXXX")
 KEYFILE=$(basename "$KEY")
-echo "$KEYFILE" > "$KEY"
-chmod a+r "$KEY"
+run_root sh -c "echo '$KEYFILE' > '$KEY' && chmod a+r '$KEY'"
 
-test "$(sudo -u "$SUDO_USER" ./minc --nopriv "$ROOTFS" cat "/$KEYFILE")" = "$KEYFILE"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  OUT=$(sudo -u "$SUDO_USER" ./minc --nopriv "$ROOTFS" cat "/$KEYFILE")
+else
+  OUT=$(./minc --nopriv "$ROOTFS" cat "/$KEYFILE")
+fi
+[ "$OUT" = "$KEYFILE" ]
 
-rm "$KEY"
+run_root rm -f "$KEY"
 
 

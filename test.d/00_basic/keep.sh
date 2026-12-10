@@ -13,4 +13,4 @@ MSG=$(./minc -t "$DIR" cat /hello)
 
 test "$MSG" = "HELLO"
 
-rm -rf "$DIR"
+rm_rf_test "$DIR"

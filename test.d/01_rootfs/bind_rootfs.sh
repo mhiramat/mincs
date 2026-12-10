@@ -1,5 +1,6 @@
 #!/bin/sh
 # description: Test bind option on another rootfs
+# requires: root
 
 ROOTFS=$SHARED_DIR/rootfs
 
@@ -8,11 +9,11 @@ if [ ! -d "$ROOTFS" ]; then
   test_unresolved
 fi
 
-rm -f "$ROOTFS"/testdir*
-KEY=$(mktemp -d "$ROOTFS/testdirXXXXX")
+run_root rm -rf "$ROOTFS"/testdir*
+KEY=$(run_root mktemp -d "$ROOTFS/testdirXXXXX")
 KEYDIR=$(basename "$KEY")
 
-./minc -r "$ROOTFS" --bind "./:/$KEYDIR" ls "/$KEYDIR/minc"
+run_root ./minc -r "$ROOTFS" --bind "./:/$KEYDIR" ls "/$KEYDIR/minc"
 
-rmdir "$KEY"
+run_root rmdir "$KEY"
 

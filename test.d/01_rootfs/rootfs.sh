@@ -1,5 +1,6 @@
 #!/bin/sh
 # description: Test root option to change root
+# requires: root
 
 ROOTFS=$SHARED_DIR/rootfs
 
@@ -8,13 +9,13 @@ if [ ! -d "$ROOTFS" ]; then
   test_unresolved
 fi
 
-rm -f "$ROOTFS"/testfile.*
-KEY=$(mktemp "$ROOTFS/testfile.XXXXX")
+run_root rm -f "$ROOTFS"/testfile.*
+KEY=$(run_root mktemp "$ROOTFS/testfile.XXXXX")
 KEYFILE=$(basename "$KEY")
-echo "$KEYFILE" > "$KEY"
+run_root sh -c "echo '$KEYFILE' > '$KEY'"
 
-test "$(./minc -r "$ROOTFS" cat "/$KEYFILE")" = "$KEYFILE"
+test "$(run_root ./minc -r "$ROOTFS" cat "/$KEYFILE")" = "$KEYFILE"
 
-rm "$KEY"
+run_root rm -f "$KEY"
 
 
