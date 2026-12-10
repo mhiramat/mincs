@@ -177,7 +177,9 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   # minc-core already marked "/" rprivate; in rootless user namespaces,
   # re-applying --make-rprivate on locked host mounts may fail (error 5005).
   mount --make-rprivate /.orig 2>/dev/null ||:
-  umount -l /.orig
+  # Pass -n (--no-mtab) so umount does not attempt to update /etc/mtab or utab,
+  # which fails on read-only rootfs or restricted rootless environments.
+  umount -n -l /.orig
   rmdir /.orig 2>/dev/null ||:
   cd "${WORKDIR:-/}"
 
