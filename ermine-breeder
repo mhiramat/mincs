@@ -228,26 +228,26 @@ configure_kernel() { # outdir
   kconfig_string DEFAULT_HOSTNAME "ermine"
   # fundamental features
   kconfigs_y NET NET_CORE NETDEVICES TTY INET IP_PNP IP_PNP_DHCP BINFMT_ELF
-  # config minc related configs
+  # config minc related configs (Linux 5.x/6.x/7.x unified cgroups & namespaces)
   kconfigs_y OVERLAY_FS NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
     CGROUPS EVENTFD CGROUP_DEVICE CPUSETS CGROUP_CPUACCT \
-    PAGE_COUNTER MEMCG MEMCG_SWAP MEMCG_SWAP_ENABLED MEMCG_KMEM \
+    PAGE_COUNTER MEMCG \
     CGROUP_PERF CGROUP_SCHED CGROUP_HUGETLB FAIR_GROUP_SCHED \
     CGROUP_PIDS CGROUP_FREEZER CFS_BANDWIDTH RT_GROUP_SCHED \
     BLK_CGROUP EXPORTFS
 
   if [ "$BUILD_NET" = yes ]; then
-    # config minc-dens configs
+    # config minc-dens configs (nftables table ip mincs + iptables fallback)
     kconfigs_y VETH IPV6 BRIDGE NETFILTER \
       NETFILTER_ADVANCED NETFILTER_XTABLES NETFILTER_INGRESS \
       NETFILTER_NETLINK NETFILTER_NETLINK_ACCT \
       BRIDGE_NF_EBTABLES BRIDGE_EBT_T_NAT BRIDGE_EBT_DNAT \
+      NF_CONNTRACK NF_NAT \
       IP_NF_NAT IP_NF_IPTABLES IP_NF_FILTER IP_NF_TARGET_REDIRECT \
       IP_NF_TARGET_MASQUERADE \
-      NF_NAT_IPV4 NF_NAT_REDIRECT NF_NAT_MASQUERADE_IPV4 NF_CONNTRACK \
-      NF_CONNTRACK_IPV4 \
-      NF_TABLES NFT_NAT NFT_MASQ NFT_MASQ_IPV4 NFT_REJECT NFT_REDIR \
-      NFT_REJECT_INET NFT_REJECT_IPV4 \
+      NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
+      NFT_CT NFT_FIB NFT_FIB_IPV4 NFT_NAT NFT_MASQ NFT_REJECT NFT_REDIR \
+      NFT_REJECT_INET \
       NETFILTER_XT_CONNMARK NETFILTER_XT_NAT NETFILTER_XT_MATCH_CONNTRACK \
       NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_STATE
   fi
@@ -268,9 +268,9 @@ configure_kernel() { # outdir
   fi
   if [ "$ARCH" = arm ] || [ "$ARCH" = arm64 ]; then
     kconfigs_y ARM_AMBA SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
-	    RTC_DRV_PL031 RTC_HCTOSYS
+      RTC_DRV_PL031 RTC_HCTOSYS
   elif [ "$ARCH" = x86_64 ] || [ "$ARCH" = i386 ]; then
-    kconfigs_y SERIAL_8250 SERIAL_8250_CONSOLE
+    kconfigs_y SERIAL_8250 SERIAL_8250_CONSOLE PCI_MMCONFIG
   fi
   # shellcheck disable=SC2086
   make olddefconfig O="$1" $LLVM_OPT
@@ -451,7 +451,7 @@ setup_rootfs() { # rootfsdir
   chmod 1777 tmp
 
   cat > etc/passwd << EOF
-root:x:0:0:root:/root:/bin/bash
+root:x:0:0:root:/root:/bin/sh
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
 bin:x:2:2:bin:/bin:/usr/sbin/nologin
 sys:x:3:3:sys:/dev:/usr/sbin/nologin
@@ -467,6 +467,8 @@ EOF
   cat > etc/rc.local << EOF
 #!/bin/sh
 mount -t devtmpfs dev /dev 2> /dev/null
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2> /dev/null ||:
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
@@ -616,7 +618,7 @@ run_selfbuild() {
   else
     echo "Making a new world: it may take a while"
     mkdir -p "$WORKDIR/debian"
-    sudo debootstrap --include=wget,build-essential,git,gawk,cpio,bc,unzip stable \
+    sudo debootstrap --include=wget,curl,jq,build-essential,git,gawk,cpio,bc,unzip,flex,bison,libelf-dev,libssl-dev stable \
          "$WORKDIR/debian"
     NEWDIR=$WORKDIR/debian
   fi
