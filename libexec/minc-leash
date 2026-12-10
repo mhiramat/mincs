@@ -106,18 +106,22 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs
   fi
 
   if [ -n "$_userspec" ]; then
-    _uid=${_userspec%%:*}
-    _gid=${_userspec#*:}
-    if [ "$_gid" != "$_userspec" ] && [ -n "$_gid" ]; then
-      _opts="$_opts --regid=$_gid"
-    fi
-    if [ -n "$_uid" ]; then
-      _opts="$_opts --reuid=$_uid"
-    fi
-    # Clear supplementary groups when dropping privileges so host groups do not
-    # remain attached to the container process.
-    if printf "%s\n" "$_help" | grep -q -- "--clear-groups"; then
-      _opts="$_opts --clear-groups"
+    # util-linux setpriv supports --reuid/--regid; BusyBox setpriv does not
+    # (the caller chains chpst -u UID[:GID] when --reuid is unavailable).
+    if printf "%s\n" "$_help" | grep -q -- "--reuid"; then
+      _uid=${_userspec%%:*}
+      _gid=${_userspec#*:}
+      if [ "$_gid" != "$_userspec" ] && [ -n "$_gid" ]; then
+        _opts="$_opts --regid=$_gid"
+      fi
+      if [ -n "$_uid" ]; then
+        _opts="$_opts --reuid=$_uid"
+      fi
+      # Clear supplementary groups when dropping privileges so host groups do
+      # not remain attached to the container process.
+      if printf "%s\n" "$_help" | grep -q -- "--clear-groups"; then
+        _opts="$_opts --clear-groups"
+      fi
     fi
   fi
 
@@ -202,15 +206,25 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
     SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
     SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS")
+    # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set.
+    USER_PREFIX=
+    if [ -n "$USERSPEC" ] && ! setpriv --help 2>&1 | grep -q -- "--reuid"; then
+      if command -v chpst > /dev/null 2>&1; then
+        USER_PREFIX="chpst -u $USERSPEC"
+      else
+        echo "Error: Neither setpriv --reuid nor chpst is available for --user." 1>&2
+        exit 1
+      fi
+    fi
     :;: 'Wash out internal MINC_* environment variables';:
     wash "^MINC_"
     apply_env_list "$ENV_LIST"
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
-      exec setpriv $SP_OPTS -- "$CMD" "$@" >> /dev/console 2>&1
+      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@" >> /dev/console 2>&1
     else
       # shellcheck disable=SC2086
-      exec setpriv $SP_OPTS -- "$CMD" "$@"
+      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@"
     fi
   else
     :;: 'setpriv not found in container rootfs; fallback to direct exec/chroot';:

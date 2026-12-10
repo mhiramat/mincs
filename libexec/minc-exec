@@ -243,8 +243,14 @@ trap 'forward_sig QUIT' QUIT
 #   (e.g. apt, chown, --user) work inside the rootless container.
 # - Otherwise fall back to single-UID "--map-root-user" mapping.
 build_rootless_unshare_opts() {
-  _opts="--map-root-user"
-  if unshare --help 2>&1 | grep -q -- "--map-auto"; then
+  _uhelp=$(unshare --help 2>&1 ||:)
+  if printf "%s\n" "$_uhelp" | grep -q -- "--map-root-user"; then
+    _opts="--map-root-user"
+  else
+    # BusyBox unshare uses -r instead of --map-root-user
+    _opts="-r"
+  fi
+  if printf "%s\n" "$_uhelp" | grep -q -- "--map-auto"; then
     _me=$(id -un 2>/dev/null || id -u)
     _uid=$(id -u)
     if [ -r /etc/subuid ] && grep -qE "^(${_me}|${_uid}):" /etc/subuid && \
