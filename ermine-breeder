@@ -365,8 +365,8 @@ build_busybox() { # workdir rootfsdir
   make defconfig
   user_configure_busybox
   kconfigs_y STATIC
-  kconfigs_n HUSH CONFIG_BASH_IS_NONE
-  kconfigs_y ASH CONFIG_SH_IS_ASH CONFIG_BASH_IS_ASH
+  kconfigs_n HUSH BASH_IS_NONE
+  kconfigs_y ASH SH_IS_ASH BASH_IS_ASH
   # Enable BusyBox setpriv(1) with capability support so minc-leash works
   # without an external libcap/capsh build.
   kconfigs_y SETPRIV FEATURE_SETPRIV_DUMP FEATURE_SETPRIV_CAPABILITIES \
@@ -414,7 +414,6 @@ build_iproute2() { # workdir rootfsdir
   export CFLAGS="-static"
   export LDFLAGS="-static"
   make LIBDIR="$GCCLIBDIR" SHARED_LIBS=n TC_CONFIG_ELF=n HAVE_SELINUX=n HAVE_LATEX=n HAVE_BERKELEY_DB=n -j "$JOBS"
-  set -xv
   cp -f ip/ip "$2/sbin/ip"
   "${CROSS_COMPILE}strip" "$2/sbin/ip"
   )
@@ -531,7 +530,11 @@ pack_initramfs() { # rootfsdir
 TRAPCMD=
 # shellcheck disable=SC2317
 cleanup_breeder() {
-  [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+  _rc=$?
+  if [ -n "$TRAPCMD" ]; then
+    eval "$TRAPCMD"
+  fi
+  return "$_rc"
 }
 trap cleanup_breeder EXIT
 
@@ -548,33 +551,36 @@ enable_network() {
 
 test_run() {
   while [ $# -ge 1 ]; do
-  case $1 in
-    --debug)
-    set -vx
-    shift 1
-    ;;
-    --arch)
-    ARCH=$2
-    shift 2
-    ;;
-    --work)
-    WORKDIR=$(abspath "$2")
-    shift 2
-    ;;
-    --net)
-    enable_network
-    shift 1
-    ;;
-    --cmdline)
-    OPT_CMDLINE=$2
-    shift 2
-    ;;
-    *)
-    break;;
-  esac
+    case $1 in
+      --debug)
+        set -vx
+        shift 1
+        ;;
+      --arch)
+        [ $# -ge 2 ] || usage "Error: --arch requires an argument"
+        ARCH=$2
+        shift 2
+        ;;
+      --work)
+        [ $# -ge 2 ] || usage "Error: --work requires an argument"
+        WORKDIR=$(abspath "$2")
+        shift 2
+        ;;
+      --net)
+        enable_network
+        shift 1
+        ;;
+      --cmdline)
+        [ $# -ge 2 ] || usage "Error: --cmdline requires an argument"
+        OPT_CMDLINE=$2
+        shift 2
+        ;;
+      *)
+        break;;
+    esac
   done
 
-  prepare_arch "$ARCH" # to get QEMU_TTY
+  prepare_arch "${ARCH:-}" # to get QEMU_TTY
 
   # shellcheck disable=SC2034
   QEMU_OPT="$*"	# minc_moult calls prepare_arch to setup QEMU_OPT again.
@@ -598,7 +604,10 @@ run_selfbuild() {
   "${TOPDIR}/minc" --nopriv "$NEWDIR" -b "${TOPDIR}:/opt" /opt/ermine-breeder build "$@"
 }
 
-usage() {
+usage() { # [error message]
+  if [ $# -ne 0 ]; then
+    echo "$*" 1>&2
+  fi
   cat << EOF
 Usage: $0 <CMD> [OPTS]
 
@@ -614,7 +623,8 @@ Usage: $0 <CMD> [OPTS]
 
  options:
     --arch <ARCH>
-		Build ermine for ARCH (x86_64, arm, arm64)
+		Build ermine for ARCH (x86_64, i386, arm, arm64, powerpc,
+		riscv, loongarch, s390, um, all)
     --repack	Rebuild ermine image without cleanup workdir
     --rebuild	Rebuild ermine image with cleanup workdir
     --config [CONF_FILE]
@@ -622,68 +632,79 @@ Usage: $0 <CMD> [OPTS]
     --debug	Show all commands (set -x)
 
 EOF
+  if [ $# -ne 0 ]; then
+    exit 1
+  fi
   exit 0
 }
 
 [ $# -ne 0 ] && case "$1" in
   clean)
-  cleanup_workdir
-  exit 0
-  ;;
+    cleanup_workdir
+    exit 0
+    ;;
   distclean)
-  cleanup_workdir
-  cleanup_dldir
-  cleanup_destdir
-  exit 0
-  ;;
+    cleanup_workdir
+    cleanup_dldir
+    cleanup_destdir
+    exit 0
+    ;;
   selfbuild)
-  shift 1
-  run_selfbuild "$@"
-  exit 0
-  ;;
+    shift 1
+    run_selfbuild "$@"
+    exit 0
+    ;;
   testrun)
-  shift 1
-  test_run "$@"
-  exit 0
-  ;;
+    shift 1
+    test_run "$@"
+    exit 0
+    ;;
+  help|-h|--help)
+    usage
+    ;;
   build|-*)
-  [ "$1" = build ] && shift 1
-  ;;
+    [ "$1" = build ] && shift 1
+    ;;
   *)
-  usage
-  ;;
+    usage "Error: Unknown command: $1"
+    ;;
 esac
 
 CONFIG=
 REBUILD_KERNEL=0
 while [ $# -ne 0 ]; do
-case $1 in
-  --repack)
-  cleanup_destdir
-  ;;
-  --rebuild)
-  cleanup_workdir
-  cleanup_destdir
-  ;;
-  --rebuild-kernel)
-  REBUILD_KERNEL=1
-  ;;
-  --config|-c)
-  CONFIG="$CONFIG $2"
+  case $1 in
+    --repack)
+      cleanup_destdir
+      ;;
+    --rebuild)
+      cleanup_workdir
+      cleanup_destdir
+      ;;
+    --rebuild-kernel)
+      REBUILD_KERNEL=1
+      ;;
+    --config|-c)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      CONFIG="$CONFIG $2"
+      shift 1
+      ;;
+    --arch)
+      [ $# -ge 2 ] || usage "Error: --arch requires an argument"
+      ARCH=$2
+      shift 1
+      ;;
+    --debug)
+      set -x
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      usage "Error: Unknown option: $1"
+      ;;
+  esac
   shift 1
-  ;;
-  --arch)
-  ARCH=$2
-  shift 1
-  ;;
-  --debug)
-  set -x
-  ;;
-  *)
-  usage
-  ;;
-esac
-shift 1
 done
 
 

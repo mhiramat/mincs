@@ -1,3 +1,2 @@
 LINUX_URL=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
 BUSYBOX_URL=https://git.busybox.net/busybox.git
-LIBCAP_URL=https://git.kernel.org/pub/scm/libs/libcap/libcap.git
