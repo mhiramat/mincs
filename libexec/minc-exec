@@ -13,6 +13,11 @@ MINCDENS=$LIBEXEC/minc-dens
 set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
 
+# Ensure /usr/sbin and /sbin are in PATH for rootless non-root users (e.g. Debian)
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
+
 :;: 'Ignore signal interrupts';:
 trap '' INT QUIT
 

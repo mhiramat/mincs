@@ -15,6 +15,12 @@ MINCFARM=$LIBEXEC/minc-farm
 set -e
 set -u
 
+# Ensure /usr/sbin and /sbin are in PATH: Debian-based distros omit them for
+# non-root users, hiding pivot_root, chroot, ip, nft, etc. in rootless mode.
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
+
 usage() { # [error messages]
   [ $# -ne 0 ] && echo "$*"
   echo "$0 - Run given command in a temporary namespace"

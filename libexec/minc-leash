@@ -22,6 +22,12 @@ MINCHUNT=$LIBEXEC/minc-hunt
 set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
 
+# Ensure /usr/sbin and /sbin are in PATH so pivot_root and chroot are found
+# even when invoked by a non-root user on Debian-based systems.
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
+
 # wash: unset all internal MINC_* environment variables before executing the
 # container workload so host configuration does not leak into the container.
 wash() { # pattern
