@@ -9,7 +9,8 @@ set -eu
 
 usage() {
   cat << EOF
-Usage: runtest [--debug] [-v] [TESTDIR] [TESTCASE]
+Usage: runtests.sh [--debug] [--rootless] [-v] [TESTDIR] [TESTCASE]
+  --rootless   Run only tests that do not require root privileges
 EOF
   exit 1
 }
@@ -32,6 +33,7 @@ TEST_FILE=
 TOP_DIR=$(cd "$(dirname "$0")" && pwd)
 LOG_DIR=$TOP_DIR/logs/$(date +%F.%T)/
 VERBOSE=0
+ROOTLESS_ONLY=0
 
 :;: "Parsing options" ;:
 while [ $# -ne 0 ] && [ -n "$1" ]; do
@@ -42,6 +44,9 @@ while [ $# -ne 0 ] && [ -n "$1" ]; do
   -vv)
     VERBOSE=$((VERBOSE + 2))
     shift 1;;
+  --rootless)
+    ROOTLESS_ONLY=1
+    shift 1;;
   --debug)
     set -x
     shift 1;;
@@ -51,6 +56,10 @@ while [ $# -ne 0 ] && [ -n "$1" ]; do
     break;;
   esac
 done
+
+if [ "$ROOTLESS_ONLY" -eq 1 ] && [ "$(id -u)" -eq 0 ]; then
+  err_exit "--rootless mode must be run as a non-root user."
+fi
 
 :;: "Parsing test dirs and files" ;:
 while [ $# -ne 0 ] && [ -n "$1" ]; do
@@ -124,6 +133,37 @@ test_unresolved() {
   exit 0
 }
 trap 'TEST_RESULT=$SIG_UNRESOLVED' "$SIG_UNRESOLVED"
+
+# Helper for test cases that require root privileges: runs the command directly
+# when already root, or via sudo when invoked as a non-root user.
+# shellcheck disable=SC2317
+run_root() { # cmd [args...]
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo > /dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "Root privilege (or sudo) is required" 1>&2
+    test_unresolved
+  fi
+}
+
+# Helper for removing temporary directories that may contain subuid-owned files
+# created inside a rootless user namespace.
+# shellcheck disable=SC2317
+rm_rf_test() { # dir
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
+}
+
+# Check whether a test file declares "# requires: root"
+test_requires_root() { # @testfile
+  grep -q '^#[ 	]*requires:[ 	]*root\([ 	]*$\|[ 	]\)' "$1"
+}
 
 CASE_NO=0
 
@@ -207,6 +247,9 @@ mkdir -p "$SHARED_DIR"
 log_echo "===== Test Start ====="
 RUNTEST_FAIL=0
 for t in $TEST_FILE; do
+  if [ "$ROOTLESS_ONLY" -eq 1 ] && test_requires_root "$t"; then
+    continue
+  fi
   run_test "$t" || RUNTEST_FAIL=1
 done
 
