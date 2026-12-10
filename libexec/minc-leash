@@ -163,13 +163,16 @@ ENV_LIST=${MINC_ENV_LIST:-}
 USE_X11=${MINC_X11:-0}
 
 # Determine whether pivot_root(2) can be used:
-# - pivot_root(2) fails when the host root is initramfs ("rootfs on /").
+# - pivot_root(2) fails with EINVAL when the active "/" mount is the kernel's
+#   initial rootfs (initramfs). Check the topmost "/" entry in /proc/mounts
+#   so environments that used switch_root onto tmpfs are detected accurately.
 # - Host-side tracers (MINC_DEBUG_PREFIX, e.g. strace from minc-trapper) must
 #   run from the host filesystem so they can write trace logs on the host.
 USE_PIVOT=1
+ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
 if [ -n "$DEBUG_PREFIX" ]; then
   USE_PIVOT=0
-elif mount | grep -q '^rootfs on / '; then
+elif [ "$ROOT_FSTYPE" = "rootfs" ]; then
   if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
     echo "Error: pivot_root is not available because rootfs is initramfs" 1>&2
     exit 1
