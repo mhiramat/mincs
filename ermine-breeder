@@ -17,50 +17,68 @@ DLDIR=$TOPDIR/download
 LIBEXEC=$TOPDIR/libexec
 DESTDIR=$LIBEXEC/ermine
 
-# Get the latest stable tree
+# Resolve the latest upstream Linux kernel tarball URL via kernel.org's
+# official releases.json API (with HTML scraping fallback when jq is absent).
 get_latest_kernel_url() {
+  _moniker="$LINUX_BRANCH"
+  [ "$_moniker" = "master" ] && _moniker="mainline"
+  if command -v jq > /dev/null 2>&1; then
+    _url=$(curl -fsSL https://www.kernel.org/releases.json | \
+      jq -r --arg m "$_moniker" \
+      '.releases[] | select(.moniker == $m and .source != null) | .source' | \
+      head -n 1)
+    if [ -n "$_url" ] && [ "$_url" != "null" ]; then
+      echo "$_url"
+      return 0
+    fi
+  fi
   case "$LINUX_BRANCH" in
     longterm)
-    curl -s -L https://www.kernel.org/ | grep -m 1 -A 3 'longterm:' | tail -n 1 | cut -d\" -f 2
-    ;;
-    stable|master)
-    curl -s -L https://www.kernel.org/ | grep -m 1 -A 1 'id="latest_link"' | tail -n 1 | cut -d\" -f 2
-    ;;
+      curl -fsSL https://www.kernel.org/ | grep -m 1 -A 3 'longterm:' | tail -n 1 | cut -d\" -f 2
+      ;;
+    stable|mainline|master)
+      curl -fsSL https://www.kernel.org/ | grep -m 1 -A 1 'id="latest_link"' | tail -n 1 | cut -d\" -f 2
+      ;;
     *)
-    echo "Error: $LINUX_BRANCH is not supported to download"
-    exit 1
-    ;;
+      echo "Error: $LINUX_BRANCH is not supported to download" 1>&2
+      exit 1
+      ;;
   esac
 }
 
-# Download sources
-# Empty LINUX_URL resolves to the latest upstream kernel from kernel.org (for
-# all architectures including User-Mode Linux).
-LINUX_URL=""
-BUSYBOX_URL=https://git.busybox.net/busybox.git
-IPTABLES_URL=https://www.netfilter.org/projects/iptables/files/iptables-1.8.10.tar.xz
-IPROUTE2_URL=https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-6.12.0.tar.xz
+# Resolve the latest upstream stable BusyBox release tarball from busybox.net.
+get_latest_busybox_url() {
+  _ver=$(curl -fsSL https://busybox.net/downloads/ | \
+    grep -oE 'busybox-[0-9]+\.[0-9]+\.[0-9]+\.tar\.bz2' | \
+    sed 's/^busybox-//; s/\.tar\.bz2$//' | \
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+  if [ -z "$_ver" ]; then
+    echo "Error: Failed to resolve latest stable BusyBox release URL" 1>&2
+    exit 1
+  fi
+  echo "https://busybox.net/downloads/busybox-${_ver}.tar.bz2"
+}
 
-# Cross tools
-CROSS_COMPILE_arm64=aarch64-linux-gnu-
-CROSS_COMPILE_arm=arm-linux-gnueabi-
-CROSS_COMPILE_ppc64le=powerpc64le-linux-gnu-
-CROSS_COMPILE_riscv=riscv64-linux-gnu-
-GCC_loongarch_URL=https://github.com/loongson/build-tools/releases/download/2022.08.11/loongarch64-clfs-5.1-cross-tools-gcc-glibc.tar.xz
-CROSS_COMPILE_loongarch=loongarch64-unknown-linux-gnu-
-CROSS_COMPILE_s390x=s390x-linux-gnu-
+# Resolve the latest upstream stable iproute2 release tarball from kernel.org.
+get_latest_iproute2_url() {
+  _ver=$(curl -fsSL https://www.kernel.org/pub/linux/utils/net/iproute2/ | \
+    grep -oE 'iproute2-[0-9]+\.[0-9]+\.[0-9]+\.tar\.xz' | \
+    sed 's/^iproute2-//; s/\.tar\.xz$//' | \
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+  if [ -z "$_ver" ]; then
+    echo "Error: Failed to resolve latest stable iproute2 release URL" 1>&2
+    exit 1
+  fi
+  echo "https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-${_ver}.tar.xz"
+}
 
-# Build params
+# Load default source URLs, cross-compiler settings, and build parameters.
+# shellcheck disable=SC1091
+. "$TOPDIR/ermine/defaults.conf"
+
+# Parallel build jobs (default: 2x CPU count)
 JOBS=$(nproc)
 JOBS=$((JOBS * 2))
-BUILD_MOD=no
-BUILD_NET=no
-INCREMENTAL=no
-FORCE_KCONFIG=
-CHECK_WARN=no
-# master, stable and longterm for LINUX_URL=""
-LINUX_BRANCH=master
-LLVM_OPT=
 
 # Dummy functions for additional configurations
 user_configure_kernel() {
@@ -754,29 +772,29 @@ case "$ARCH" in
   GCC_URL=
   ;;
   arm)
-  export CROSS_COMPILE=$CROSS_COMPILE_arm
-  GCC_URL=
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_arm:-}"
+    GCC_URL=
+    ;;
   arm64)
-  export CROSS_COMPILE=$CROSS_COMPILE_arm64
-  GCC_URL=
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_arm64:-}"
+    GCC_URL=
+    ;;
   powerpc)
-  export CROSS_COMPILE=$CROSS_COMPILE_ppc64le
-  GCC_URL=
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_ppc64le:-}"
+    GCC_URL=
+    ;;
   riscv|riscv64) # riscv means riscv64 for linux
-  export CROSS_COMPILE=$CROSS_COMPILE_riscv
-  GCC_URL=
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_riscv:-}"
+    GCC_URL=
+    ;;
   loongarch|loongarch64)
-  export CROSS_COMPILE=$CROSS_COMPILE_loongarch
-  GCC_URL=$GCC_loongarch_URL
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_loongarch:-}"
+    GCC_URL="${GCC_loongarch_URL:-}"
+    ;;
   s390|s390x)
-  export CROSS_COMPILE=$CROSS_COMPILE_s390x
-  GCC_URL=
-  ;;
+    export CROSS_COMPILE="${CROSS_COMPILE_s390x:-}"
+    GCC_URL=
+    ;;
 esac
 
 prepare_workspaces
@@ -799,9 +817,15 @@ if [ -z "$LINUX_URL" ]; then
   # Resolve the latest upstream kernel url here (works for all arches including UML)
   LINUX_URL=$(get_latest_kernel_url)
 fi
+if [ -z "$BUSYBOX_URL" ]; then
+  BUSYBOX_URL=$(get_latest_busybox_url)
+fi
 setup_source "$LINUX_URL" "$LINUXDIR" "$LINUX_BRANCH"
 setup_source "$BUSYBOX_URL" "$BUSYBOXDIR"
 if [ "$BUILD_NET" = yes ] ; then
+  if [ -z "$IPROUTE2_URL" ]; then
+    IPROUTE2_URL=$(get_latest_iproute2_url)
+  fi
   setup_source "$IPTABLES_URL" "$IPTABLESDIR"
   setup_source "$IPROUTE2_URL" "$IPROUTE2DIR"
 fi
