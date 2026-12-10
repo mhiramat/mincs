@@ -67,3 +67,10 @@ eval "$(awk '/^resolve_cross_compile\(\)/,/^}/' ermine-breeder)"
   resolve_cross_compile um x86_64
   [ -z "$CROSS_COMPILE" ]
 )
+
+# 5. Verify build_busybox explicitly enables essential minc applets
+grep -q 'PIVOT_ROOT' ermine-breeder
+grep -q 'SETPRIV' ermine-breeder
+grep -q 'UNSHARE' ermine-breeder
+grep -q 'NSENTER' ermine-breeder
+grep -q 'CHPST' ermine-breeder

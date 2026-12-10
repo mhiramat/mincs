@@ -394,10 +394,19 @@ build_busybox() { # workdir rootfsdir
   kconfigs_y STATIC
   kconfigs_n HUSH BASH_IS_NONE
   kconfigs_y ASH SH_IS_ASH BASH_IS_ASH
-  # Enable BusyBox setpriv(1) with capability support so minc-leash works
-  # without an external libcap/capsh build.
-  kconfigs_y SETPRIV FEATURE_SETPRIV_DUMP FEATURE_SETPRIV_CAPABILITIES \
-    FEATURE_SETPRIV_CAPABILITY_NAMES
+  # Explicitly enable all BusyBox applets required by minc/marten inside Ermine
+  # so user_configure_busybox (e.g. minimize_busybox) cannot accidentally drop them:
+  # - Container namespaces & root switch: pivot_root, chroot, unshare, nsenter
+  # - Privilege & UID/GID control: setpriv (+ capabilities), chpst
+  # - Mounts & locking: mount/umount (+ flags/loop), mountpoint, flock
+  # - Process/TTY control: taskset, setsid, hostname, stty, tty, mknod, mktemp,
+  #   readlink, cttyhack, resize, poweroff
+  kconfigs_y PIVOT_ROOT CHROOT UNSHARE NSENTER \
+    SETPRIV FEATURE_SETPRIV_DUMP FEATURE_SETPRIV_CAPABILITIES \
+    FEATURE_SETPRIV_CAPABILITY_NAMES CHPST \
+    MOUNT UMOUNT FEATURE_MOUNT_FLAGS FEATURE_MOUNT_LOOP FEATURE_UMOUNT_ALL \
+    MOUNTPOINT FLOCK TASKSET SETSID HOSTNAME STTY TTY MKNOD MKTEMP READLINK \
+    CTTYHACK RESIZE POWEROFF
   kconfigs_n TC
   if [ "$BUILD_NET" = yes ] ; then
     # Since we will use iproute2 package
