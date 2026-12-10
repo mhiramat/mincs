@@ -85,6 +85,8 @@ done
 #   1. Explicit PREFIX environment variable takes precedence (e.g. ermine-breeder).
 #   2. --system installs under /usr/local.
 #   3. Default installs for the current user under $HOME/.local (no sudo needed).
+PREFIX_GIVEN=0
+[ -n "${PREFIX:-}" ] && PREFIX_GIVEN=1
 if [ -z "${PREFIX:-}" ]; then
   if [ "$SYSTEM_INSTALL" -eq 1 ]; then
     PREFIX=/usr/local
@@ -151,7 +153,9 @@ if [ "$INSTALL_SKILL" -eq 1 ]; then
   fi
 fi
 
-if [ -z "$UNINSTALL" ]; then
+# Only hint about PATH for interactive default/--system installs, not for
+# staged installs with an explicit PREFIX (e.g. ermine-breeder rootfs).
+if [ -z "$UNINSTALL" ] && [ "$PREFIX_GIVEN" -eq 0 ]; then
   case ":$PATH:" in
     *":$BIN:"*) ;;
     *)
