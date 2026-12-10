@@ -75,6 +75,12 @@ if [ "$(id -u)" -ne 0 ] && unshare --user --map-root-user true 2>/dev/null; then
     [ "$OUT" = "1000:1000" ]
   fi
 
+  # 3i. Verify rootless networking via pasta PID-attach mode (when pasta is installed)
+  if command -v pasta > /dev/null 2>&1; then
+    OUT=$(./minc -n sh -c 'i=0; while [ "$i" -lt 40 ]; do ip -4 addr show | grep -q "scope global" && break; sleep 0.05 2>/dev/null || sleep 1; i=$((i + 1)); done; ip -4 addr show')
+    printf "%s\n" "$OUT" | grep -q "scope global"
+  fi
+
   # Final check: no leftover minc temp directories remain
   LEFT=$(find "$RT_DIR" -mindepth 1 -maxdepth 1 -name 'minc*' | wc -l)
   [ "$LEFT" -eq 0 ]
