@@ -401,7 +401,7 @@ build_busybox() { # workdir rootfsdir
   # - Mounts & locking: mount/umount (+ flags/loop), mountpoint, flock
   # - Process/TTY control: taskset, setsid, hostname, stty, tty, mknod, mktemp,
   #   readlink, cttyhack, resize, poweroff
-  kconfigs_y PIVOT_ROOT CHROOT UNSHARE NSENTER \
+  kconfigs_y PIVOT_ROOT SWITCH_ROOT CHROOT UNSHARE NSENTER \
     SETPRIV FEATURE_SETPRIV_DUMP FEATURE_SETPRIV_CAPABILITIES \
     FEATURE_SETPRIV_CAPABILITY_NAMES CHPST \
     MOUNT UMOUNT FEATURE_MOUNT_FLAGS FEATURE_MOUNT_LOOP FEATURE_UMOUNT_ALL \
@@ -551,7 +551,35 @@ EOF
 ::1         localhost localhost.localdomain localhost6 localhost6.localdomain6
 EOF
 
-  ln -sf /sbin/init init
+  # Replace legacy /init symlink with a switch_root bootstrapper: Linux
+  # pivot_root(2) fails with EINVAL on the kernel's initial rootfs (initramfs),
+  # so we move the rootfs into a regular tmpfs via switch_root(8) before
+  # starting /sbin/init. This allows minc inside Ermine to use pivot_root(2).
+  rm -f init
+  cat > init << 'EOF'
+#!/bin/sh
+if [ "$$" -eq 1 ] && [ ! -e /.switched_root ]; then
+  mount -t proc proc /proc 2>/dev/null ||:
+  ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
+  if [ "$ROOT_FSTYPE" = "rootfs" ]; then
+    mkdir -p /newroot
+    mount -t tmpfs -o mode=0755 tmpfs /newroot
+    for _e in /*; do
+      case "$_e" in
+        /newroot|/proc) continue ;;
+      esac
+      cp -a "$_e" /newroot/
+    done
+    mkdir -p /newroot/proc
+    : > /newroot/.switched_root
+    umount /proc 2>/dev/null ||:
+    exec /sbin/switch_root /newroot /sbin/init "$@"
+  fi
+  umount /proc 2>/dev/null ||:
+fi
+exec /sbin/init "$@"
+EOF
+  chmod a+x init
 )
 }
 
