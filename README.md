@@ -61,24 +61,37 @@ sudo dnf install squashfs-tools strace binutils qemu-system-x86 virtiofsd
 
 ### Installing MINCS scripts
 
-You can run commands in MINCS without installing, but you can also choose
-installing MINCS on your system. To install MINCS, just run `install.sh`
-as below;
+You can run commands in MINCS without installing, or install them using `install.sh`.
+By default, `install.sh` installs MINCS for the current user under `$HOME/.local/` (commands into `$HOME/.local/bin/`, helpers into `$HOME/.local/libexec/`), requiring no `sudo`:
 
 ```sh
  $ cd mincs
- $ sudo ./install.sh
+ $ ./install.sh
 ```
 
-By default, it installs MINCS under /usr/local/. If you would like to install
-it under /usr or other directory, Please specify PREFIX as below;
+To also install the Antigravity agent skill (`minc-sandbox`) into `~/.gemini/config/skills/minc-sandbox`:
+
+```sh
+ $ ./install.sh --skill
+```
+
+For a system-wide installation under `/usr/local/`:
+
+```sh
+ $ sudo ./install.sh --system
+```
+
+You can also override the target prefix explicitly with `PREFIX`:
 
 ```sh
  $ sudo PREFIX=/usr ./install.sh
 ```
 
-To uninstall it, run install.sh with --uninstall option. Note that you need
-to specify PREFIX if you gave it when installing.
+To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matching how you installed it):
+
+```sh
+ $ ./install.sh --uninstall --skill
+```
 
 
 ## minc usage
