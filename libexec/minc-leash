@@ -30,10 +30,16 @@ export PATH
 
 # wash: unset all internal MINC_* environment variables before executing the
 # container workload so host configuration does not leak into the container.
+# Also clear DISPLAY/XAUTHORITY unless -X/--X11 was requested (without -X,
+# an isolated network namespace separates X11's abstract UNIX domain socket,
+# causing tools like xmodmap in shell profiles to fail opening the host display).
 wash() { # pattern
   for i in $(env | grep "$1" | cut -f 1 -d=); do
     unset "$i"
   done
+  if [ "${USE_X11:-0}" -eq 0 ]; then
+    unset DISPLAY XAUTHORITY
+  fi
 }
 
 # apply_env_list: export newline-delimited KEY=VAL pairs requested via -e/--env
@@ -150,6 +156,7 @@ NO_NEW_PRIVS=${MINC_NO_NEW_PRIVS:-0}
 DEBUG_PREFIX=${MINC_DEBUG_PREFIX:-}
 WORKDIR=${MINC_WORKDIR:-}
 ENV_LIST=${MINC_ENV_LIST:-}
+USE_X11=${MINC_X11:-0}
 
 # Determine whether pivot_root(2) can be used:
 # - pivot_root(2) fails when the host root is initramfs ("rootfs on /").

@@ -159,6 +159,7 @@ export MINC_WORKDIR=
 export MINC_READONLY=0
 export MINC_NO_NEW_PRIVS=0
 export MINC_DNS=
+export MINC_X11=0
 
 parse_sshfs() { # sshfs-path
   :;: "Parse sshfs://[USER@]HOST[:PORT]/[PATH]" ;:
@@ -231,6 +232,7 @@ while [ "$#" -ne 0 ]; do
     ;;
   --X11|-X) # Export X11 connection
     [ -z "${DISPLAY:-}" ] && usage "Error: \$DISPLAY is empty"
+    export MINC_X11=1
     export MINC_RWBIND="$MINC_RWBIND /tmp/.X11-unix:/tmp/.X11-unix"
     if [ -n "${XAUTHORITY:-}" ]; then
       export MINC_RWBIND="$MINC_RWBIND $XAUTHORITY:$XAUTHORITY"
