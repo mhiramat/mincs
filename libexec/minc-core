@@ -135,7 +135,14 @@ if [ -n "${MINC_QEMU:-}" ]; then
   :;: 'Since host mounts overlayfs on rootfs, guest skips it.';:
   MINC_GUEST_OPT="$MINC_GUEST_OPT -D"
   [ -n "${MINC_DEBUG:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debug"
-  [ $# -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT \"$*\""
+  # Quote each argument individually so multi-word commands are not collapsed
+  # into a single executable name inside run.sh.
+  if [ $# -ne 0 ]; then
+    for _arg in "$@"; do
+      _quoted=$(printf "%s\n" "$_arg" | sed "s/'/'\\\\''/g")
+      MINC_GUEST_OPT="$MINC_GUEST_OPT '$_quoted'"
+    done
+  fi
 
   :;: 'Prepare run.sh for qemu/um internal container';:
   ROWS=$(tput lines 2>/dev/null || echo 24)
