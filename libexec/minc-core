@@ -227,10 +227,5 @@ mount -t tmpfs tmpfs "$RD/tmp"
 
 user_bindmount
 
-if [ "${MINC_READONLY:-0}" -ne 0 ]; then
-  :;: 'Remount container rootfs read-only (sub-mounts like /tmp remain rw)';:
-  mount -o remount,ro,bind "$RD"
-fi
-
 :;: 'Exec leash (pivot_root/setpriv) to run command in new rootfs';:
 exec "$MINCLEASH" "$RD" "$@"

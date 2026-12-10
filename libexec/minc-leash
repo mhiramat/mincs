@@ -181,6 +181,10 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   # which fails on read-only rootfs or restricted rootless environments.
   umount -n -l /.orig
   rmdir /.orig 2>/dev/null ||:
+  if [ "${MINC_READONLY:-0}" -ne 0 ]; then
+    :;: 'Remount container rootfs read-only after pivot_root cleanup';:
+    mount -n -o remount,ro / 2>/dev/null || mount -n -o remount,ro,bind / 2>/dev/null ||:
+  fi
   cd "${WORKDIR:-/}"
 
   # After pivot_root, the container's own root is "/"; use setpriv(1) inside
@@ -244,6 +248,9 @@ else
   fi
   if [ -z "$DEBUG_PREFIX" ]; then
     echo "Warning: pivot_root unavailable (initramfs); chroot isolation only." 1>&2
+  fi
+  if [ "${MINC_READONLY:-0}" -ne 0 ]; then
+    mount -n -o remount,ro,bind "$RD" 2>/dev/null ||:
   fi
   :;: 'Wash out internal MINC_* environment variables';:
   wash "^MINC_"
