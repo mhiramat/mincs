@@ -1,0 +1,350 @@
+# MINCS Backend Modules (`libexec/`): Roles, Features & Implementation
+
+> Back to [Architecture Overview](./DESIGN.md) | See also [Frontend CLIs](./frontends.md)
+
+All container mechanics in MINCS live in small, focused POSIX shell scripts
+under `libexec/`. Separating each responsibility into its own module makes
+MINCS easy to audit, debug (`--debug` / `set -x`), and study as a reference
+for how Linux containers work under the hood.
+
+## Module Summary
+
+| Module | Invocation | Primary Responsibility |
+| :--- | :--- | :--- |
+| `libexec/minc-exec` | Executed by `minc` / `polecat` / `minc-trapper` | Host-side setup (netns, DNS, cgroups, CPU affinity, signals) and `unshare` entry |
+| `libexec/minc-core` | Executed inside new namespaces by `minc-exec` | Container world assembly (hostname, rootfs mount, `/dev`, `/proc`, `/sys`, `/tmp`, binds, QEMU handoff) |
+| `libexec/minc-coat` | Executed by `minc-core`, `minc-farm`, `polecat` | OverlayFS (kernel, `userxattr`, `fuse-overlayfs`) and direct bind-mount lifecycle |
+| `libexec/minc-leash` | `exec`'d by `minc-core` | `pivot_root`/`chroot` root switch, `setpriv(1)` privilege drop, env scrubbing, final `exec` |
+| `libexec/minc-cage` | Run (`--prepare`) and sourced by `minc-exec` | Resource limits via Cgroups v1, unified Cgroup v2, and rootless delegated Cgroup v2 |
+| `libexec/minc-dens` | Sourced by `minc-exec`, `ermine-ifup`, `install.sh` | Host bridge (`mincbr0`), veth pairs, `flock`-locked IP leases, `nftables`/`iptables` NAT & DNAT |
+| `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper` | Layered image & container directory store, `lowerdir` fabrication, live status, recursive `rmi -f` |
+| `libexec/minc-smuggler` | Executed by `marten pull` | Docker Registry HTTP API v2 / OCI Image Index manifest and layer blob downloader |
+| `libexec/minc-trapper` | Executed by `polecat` | Dynamic file & ELF shared library tracer (`strace`, `objdump`, `readelf`, `ldconfig`) |
+| `libexec/minc-hunt` | Executed by `minc-leash` | Host `tracefs`/`debugfs` ftrace PID filter configuration |
+| `libexec/minc-moult` | Sourced by `minc-core` and `ermine-breeder` | QEMU/KVM and User-Mode Linux micro-VM launcher (`virtiofs`/`9p`/`hostfs`, rootless user-net) |
+| `libexec/ermine-ifup` | Invoked by QEMU TAP `-netdev` script hook | Attaches a QEMU TAP interface to `mincbr0` in privileged VM mode |
+
+---
+
+## 1. `libexec/minc-exec` — Host-Side Setup & Namespace Entry
+
+### Role & Features
+Prepares all host-side resources required before crossing Linux namespace
+boundaries, enters the container namespaces via `unshare(1)`, and cleans up
+host resources on exit while preserving the container's exit status.
+
+### Implementation Details
+- **Parameter persistence**: Dumps all `MINC_*` variables to
+  `$MINC_TMPDIR/settings` for inspection and debugging.
+- **Networking setup**:
+  - **Root (`dens` / `raw`)**: Creates a named network namespace via
+    `ip netns add "$MINC_NETNS"` and runs `unshare` under `ip netns exec`.
+    In `dens` mode, sources `minc-dens` to create `mincbr0`, allocates a `veth`
+    pair, leases an IPv4 address, writes `$MINC_TMPDIR/ipv4`, and configures
+    `-p` DNAT port mappings. In `raw,<IF>` mode, moves an existing interface
+    into the namespace (`ip link set "$IF" netns`).
+  - **Rootless (`pasta` / `slirp4netns` / `raw`)**: Passes `-n` to `unshare`
+    and attaches `pasta --config-net -q -P "$MINC_TMPDIR/pasta.pid" $_pports "$_cpid"`
+    (or `slirp4netns`) from outside once `minc-core` writes `$MINC_TMPDIR/pid`.
+    Attaching by PID avoids nested user namespaces (keeping `--map-auto`
+    multi-UID mappings intact) and avoids requiring a separate AppArmor
+    `userns` profile for `pasta`.
+  - **QEMU mode (`--qemu`)**: Skips `ip netns`; in privileged mode allocates a
+    TAP IP via `minc-dens` and exports `MINC_KERNEL_OPT="ip=..."` for kernel
+    auto-configuration.
+- **DNS & hosts generation**:
+  - Builds `$MINC_TMPDIR/resolv.conf` from `--dns` flags, or inherits
+    non-loopback `nameserver` entries from `/run/systemd/resolve/resolv.conf`
+    (checking upstream systemd-resolved first because `127.0.0.53` is
+    unreachable inside an isolated netns) or `/etc/resolv.conf`, falling back
+    to `8.8.8.8`.
+  - Generates `$MINC_TMPDIR/hosts` mapping `127.0.0.1 localhost` and local IPs
+    to `$MINC_UTSNAME`.
+- **CPU affinity & Cgroups**: Applies `--cpu` via `taskset -ap`, then calls
+  `minc-cage --prepare $$` and sources `minc-cage` to join the cgroup.
+- **Signal forwarding**: Traps `INT` and `QUIT` and forwards them to the PID
+  recorded in `$MINC_TMPDIR/pid`.
+- **Namespace entry (`unshare`)**:
+  - Builds `UNSHARE_OPT="-iumpf"` (IPC, UTS, Mount, PID + fork), adding `-C`
+    (Cgroup namespace) when supported.
+  - In rootless mode, `build_rootless_unshare_opts()` selects
+    `--map-root-user --map-auto` when `newuidmap`/`newgidmap` and
+    `/etc/subuid`/`/etc/subgid` are available, `--map-root-user` otherwise, or
+    `-r` on BusyBox `unshare`.
+
+---
+
+## 2. `libexec/minc-core` — Container World Assembly
+
+### Role & Features
+Runs as PID 1 inside the newly created namespaces to assemble the container's
+filesystem tree, devices, virtual filesystems, and bind mounts before handing
+off to `minc-leash` (or `minc-moult` for micro-VMs).
+
+### Implementation Details
+- **Host PID recording**: Reads field 4 of `/proc/self/stat` *before*
+  remounting `/proc` so `$MINC_TMPDIR/pid` records the container's host-visible
+  PID (used by `minc-exec` signal forwarding, `pasta`/`slirp4netns` attachment,
+  `minc-hunt` ftrace, and `marten exec`/`stop`/`lc`).
+- **UTS & private mount propagation**: Sets container hostname via
+  `hostname "$MINC_UTSNAME"` and executes `mount --make-rprivate /` so mounts
+  inside the container never propagate back to the host.
+- **Rootfs mounting**: Invokes `minc-coat bind "$MINC_TMPDIR" "$MINC_BASEDIR"`
+  to assemble `$MINC_TMPDIR/root` (`$RD`).
+- **Cross-arch & QEMU handoff**:
+  - If `--cross`/`--arch` is set, bind-mounts the host's static `qemu-*`
+    interpreter into `$RD`.
+  - If `--qemu`/`--um` is set, generates `$MINC_TMPDIR/run.sh` (individually
+    single-quote escaping each command argument) and invokes `minc_moult`.
+- **Synthetic `/dev`**:
+  - With `--usedev`, mounts `devtmpfs`.
+  - Otherwise mounts `tmpfs` with **`-o mode=0755,nosuid`** (never default
+    `1777` sticky mode, which causes `O_CREAT` redirects like `> /dev/null` to
+    fail with `EACCES` under `fs.protected_regular >= 1` in rootless mode).
+  - Binds `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`,
+    `/dev/tty`, creates `/dev/fd` and `/dev/std{in,out,err}` symlinks, mounts a
+    private `/dev/shm` (`tmpfs`, `nosuid,nodev,noexec`), binds `/dev/mqueue` if
+    present, binds host TTY to `/dev/console`, and mounts a fresh `devpts`
+    instance (`newinstance,ptmxmode=0666`, retrying without `gid=5` in
+    single-UID rootless namespaces).
+- **`/proc` & `/sys` hardening**:
+  - Mounts a fresh `proc` at `$RD/proc` (hiding host PIDs).
+  - Read-only bind-remounts (`bindmount_ro`: `mount --bind` + `mount -o remount,ro,bind`)
+    `/proc/sys`, `/proc/sysrq-trigger`, `/proc/irq`, and `/proc/bus`.
+  - Masks `/proc/kcore`, `/proc/keys`, `/proc/timer_list`, and
+    `/proc/sched_debug` by bind-mounting `/dev/null` over them.
+  - Binds `/sys` (and `debugfs` if `--debugfs` is set) in privileged mode.
+- **Container `/tmp` & user binds**: Mounts a private `tmpfs` at `$RD/tmp`,
+  then processes `--bind HOST:CONT[:ro]` specs (remounting `:ro` entries
+  read-only). Finally `exec`s `minc-leash "$RD" "$@"`.
+
+---
+
+## 3. `libexec/minc-coat` — OverlayFS & Bind-Mount Manager
+
+### Role & Features
+Manages mounting (`bind`) and unmounting (`unbind`) of `$TMPDIR/root` from
+`$BASEDIR` (which may be a single directory or a colon-separated multi-layer
+stack from `minc-farm imagestack`).
+
+### Implementation Details
+Creates `$TMPDIR/root` (merged), `$TMPDIR/storage` (upperdir), and
+`$TMPDIR/work` (workdir), then selects the mount strategy:
+1. **Direct mode (`MINC_DIRECT=1`)**: `mount -o bind "$BASEDIR" "$RD"` (no
+   copy-on-write layer).
+2. **Rootless mode (`MINC_ROOTLESS=1` / `MINC_NOPRIV=1`)**:
+   - First tries Linux 5.11+ kernel-native unprivileged OverlayFS:
+     `mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD"`.
+   - If that fails (e.g., kernel < 5.11 or overlapping `/` lowerdir), falls back
+     to `fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"`.
+     `squash_to_root,nosuid` maps unmapped host-root files to container UID 0
+     and prevents setuid-to-nobody failures on binaries like `umount`.
+3. **Privileged mode**: Standard kernel `mount -t overlay` (with legacy
+   out-of-tree `overlayfs` fallback).
+
+---
+
+## 4. `libexec/minc-leash` — Root Switch, Privilege Reduction & `exec`
+
+### Role & Features
+Final stage of container startup: configures ftrace, switches root to `$RD`,
+drops capabilities and UID/GID via `setpriv(1)`, scrubs internal environment
+variables, and `exec`s the container workload.
+
+### Implementation Details
+- **Pre-pivot ftrace**: Runs `minc-hunt` while host `tracefs` and
+  `$MINC_FTRACE` are still reachable.
+- **Root switch (`pivot_root` vs `chroot`)**:
+  - Determines the active root filesystem type from the **topmost** `/` entry
+    in `/proc/mounts` (`awk '$2 == "/" { fs = $3 } END { print fs }'`). This
+    accurately distinguishes true `rootfs` (initramfs) from `tmpfs` after
+    `switch_root(8)`.
+  - **Normal path (`USE_PIVOT=1`)**: `cd "$RD"`, `mkdir -p .orig`,
+    `pivot_root . .orig`, resets `PATH=/bin:/sbin:/usr/bin:/usr/sbin`, runs
+    `mount --make-rprivate /.orig 2>/dev/null ||:`, detaches host mounts with
+    `umount -n -l /.orig` (`-n` avoids `/etc/mtab`/`utab` update errors),
+    removes `/.orig`, applies `--readonly` (`mount -n -o remount,ro /`) if
+    requested, and `cd`s into `${WORKDIR:-/}`.
+  - **Fallback path (`USE_PIVOT=0`)**: Used when running on initramfs or under
+    host-side `MINC_DEBUG_PREFIX` (e.g., `strace` from `minc-trapper`). Uses
+    `chroot` (with host `setpriv` dropping all requested caps except
+    `sys_chroot`).
+- **Privilege reduction (`setpriv` + BusyBox `chpst` fallback)**:
+  - `format_setpriv_caps()` normalizes both legacy `cap_sys_admin` and bare
+    `sys_admin` names into `-sys_admin,-sys_chroot`.
+  - `build_setpriv_opts()` inspects `setpriv --help` at runtime to support both
+    `util-linux` and BusyBox `setpriv` (`--bounding-set`, `--inh-caps`,
+    `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`).
+  - When `--user` is set on BusyBox `setpriv` (which lacks `--reuid`), chains
+    BusyBox `chpst -u "$USERSPEC"` after `setpriv ... --`.
+- **Environment hygiene**: `wash "^MINC_"` unsets all internal `MINC_*`
+  variables and unsets `DISPLAY`/`XAUTHORITY` unless `-X`/`--X11` was passed
+  (preventing X11 abstract-socket errors in isolated netns). `apply_env_list()`
+  then exports any explicit `-e KEY=VAL` overrides before `exec`.
+
+---
+
+## 5. `libexec/minc-cage` — Cgroup Resource Limits
+
+### Role & Features
+Enforces `--mem-limit`, `--mem-swap`, `--mem-kmem`, `--cpu-shares`,
+`--cpu-quota`, and `--pid-max` across Cgroup v1, unified Cgroup v2, and
+rootless delegated Cgroup v2 hierarchies.
+
+### Implementation Details
+- **Version & rootless delegation detection**:
+  - Checks `[ -f "$CGROOT/cgroup.controllers" ]` to detect unified Cgroup v2.
+  - When non-root against real `/sys/fs/cgroup`, parses `/proc/self/cgroup`
+    (`0::<path>`) to locate the caller's delegated subtree (`$CGV2BASE`). If
+    not writable, prints a clear hint to use
+    `systemd-run --user --scope -p Delegate=yes`.
+- **Two-phase protocol**:
+  - `--prepare`: Creates `$CGV2DIR` (or v1 controller subdirs), enables v2
+    controllers in `cgroup.subtree_control`, records `$CGV2DIR` in
+    `$MINC_TMPDIR/cgroup` (enabling `marten kill` to use `cgroup.kill`), and
+    prints the `cleanup_cages ...` command for `minc-exec`'s `TRAPCMD`.
+  - Sourced execution: Writes limits (`memory.max`, `memory.swap.max`,
+    `cpu.weight` converted from 1024-based shares via
+    `(shares * 100 + 512) / 1024`, `cpu.max`, `pids.max`) and moves `$$` into
+    `cgroup.procs`.
+
+---
+
+## 6. `libexec/minc-dens` — Bridge Networking, NAT & Port Mapping
+
+### Role & Features
+Provides Docker-like bridged networking (`mincbr0`, default subnet
+`192.168.139.0/24`) with IPv4 masquerading, `-p HOST:CONT[:proto]` DNAT port
+forwarding, and concurrent-safe IP address leasing.
+
+### Implementation Details
+- **Bridge management**: Uses `ip link ... type bridge` / `ip link set ... master`
+  natively, retaining `brctl` compatibility when present.
+- **Firewall backend (`MINC_FW`)**:
+  - Prefers **`nftables` (`nft`)** when available; falls back to **`iptables`**
+    (with `-m conntrack --ctstate` and `-m state` fallback).
+  - Creates a dedicated `table ip mincs` with `forward`, `prerouting`,
+    `output`, and `postrouting` chains.
+  - Each `map_port()` rule is tagged with `comment "minc-port-$ip-$h-$c-$proto"`;
+    `unmap_port()` looks up matching rule handles via `nft -a list chain` and
+    deletes them cleanly. `discard_nat()` tears down all rules in one atomic
+    `nft delete table ip mincs`.
+- **Concurrent IP lease locking (`_with_lease_lock`)**:
+  - Wraps `_get_unused_ipaddr` and `delmincip` operations on `/var/run/minc.lease`
+    with `flock -x` on `${MINC_LEASE}.lock` (falling back to an atomic `mkdir`
+    spinlock on minimal environments without `flock`), preventing IP collisions
+    during parallel container launches.
+
+---
+
+## 7. `libexec/minc-farm` — Layered Image & Container Storage
+
+### Role & Features
+Implements MINCS's filesystem-transparent layered store under `$MINCS_DIR`
+(defaults to `/var/lib/mincs` for root, or
+`${XDG_DATA_HOME:-$HOME/.local/share}/mincs` for non-root; configurable via
+`/etc/mincs.conf` and `~/.config/mincs.conf`).
+
+### Implementation Details
+- **Directory layout**:
+  - `images/<SHA256>/`: `root/` (read-only layer files), `storage` (symlink to
+    `root`), optional `baseid` (parent UUID), optional `name` (tag).
+  - `containers/<SHA256>/`: `baseid`, `storage/` (upperdir), `work/`, `root/`
+    (mountpoint), plus runtime metadata (`utsname`, `pid`, `log`, `cgroup`, etc.).
+- **Layer stacking (`imagestack` / `_fabricate`)**: Recursively walks `baseid`
+  files to emit a colon-separated `lowerdir` string (`top:...:base`) for
+  OverlayFS.
+- **ID resolution (`c2uuid` / `i2uuid`)**: Resolves exact `utsname`/`name`
+  matches first, then unique UUID prefix matches.
+- **Lifecycle & safety**:
+  - `lc` verifies process liveness with `kill -0 "$PID"` to report accurate
+    `RUNNING` vs `STOPPED` status.
+  - `rmi -f` recursively removes dependent containers and child images in
+    subshells (protecting POSIX function-scoped variables during recursion).
+  - `rm_rf_safe()` removes subuid-owned layers cleanly in rootless mode.
+
+---
+
+## 8. `libexec/minc-smuggler` — Registry v2 / OCI Image Downloader
+
+### Role & Features
+Downloads image manifests, config JSON, and layer tarballs directly from Docker
+Hub Registry HTTP API v2 using only `curl` and `jq`.
+
+### Implementation Details
+- Maps `uname -m` to OCI platform architectures (`amd64`, `arm64`, `arm`, `386`,
+  `ppc64le`, `riscv64`, `s390x`, `loongarch64`).
+- Obtains an anonymous Bearer pull token from `auth.docker.io`.
+- Requests manifests with `Accept` headers covering OCI Image Indexes, Docker
+  Manifest Lists, OCI Image Manifests, and Docker v2 Manifests.
+- If a multi-arch index (`.manifests != null`) is returned, selects the first
+  matching `linux/<arch>` sub-manifest digest, fetches it, downloads
+  `config.json`, and downloads every blob listed in `.layers[].digest`.
+
+---
+
+## 9. `libexec/minc-trapper` — Dynamic Dependency Tracer
+
+### Role & Features
+Automatically discovers the minimal set of files, shared libraries, and dynamic
+linkers required to run a command inside an isolated `polecat` bundle.
+
+### Implementation Details
+1. Runs the target command inside `minc-exec` with
+   `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"`.
+2. Mounts the source rootfs via `minc-coat` and copies every file path opened
+   in `$TRACEOUT` into `$MINC_TMPDIR/storage`, recursively following symlinks
+   (`mincinst`).
+3. Scans all copied ELF files with `objdump -p` (`NEEDED` shared libraries) and
+   `readelf -l` (`PT_INTERP` dynamic loader), resolves library paths via
+   `chroot "$MINC_TMPDIR/root" ldconfig -p`, and iterates until transitive
+   shared-library dependencies are satisfied.
+
+---
+
+## 10. `libexec/minc-hunt` — ftrace / tracefs PID Tracer
+
+### Role & Features
+Attaches Linux kernel ftrace event and function filters to a specific container
+PID (and its forked descendants) when `minc --ftrace SCRIPT` is used.
+
+### Implementation Details
+- Locates the kernel tracing directory by checking `/proc/mounts` for `tracefs`
+  first, falling back to `<debugfs>/tracing`.
+- Writes `$MINC_PID` to `set_event_pid` and `set_ftrace_pid`, enables
+  `options/event-fork` so child processes inside the container are also traced,
+  and sources the user-supplied `$MINC_FTRACE` setup script.
+
+---
+
+## 11. `libexec/minc-moult` & `libexec/ermine-ifup` — Micro-VM Launchers
+
+### Role & Features
+Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
+`qemu-system-<arch>` or User-Mode Linux (`--um`) across 9 architectures
+(`x86_64`, `i386`, `arm`, `arm64`, `powerpc`, `riscv`, `loongarch`, `s390`,
+`um`).
+
+### Implementation Details
+- **Architecture & KVM tuning (`prepare_arch`)**: Normalizes architecture names
+  and selects optimal machine/CPU flags (`-M q35 -enable-kvm -cpu host` on
+  native KVM `x86_64`, `-M virt,gic-version=3 -enable-kvm -cpu host` on native
+  KVM `arm64`, and appropriate emulation targets for cross-arch).
+- **Resource sizing (`resolve_vm_mem`)**: Translates `MINC_MEM_LIMIT` (suffix
+  or raw bytes, minimum `128M`, default `2G`) into QEMU `-m` / UML `mem=`.
+- **Host directory sharing (`virtiofs` → `9p` → `hostfs`)**:
+  - Locates `virtiofsd` (`PATH`, `/usr/libexec/virtiofsd`,
+    `/usr/lib/qemu/virtiofsd`). When found (and `MINC_QEMU_FS != 9p`), launches
+    `virtiofsd --sandbox=none` on `$virtdir/virtiofs.sock`, configures QEMU
+    with `memory-backend-memfd,share=on` + `vhost-user-fs-pci` (`tag=minc`),
+    and cleans up `virtiofsd` on VM exit.
+  - Falls back to VirtIO 9p (`-virtfs ...,mount_tag=minc`) when `virtiofsd` is
+    absent, or `hostfs=$2` for User-Mode Linux.
+- **VM networking**:
+  - **Privileged (`MINC_IP` set)**: Uses `-netdev type=tap,script=$LIBEXEC/ermine-ifup`
+    + `virtio-net-pci`. `libexec/ermine-ifup` brings the TAP interface up in
+    promiscuous mode, ensures `mincbr0` exists, and attaches the TAP interface
+    to the bridge.
+  - **Rootless (`MINC_ROOTLESS=1`)**: Uses QEMU user-mode networking
+    (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()`
+    translating `MINC_PORT_MAP` entries into `hostfwd=tcp|udp::HOST-:CONT`.
