@@ -1,0 +1,202 @@
+# MINCS バックエンドモジュール (`libexec/`)：役割・機能・実装詳細
+
+> [アーキテクチャ概要](./DESIGN.md) へ戻る | [フロントエンド CLI](./frontends.md) | [English Version](../backends.md)
+
+MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さく焦点を絞った POSIX シェルスクリプト群に実装されています。責務ごとにモジュールを分離することで、コードの監査、`--debug`（`set -x`）によるデバッグ、そして Linux コンテナの内部構造を学ぶ教材としての読みやすさを両立しています。
+
+## モジュール一覧
+
+| モジュール | 呼び出し元 | 主な役割 |
+| :--- | :--- | :--- |
+| `libexec/minc-exec` | `minc` / `polecat` / `minc-trapper` が実行 | ホスト側セットアップ（netns, DNS, cgroups, CPU アフィニティ, シグナル）と `unshare` エントリ |
+| `libexec/minc-core` | `minc-exec` が新 Namespace 内で実行 | コンテナ内部ワールドの構築（ホスト名, rootfs, `/dev`, `/proc`, `/sys`, `/tmp`, bind, QEMU 連携） |
+| `libexec/minc-coat` | `minc-core`, `minc-farm`, `polecat` が実行 | OverlayFS（カーネル / `userxattr` / `fuse-overlayfs`）および direct bind マウント管理 |
+| `libexec/minc-leash` | `minc-core` から `exec` | `pivot_root`/`chroot` ルート切替、`setpriv(1)` 権限削減、環境変数消去、最終 `exec` |
+| `libexec/minc-cage` | `minc-exec` が `--prepare` 実行＆source | Cgroups v1 / 統一 Cgroup v2 / ルートレス委譲 Cgroup v2 によるリソース制限 |
+| `libexec/minc-dens` | `minc-exec`, `ermine-ifup`, `install.sh` が source | ホストブリッジ (`mincbr0`)、veth、`flock` IP リース、`nftables`/`iptables` NAT & DNAT |
+| `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、再帰 `rmi -f` |
+| `libexec/minc-smuggler` | `marten pull` が実行 | Docker Registry HTTP API v2 / OCI Image Index マニフェスト・レイヤー blob ダウンローダ |
+| `libexec/minc-trapper` | `polecat` が実行 | 動的アクセスファイル・ELF 共有ライブラリ収集器（`strace`, `objdump`, `readelf`, `ldconfig`） |
+| `libexec/minc-hunt` | `minc-leash` が実行 | ホスト `tracefs`/`debugfs` への ftrace PID フィルタ設定 |
+| `libexec/minc-moult` | `minc-core`, `ermine-breeder` が source | QEMU/KVM および User-Mode Linux マイクロ VM ランチャ（`virtiofs`/`9p`/`hostfs`, ルートレス user-net） |
+| `libexec/ermine-ifup` | QEMU TAP `-netdev` の script フック | 特権 VM モード時に QEMU TAP デバイスを `mincbr0` へ接続 |
+
+---
+
+## 1. `libexec/minc-exec` — ホスト側準備と Namespace エントリ
+
+### 役割と提供機能
+Linux Namespace の境界を越える前に必要なホスト側リソースをすべて準備し、`unshare(1)` で新しい Namespace に入って `minc-core` を起動します。終了時にはコンテナの終了コードを保持したままホスト側リソースを確実に後始末します。
+
+### 実装詳細
+- **設定の永続化**: 全 `MINC_*` 変数を `$MINC_TMPDIR/settings` へ書き出して検査可能にします。
+- **ネットワーク準備**:
+  - **特権モード (`dens` / `raw`)**: `ip netns add "$MINC_NETNS"` で名前付き Network Namespace を作成し、`ip netns exec` 配下で `unshare` を起動します。`dens` では `minc-dens` を読み込んで `mincbr0`・veth ペア・IP リース（`$MINC_TMPDIR/ipv4`）・`-p` DNAT ルールを設定します。`raw,<IF>` では既存インターフェースを `ip link set "$IF" netns` で移動します。
+  - **ルートレスモード (`pasta` / `slirp4netns` / `raw`)**: `unshare` に `-n` を渡し、`minc-core` が `$MINC_TMPDIR/pid` を書き出した直後に外側から `pasta --config-net -q -P "$MINC_TMPDIR/pasta.pid" $_pports "$_cpid"`（または `slirp4netns`）をアタッチします。PID アタッチ方式を採ることで二重 User Namespace（`--map-auto` 破壊）と `pasta` 用の追加 AppArmor プロファイル要件を回避しています。
+  - **QEMU モード (`--qemu`)**: `ip netns` は使わず、特権時は `minc-dens` で TAP 用 IP を確保して `MINC_KERNEL_OPT="ip=..."` を渡します。
+- **DNS と `/etc/hosts` 生成**:
+  - `--dns` 指定があればそれを使い、未指定時は `/run/systemd/resolve/resolv.conf`（独立 NetNS から到達不可な `127.0.0.53` を避けるため systemd-resolved の上流を優先）または `/etc/resolv.conf` から非ループバック `nameserver` を継承し、無ければ `8.8.8.8` へフォールバックします。
+  - `$MINC_TMPDIR/hosts` に `127.0.0.1 localhost` と `$MINC_UTSNAME` を生成します。
+- **CPU アフィニティ・Cgroups・シグナル転送**:
+  - `--cpu` を `taskset -ap` で適用し、`minc-cage --prepare $$` 実行後に `minc-cage` を source します。
+  - `INT` / `QUIT` を trap し、`$MINC_TMPDIR/pid` のコンテナ PID へ転送します。
+- **Namespace エントリ (`unshare`)**:
+  - `UNSHARE_OPT="-iumpf"` に加え、対応環境では `-C`（Cgroup Namespace）を付与します。
+  - ルートレス時は `build_rootless_unshare_opts()` が `newuidmap`/`newgidmap` と `/etc/subuid`/`/etc/subgid` の有無を調べ、`--map-root-user --map-auto`、単一 UID の `--map-root-user`、または BusyBox `unshare` の `-r` を自動選択します。
+
+---
+
+## 2. `libexec/minc-core` — コンテナ内部ワールド構築
+
+### 役割と提供機能
+新しい Namespace 内の PID 1 として実行され、コンテナのルートファイルシステム、`/dev`、`/proc`、`/sys`、`/tmp`、ユーザー bind マウントを構築し、`minc-leash`（または `--qemu`/`--um` 時は `minc-moult`）へ制御を渡します。
+
+### 実装詳細
+- **ホスト側 PID 記録**: `/proc` を再マウントする**前**に `/proc/self/stat` の第 4 フィールドを読み取り、ホスト名前空間から見えるコンテナ PID を `$MINC_TMPDIR/pid` へ保存します（シグナル転送、`pasta` アタッチ、`minc-hunt`、`marten exec`/`stop`/`lc` が参照）。
+- **UTS とマウント伝搬の隔離**: `hostname "$MINC_UTSNAME"` を設定し、`mount --make-rprivate /` でコンテナ内マウントがホストへ波及しないようにします。
+- **ルートFS マウント**: `minc-coat bind "$MINC_TMPDIR" "$MINC_BASEDIR"` を呼び出して `$MINC_TMPDIR/root`（`$RD`）を構築します。
+- **クロスアーキ & QEMU 連携**:
+  - `--cross`/`--arch` 指定時はホストの静的 `qemu-*` バイナリを `$RD` 内へ bind マウントします。
+  - `--qemu`/`--um` 指定時は、各コマンド引数を個別にシングルクォートエスケープした `$MINC_TMPDIR/run.sh` を生成して `minc_moult` を起動します。
+- **合成 `/dev` の構築**:
+  - `--usedev` 時は `devtmpfs` をマウントします。
+  - 通常時は **`mount -t tmpfs -o mode=0755,nosuid tmpfs "$RD/dev"`** でマウントします（`tmpfs` デフォルトの `1777` スティッキービットにすると、`fs.protected_regular >= 1` 環境下のルートレスで `> /dev/null` が `EACCES` で失敗するため `0755` が必須です）。
+  - `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty` を bind し、`/dev/fd`・`/dev/std{in,out,err}` シンボリックリンク、専用 `/dev/shm`（`tmpfs` `nosuid,nodev,noexec`）、`/dev/mqueue`、`/dev/console`、新規 `devpts` インスタンス（`newinstance,ptmxmode=0666`、単一 UID ルートレス時は `gid=5` を省略してリトライ）を構築します。
+- **`/proc` と `/sys` の保護**:
+  - 新しい `proc` を `$RD/proc` へマウント（ホスト側 PID を不可視化）。
+  - `bindmount_ro`（`mount --bind`＋`mount -o remount,ro,bind` の 2 段階）で `/proc/sys`, `/proc/sysrq-trigger`, `/proc/irq`, `/proc/bus` を読み取り専用化します。
+  - `/proc/kcore`, `/proc/keys`, `/proc/timer_list`, `/proc/sched_debug` を `/dev/null` の bind マウントでマスクします。
+  - 特権時は `/sys`（および `--debugfs` 時は `debugfs`）をマウントします。
+- **コンテナ `/tmp` とユーザー bind**: 専用 `tmpfs` を `$RD/tmp` へマウントし、`--bind HOST:CONT[:ro]`（`:ro` は読み取り専用再マウント）を適用したうえで `exec "$MINCLEASH" "$RD" "$@"` します。
+
+---
+
+## 3. `libexec/minc-coat` — OverlayFS / Bind マウント管理
+
+### 役割と提供機能
+`$TMPDIR/root` のマウント（`bind`）とアンマウント（`unbind`）を管理します。`$BASEDIR` は単一ディレクトリでも、`minc-farm imagestack` が返すコロン区切りの多層スタックでも扱えます。
+
+### 実装詳細
+`$TMPDIR/root`（merged）、`$TMPDIR/storage`（upperdir）、`$TMPDIR/work`（workdir）を作成し、以下を自動選択します：
+1. **Direct モード (`MINC_DIRECT=1`)**: `mount -o bind "$BASEDIR" "$RD"`（コピーオンライト層なし）。
+2. **ルートレスモード (`MINC_ROOTLESS=1` / `MINC_NOPRIV=1`)**:
+   - まず Linux 5.11+ のカーネルネイティブ非特権 OverlayFS（`mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD"`）を試行します。
+   - 失敗した場合（カーネル 5.11 未満、または `lowerdir=/` と `upperdir` の重複等）は `fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"` へフォールバックします。`squash_to_root,nosuid` により、ホスト root 所有ファイルが `nobody` の setuid バイナリとして扱われる問題を防止します。
+3. **特権モード**: 標準カーネル `mount -t overlay`（古いカーネル向け `overlayfs` フォールバック付き）。
+
+---
+
+## 4. `libexec/minc-leash` — ルート切替・権限削減・最終 `exec`
+
+### 役割と提供機能
+コンテナ起動の最終段階として、ftrace 設定、`pivot_root`/`chroot` によるルート切替、`setpriv(1)` による Capability・UID/GID 削減、環境変数消去を行い、コンテナコマンドを `exec` します。
+
+### 実装詳細
+- **`pivot_root` 前の ftrace 設定**: ホストの `tracefs` と `$MINC_FTRACE` が見えている間に `minc-hunt` を実行します。
+- **ルート切替 (`pivot_root` vs `chroot`)**:
+  - `/proc/mounts` の**最上位（最後）の `/` エントリ**（`awk '$2 == "/" { fs = $3 } END { print fs }'`）を見て `rootfs`（initramfs）かどうかを判定します。これにより `switch_root(8)` で `tmpfs` へ切り替えた環境（Ermine 等）を誤判定しません。
+  - **通常パス (`USE_PIVOT=1`)**: `cd "$RD"` → `mkdir -p .orig` → `pivot_root . .orig` → `PATH` 再設定 → `mount --make-rprivate /.orig 2>/dev/null ||:` → `umount -n -l /.orig`（`-n` で `/etc/mtab`/`utab` 更新エラーを防止）→ `rmdir /.orig`。`--readonly` 指定時はここで `mount -n -o remount,ro /` を適用し、`${WORKDIR:-/}` へ移動します。
+  - **フォールバックパス (`USE_PIVOT=0`)**: initramfs 上または `MINC_DEBUG_PREFIX`（`minc-trapper` のホスト側 `strace` 等）実行時に `chroot` を使用します。
+- **権限削減 (`setpriv` ＋ BusyBox `chpst` フォールバック)**:
+  - `format_setpriv_caps()` が旧 `cap_sys_admin` 記法と `sys_admin` 記法の両方を `-sys_admin,-sys_chroot` へ正規化します。
+  - `build_setpriv_opts()` が `setpriv --help` を実行時検査し、`util-linux` と BusyBox 双方の差異（`--bounding-set`, `--inh-caps`, `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`）を吸収します。
+  - BusyBox `setpriv`（`--reuid` 非対応）上で `--user` が指定された場合は、`setpriv ... -- chpst -u "$USERSPEC"` として BusyBox の `chpst` をチェーンします。
+- **環境変数の整理**: `wash "^MINC_"` で内部変数と（`-X` 未指定時の）`DISPLAY`/`XAUTHORITY` を消去し、`apply_env_list()` で `-e KEY=VAL` を適用してから `exec` します。
+
+---
+
+## 5. `libexec/minc-cage` — Cgroups リソース制限
+
+### 役割と提供機能
+`--mem-limit`, `--mem-swap`, `--mem-kmem`, `--cpu-shares`, `--cpu-quota`, `--pid-max` を、Cgroup v1・統一 Cgroup v2・ルートレス委譲 Cgroup v2 のすべてで適用します。
+
+### 実装詳細
+- **バージョン & ルートレス委譲の自動検出**:
+  - `/sys/fs/cgroup/cgroup.controllers` の存在で統一 Cgroup v2 を判定します。
+  - 非 root で実 `/sys/fs/cgroup` を操作する場合は `/proc/self/cgroup`（`0::<path>`）から自身の委譲済みサブツリー（`$CGV2BASE`）を取得し、書き込み不可であれば `systemd-run --user --scope -p Delegate=yes` の利用を案内します。
+- **2 段階プロトコル**:
+  - `--prepare`: サブ cgroup 作成、`cgroup.subtree_control` へのコントローラ有効化、`$MINC_TMPDIR/cgroup` へのパス記録（`marten kill` の `cgroup.kill` 用）を行い、`minc-exec` の `TRAPCMD` 用クリーンアップコマンドを出力します。
+  - source 実行: `memory.max`, `memory.swap.max`, `cpu.weight`（1024 基準の shares を `(shares * 100 + 512) / 1024` で換算）, `cpu.max`, `pids.max` を書き込み、`$$` を `cgroup.procs` へ移動します。
+
+---
+
+## 6. `libexec/minc-dens` — ブリッジネットワーク・NAT・ポートマッピング
+
+### 役割と提供機能
+Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.168.139.0/24`）、IPv4 マスカレード、`-p HOST:CONT[:proto]` DNAT ポート転送、並列起動対応の IP リースを提供します。
+
+### 実装詳細
+- **ブリッジ管理**: `ip link ... type bridge` / `ip link set ... master` をネイティブに使用し、`brctl` 互換も維持しています。
+- **ファイアウォールバックエンド (`MINC_FW`)**:
+  - **`nftables` (`nft`)** を優先し、無い場合は **`iptables`**（`-m conntrack --ctstate` / `-m state` フォールバック）を使用します。
+  - 専用テーブル `table ip mincs`（`forward`, `prerouting`, `output`, `postrouting`）でルールを独立管理します。
+  - `map_port()` は各ルールに `comment "minc-port-$ip-$h-$c-$proto"` を付与し、`unmap_port()` が `nft -a list chain` から該当ハンドルを特定して削除します。`discard_nat()` は `nft delete table ip mincs` 一発で安全に破棄します。
+- **IP リース排他制御 (`_with_lease_lock`)**:
+  - `/var/run/minc.lease` の読み書きを `flock -x`（`${MINC_LEASE}.lock`）で保護し、`flock` が無い最小環境ではアトミックな `mkdir` スピンロックへフォールバックします。
+
+---
+
+## 7. `libexec/minc-farm` — 多層イメージ・コンテナストレージ
+
+### 役割と提供機能
+`$MINCS_DIR`（root は `/var/lib/mincs`、非 root は `${XDG_DATA_HOME:-$HOME/.local/share}/mincs`、`/etc/mincs.conf`・`~/.config/mincs.conf` で上書き可）配下にファイルベースの多層ストアを提供します。
+
+### 実装詳細
+- **ディレクトリ構造**:
+  - `images/<SHA256>/`: `root/`, `storage`（`root` へのシンボリックリンク）, 任意 `baseid`, 任意 `name`
+  - `containers/<SHA256>/`: `baseid`, `storage/`（upperdir）, `work/`, `root/`, ランタイムメタデータ（`utsname`, `pid`, `log`, `cgroup` 等）
+- **レイヤー合成 (`imagestack` / `_fabricate`)**: `baseid` を再帰的に辿って OverlayFS の `lowerdir` 用コロン区切り文字列（`top:...:base`）を生成します。
+- **ID 解決 (`c2uuid` / `i2uuid`)**: 名前完全一致を優先し、次に UUID 前方一致で解決します。
+- **運用性と安全性**: `lc` では `kill -0 "$PID"` で正確な `RUNNING`/`STOPPED` を表示し、`rmi -f` はサブシェル再帰で依存コンテナ・子イメージを一括削除し、`rm_rf_safe()` で subuid 所有ファイルも確実に除去します。
+
+---
+
+## 8. `libexec/minc-smuggler` — Registry v2 / OCI ダウンローダ
+
+### 役割と提供機能
+`curl` と `jq` のみを使って Docker Hub Registry HTTP API v2 からマニフェスト、`config.json`、レイヤー blob をダウンロードします。
+
+### 実装詳細
+- `uname -m` を OCI プラットフォーム名（`amd64`, `arm64`, `arm`, `386`, `ppc64le`, `riscv64`, `s390x`, `loongarch64`）へ変換します。
+- `auth.docker.io` から匿名 Bearer トークンを取得し、OCI Image Index・Docker Manifest List・OCI/Docker v2 Manifest に対応する `Accept` ヘッダでマニフェストを取得します。
+- マルチアーキ Index（`.manifests != null`）の場合は一致する `linux/<arch>` のサブマニフェストへ解決し、`config.json` と `.layers[].digest` の全 blob を保存します。
+
+---
+
+## 9. `libexec/minc-trapper` — 動的依存ファイル収集器
+
+### 役割と提供機能
+`polecat` が生成する最小コンテナ向けに、コマンド実行時に必要なファイル・共有ライブラリ・動的ローダを自動収集します。
+
+### 実装詳細
+1. `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"` を付けて `minc-exec` 内でコマンドを 1 回実行します。
+2. `minc-coat` で元 rootfs をマウントし、トレースされた全ファイル（シンボリックリンク先も再帰追跡）を `$MINC_TMPDIR/storage` へコピーします。
+3. コピー済み ELF ファイルから `objdump -p`（`NEEDED`）と `readelf -l`（`PT_INTERP`）を抽出し、`chroot "$MINC_TMPDIR/root" ldconfig -p` で実体パスを解決して推移的依存が尽きるまで反復コピーします。
+
+---
+
+## 10. `libexec/minc-hunt` — ftrace / tracefs PID トレーサ
+
+### 役割と提供機能
+`minc --ftrace SCRIPT` 指定時に、コンテナの PID（およびフォークされた子孫プロセス）だけを対象にした Linux ftrace フィルタを設定します。
+
+### 実装詳細
+- `/proc/mounts` から `tracefs`（無ければ `<debugfs>/tracing`）を自動検出します。
+- `set_event_pid` と `set_ftrace_pid` に `$MINC_PID` を書き込み、`options/event-fork` に `1` を設定したうえでユーザー指定の `$MINC_FTRACE` スクリプトを source します。
+
+---
+
+## 11. `libexec/minc-moult` & `libexec/ermine-ifup` — マイクロ VM ランチャ
+
+### 役割と提供機能
+Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-system-<arch>` または User-Mode Linux（`--um`）で起動します（9 アーキテクチャ対応：`x86_64`, `i386`, `arm`, `arm64`, `powerpc`, `riscv`, `loongarch`, `s390`, `um`）。
+
+### 実装詳細
+- **アーキテクチャ・KVM 最適化 (`prepare_arch`)**: ネイティブ KVM 利用時は `x86_64` で `-M q35 -enable-kvm -cpu host`、`arm64` で `-M virt,gic-version=3 -enable-kvm -cpu host` を選択し、クロス実行時は各アーキテクチャの標準仮想マシン設定を使用します。
+- **メモリサイズ解決 (`resolve_vm_mem`)**: `MINC_MEM_LIMIT`（接尾辞付きまたはバイト数、最小 `128M`、デフォルト `2G`）を QEMU `-m` / UML `mem=` へ変換します。
+- **ホスト共有 (`virtiofs` → `9p` → `hostfs`)**:
+  - `virtiofsd`（`PATH` / `/usr/libexec/virtiofsd` / `/usr/lib/qemu/virtiofsd`）が利用可能（かつ `MINC_QEMU_FS != 9p`）なら、`$virtdir/virtiofs.sock` 上で `virtiofsd --sandbox=none` を起動し、QEMU へ `memory-backend-memfd,share=on`＋`vhost-user-fs-pci`（`tag=minc`）を渡します（VM 終了時に `virtiofsd` を確実に停止）。
+  - `virtiofsd` が無ければ VirtIO 9p（`-virtfs ...,mount_tag=minc`）、UML では `hostfs=$2` を使用します。
+- **VM ネットワーク**:
+  - **特権時 (`MINC_IP` 設定時)**: `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用。`libexec/ermine-ifup` が TAP デバイスを promiscuous モードで起動し、`mincbr0` へ接続します。
+  - **ルートレス時 (`MINC_ROOTLESS=1`)**: QEMU user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
