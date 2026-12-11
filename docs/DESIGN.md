@@ -1,5 +1,10 @@
 # MINCS Design Philosophy & Architecture
 
+> **Documentation Index**
+> - **Architecture Overview**: `docs/DESIGN.md` (this document)
+> - **Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)**: [frontends.md](./frontends.md)
+> - **Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)**: [backends.md](./backends.md)
+
 ## 1. Overview & Core Philosophy
 
 **MINCS (Minimum Container Shellscripts)** is a lightweight container runtime, image manager, application bundler, and micro-VM builder written purely in **POSIX-compliant shell script (`#!/bin/sh`)**.
