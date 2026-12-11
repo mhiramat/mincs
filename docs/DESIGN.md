@@ -4,6 +4,7 @@
 > - **Architecture Overview**: `docs/DESIGN.md` (this document)
 > - **Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)**: [frontends.md](./frontends.md)
 > - **Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)**: [backends.md](./backends.md)
+> - **日本語版**: [ja/DESIGN.md](./ja/DESIGN.md)
 
 ## 1. Overview & Core Philosophy
 

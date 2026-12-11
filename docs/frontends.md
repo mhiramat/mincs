@@ -1,6 +1,6 @@
 # MINCS Frontend CLIs: Design & Implementation
 
-> Back to [Architecture Overview](./DESIGN.md) | See also [Backend Modules (`libexec/`)](./backends.md)
+> Back to [Architecture Overview](./DESIGN.md) | See also [Backend Modules (`libexec/`)](./backends.md) | [日本語版](./ja/frontends.md)
 
 MINCS exposes four top-level POSIX shell (`#!/bin/sh`) user-facing commands.
 Each frontend parses CLI flags, resolves user-level paths and defaults, and

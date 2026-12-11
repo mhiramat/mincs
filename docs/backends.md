@@ -1,6 +1,6 @@
 # MINCS Backend Modules (`libexec/`): Roles, Features & Implementation
 
-> Back to [Architecture Overview](./DESIGN.md) | See also [Frontend CLIs](./frontends.md)
+> Back to [Architecture Overview](./DESIGN.md) | See also [Frontend CLIs](./frontends.md) | [日本語版](./ja/backends.md)
 
 All container mechanics in MINCS live in small, focused POSIX shell scripts
 under `libexec/`. Separating each responsibility into its own module makes

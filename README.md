@@ -16,9 +16,14 @@ some tools, it is easy to run it even on busybox ( see [Ermine](#ermine) for bus
 
 For architecture, design philosophy, and detailed implementation walkthroughs:
 
-- [Architecture & Design Philosophy](docs/DESIGN.md)
-- [Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/frontends.md)
-- [Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/backends.md)
+- **English**:
+  - [Architecture & Design Philosophy](docs/DESIGN.md)
+  - [Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/frontends.md)
+  - [Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/backends.md)
+- **日本語**:
+  - [設計思想とアーキテクチャ](docs/ja/DESIGN.md)
+  - [フロントエンド CLI (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/ja/frontends.md)
+  - [バックエンドモジュール (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/ja/backends.md)
 
 ## Pre-requisites
 
