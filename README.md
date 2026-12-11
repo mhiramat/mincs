@@ -12,6 +12,14 @@ some tools, it is easy to run it even on busybox ( see [Ermine](#ermine) for bus
 
 * [*ermine*](#ermine) is a micro linux bootimage for qemu. MINCS has *ermine-breeder* to build ermine (vmlinuz and initramfs.)
 
+## Documentation
+
+For architecture, design philosophy, and detailed implementation walkthroughs:
+
+- [Architecture & Design Philosophy](docs/DESIGN.md)
+- [Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/frontends.md)
+- [Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/backends.md)
+
 ## Pre-requisites
 
 ### Core runtime (`minc`)
