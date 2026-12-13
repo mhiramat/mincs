@@ -71,11 +71,11 @@ export MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"
 trap - INT
 
 getreqlibs() { # binary
-  objdump -p "$1" 2>/dev/null | awk '/NEEDED/{print $2}' | xargs
+  LC_ALL=C objdump -p "$1" 2>/dev/null | awk '/NEEDED/{print $2}' | xargs
 }
 
 getinterp() { # binary
-  readelf -l "$1" 2>/dev/null | awk -F': ' '/Requesting program interpreter/{sub(/\]$/, "", $2); print $2}'
+  LC_ALL=C readelf -l "$1" 2>/dev/null | awk -F': ' '/Requesting program interpreter/{sub(/\]$/, "", $2); print $2}'
 }
 
 libpath() { # libname
@@ -90,13 +90,19 @@ isabspath() { # file
   case "$1" in /*) return 0;; *) return 1;; esac
 }
 
+# Stage trapped files into a separate directory outside the mounted OverlayFS
+# upperdir ($TARGET): modifying upperdir directly while OverlayFS is mounted is
+# undefined and hides usrmerge symlinks such as /lib64 -> usr/lib64.
+OUT_TARGET="$MINC_TMPDIR/trapped"
+mkdir -p "$OUT_TARGET"
+
 mincinst() { # libpath
-  fileexist "$TARGET/$1" && return 0
-  dir=$(dirname "$1")
-  mkdir -p "$TARGET/$dir"
+  fileexist "$OUT_TARGET/$1" && return 0
   fileexist "$MINC_TMPDIR/root/$1" || return 0
+  dir=$(dirname "$1")
+  mkdir -p "$OUT_TARGET/$dir"
   echo "Install $1"
-  cp -fP "$MINC_TMPDIR/root/$1" "$TARGET/$dir"
+  cp -fP "$MINC_TMPDIR/root/$1" "$OUT_TARGET/$dir"
   # symlink must be followed
   orig=$(readlink "$MINC_TMPDIR/root/$1") || return 0
   isabspath "$orig" || orig=$dir/$orig
@@ -105,7 +111,7 @@ mincinst() { # libpath
 }
 
 "$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
-TRAPCMD="\"$MINCCOAT\" unbind \"$MINC_TMPDIR\";$TRAPCMD"
+TRAPCMD="\"$MINCCOAT\" unbind \"$MINC_TMPDIR\"; rm -rf \"$OUT_TARGET\"; $TRAPCMD"
 
 # Install all accessed files
 for i in $(grep \" "$TRACEOUT" | cut -f 2 -d \" | xargs); do
@@ -117,22 +123,29 @@ LIBS=
 INTERPS=
 while IFS= read -r i; do
   [ -n "$i" ] || continue
-  LIBS="$LIBS $(getreqlibs "$i")"
+  _req=$(getreqlibs "$i")
+  [ -n "$_req" ] && LIBS="${LIBS:+$LIBS }$_req"
   interp=$(getinterp "$i")
-  [ -n "$interp" ] && INTERPS="$INTERPS $interp"
+  [ -n "$interp" ] && INTERPS="${INTERPS:+$INTERPS }$interp"
 done << EOF
-$(find "$TARGET" -type f)
+$(find "$OUT_TARGET" "$TARGET" -type f)
 EOF
 
-# Loop until all dependency is solved.
-while [ -n "${LIBS##* }" ]; do
+# Loop until all shared library dependencies are resolved.
+SEEN_LIBS=" "
+while [ -n "$LIBS" ]; do
   _LIBS=
   for i in $LIBS; do
+    case "$SEEN_LIBS" in
+      *" $i "*) continue ;;
+    esac
+    SEEN_LIBS="${SEEN_LIBS}${i} "
     # Copy required libraries.
     p=$(libpath "$i")
     [ -n "$p" ] || continue
     mincinst "$p" || continue
-    _LIBS="$_LIBS $(getreqlibs "$MINC_TMPDIR/root/$p")"
+    _req=$(getreqlibs "$MINC_TMPDIR/root/$p")
+    [ -n "$_req" ] && _LIBS="${_LIBS:+$_LIBS }$_req"
   done
   LIBS=$_LIBS
 done
@@ -141,6 +154,12 @@ done
 for interp in $INTERPS /lib64/ld-linux-x86-64.so.2; do
   mincinst "$interp" ||:
 done
+
+# Unmount OverlayFS before merging staged files into $TARGET (upperdir).
+"$MINCCOAT" unbind "$MINC_TMPDIR"
+cp -a "$OUT_TARGET/." "$TARGET/"
+rm -rf "$OUT_TARGET"
+TRAPCMD="rm -f \"$TRACEOUT\""
 
 # Prepare system dirs
 echo "Add primitive directories"

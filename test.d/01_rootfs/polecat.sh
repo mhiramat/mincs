@@ -9,7 +9,9 @@ if [ ! -d "$ROOTFS" ]; then
   test_unresolved
 fi
 
-OUTSH=$(mktemp /tmp/polecat-XXXXX.sh)
+# Create temp output file as the same user that runs polecat so Linux
+# fs.protected_regular >= 1 does not reject root's O_CREAT redirect in /tmp.
+OUTSH=$(run_root mktemp /tmp/polecat-XXXXX.sh)
 
 run_root ./polecat -o "$OUTSH" "$ROOTFS" ps
 

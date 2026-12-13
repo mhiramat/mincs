@@ -209,7 +209,7 @@ else
 fi
 
 :;: "Adding some required files" ;:
-mkdir -p "$RD/etc"
+mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc" "$RD/tmp"
 touch "$RD/etc/hosts"
 touch "$RD/etc/resolv.conf"
 
@@ -247,7 +247,15 @@ SIZE=$SIZE
 TOTAL=\$(stat --format=%s "\$SELF")
 OFFS=\$((TOTAL - SIZE))
 PLCDIR=\$(mktemp -d /tmp/polecat-run-XXXXXXXX)
-TRAPCMD="rm -rf \"\$PLCDIR\""; trap '\$TRAPCMD' EXIT
+TRAPCMD="rm -rf \"\$PLCDIR\""
+cleanup_polecat_run() {
+  _rc=\$?
+  if [ -n "\$TRAPCMD" ]; then
+    eval "\$TRAPCMD"
+  fi
+  return "\$_rc"
+}
+trap cleanup_polecat_run EXIT
 export MINC_DEBUG_PREFIX=
 export MINC_RWBIND=
 export MINC_OPT_PTY=""
@@ -260,6 +268,7 @@ export MINC_USE_DEV=
 export MINC_MNT_DEBUGFS=
 export MINC_UTSNAME=
 export MINC_USERSPEC=
+export MINC_DIRECT=
 export MINC_DROPCAPS=
 export MINC_MEM_LIMIT=
 export MINC_MEM_SWAP=
@@ -270,6 +279,9 @@ export MINC_PID_MAX=
 export MINC_CROSS_QEMU=
 export MINC_NOPRIV=
 export MINC_ROOTLESS=
+export MINC_KEEP_ID=0
+export MINC_HOST_UID=0
+export MINC_HOST_GID=0
 export MINC_QEMU=
 export MINC_FTRACE=
 export MINC_ENV_LIST=
@@ -277,24 +289,26 @@ export MINC_WORKDIR=
 export MINC_READONLY=0
 export MINC_NO_NEW_PRIVS=0
 export MINC_DNS=
+export MINC_X11=0
 export MINC_BASEDIR=\$PLCDIR/rootfs
 export MINC_TMPDIR=\$PLCDIR/tmp
 mkdir "\$MINC_BASEDIR" "\$MINC_TMPDIR"
 if [ "\$(id -u)" -eq 0 ]; then
   mount -t squashfs -o ro,loop,offset=\$OFFS "\$SELF" "\$MINC_BASEDIR"
-  TRAPCMD="umount \"\$MINC_BASEDIR\";\$TRAPCMD"; trap '\$TRAPCMD' EXIT
-  sh "\$MINC_BASEDIR/opt/libexec/minc-coat" bind "\$MINC_TMPDIR" "\$MINC_BASEDIR"
-  TRAPCMD="sh \"\$MINC_BASEDIR/opt/libexec/minc-coat\" unbind \"\$MINC_TMPDIR\";\$TRAPCMD"; trap '\$TRAPCMD' EXIT
+  TRAPCMD="umount \"\$MINC_BASEDIR\";\$TRAPCMD"
 else
-  # Rootless execution: mount SquashFS via squashfuse or extract via unsquashfs
+  # Rootless execution: mount SquashFS via squashfuse or extract via unsquashfs.
+  # Minimal polecat bundles typically omit setpriv, so run in virtual-root mode
+  # (MINC_USERSPEC=0) where minc-leash can exec directly without setpriv.
   export MINC_ROOTLESS=1
   export MINC_NOPRIV=1
+  export MINC_USERSPEC=0
   if command -v squashfuse > /dev/null 2>&1; then
     squashfuse -o "offset=\$OFFS" "\$SELF" "\$MINC_BASEDIR"
     if command -v fusermount3 > /dev/null 2>&1; then
-      TRAPCMD="fusermount3 -u \"\$MINC_BASEDIR\";\$TRAPCMD"; trap '\$TRAPCMD' EXIT
+      TRAPCMD="fusermount3 -u \"\$MINC_BASEDIR\";\$TRAPCMD"
     else
-      TRAPCMD="fusermount -u \"\$MINC_BASEDIR\";\$TRAPCMD"; trap '\$TRAPCMD' EXIT
+      TRAPCMD="fusermount -u \"\$MINC_BASEDIR\";\$TRAPCMD"
     fi
   elif command -v unsquashfs > /dev/null 2>&1; then
     tail -c +\$((OFFS + 1)) "\$SELF" > "\$PLCDIR/rootfs.sfs"
@@ -306,7 +320,6 @@ else
   fi
 fi
 trap '' INT
-export MINC_DIRECT=1
 sh "\$MINC_BASEDIR/opt/libexec/minc-exec" $COMMAND
 exit \$?
 EOF
