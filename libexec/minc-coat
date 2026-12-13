@@ -38,10 +38,19 @@ if [ "$CMD" = bind ]; then
     # instead of privileged trusted.overlay.* xattrs).
     if ! mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD" 2>/dev/null; then
       if command -v fuse-overlayfs > /dev/null 2>&1; then
-        # squash_to_root maps unmapped host-root files (otherwise seen as
-        # nobody/overflowuid inside the user namespace) to container root (0:0),
-        # preventing copy-up ownership issues and setuid-to-nobody failures.
-        fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD" 2>/dev/null
+        if [ "${MINC_KEEP_ID:-0}" -eq 1 ]; then
+          # In keep-id mode, squash unmapped lowerdir ownership (e.g. host root
+          # directories like /home) to the mapped host UID:GID so copy-up writes
+          # inside overlay subdirectories succeed without EINVAL.
+          _uid=${MINC_HOST_UID:-$(id -u)}
+          _gid=${MINC_HOST_GID:-$(id -g)}
+          fuse-overlayfs -o "squash_to_uid=$_uid,squash_to_gid=$_gid,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD" 2>/dev/null
+        else
+          # squash_to_root maps unmapped host-root files (otherwise seen as
+          # nobody/overflowuid inside the user namespace) to container root (0:0),
+          # preventing copy-up ownership issues and setuid-to-nobody failures.
+          fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD" 2>/dev/null
+        fi
       else
         echo "Error: Rootless OverlayFS failed (requires Linux >= 5.11 with userxattr or fuse-overlayfs). Use -D for direct bind mount." 1>&2
         exit 1

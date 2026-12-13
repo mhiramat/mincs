@@ -51,7 +51,7 @@ usage() { # [error messages]
   echo "    --dns IP		Set DNS nameserver inside container (repeatable)"
   echo "    -B or --background  Run container in background mode"
   echo "    --name NAME		Set <NAME> as container's name (hostname)"
-  echo "    --user UID[:GID]	Specify uid and gid to run command"
+  echo "    --user UID[:GID]	Specify uid and gid to run command (rootless default: host UID:GID; use 0 for virtual root)"
   echo "    --usedev		Use devtmpfs for /dev (for loopback etc.)"
   echo "    --debugfs		Mount debugfs (for ftrace etc.)"
   echo "    --nocaps [CAPS]	Drop given capabilities via setpriv (e.g. sys_admin,net_raw)"
@@ -116,11 +116,17 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 700 "$TMPDIR" 2>/dev/null ||:
   export MINC_ROOTLESS=1
   export MINC_NOPRIV=1
+  MINC_HOST_UID=$(id -u)
+  MINC_HOST_GID=$(id -g)
+  export MINC_HOST_UID MINC_HOST_GID
 else
   TMPDIR=${XDG_RUNTIME_DIR:-/var/run}
   export MINC_ROOTLESS=
   export MINC_NOPRIV=
+  export MINC_HOST_UID=0
+  export MINC_HOST_GID=0
 fi
+export MINC_KEEP_ID=0
 
 KEEPDIR=0
 USE_FARM=

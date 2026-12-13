@@ -24,4 +24,15 @@ if command -v setpriv > /dev/null 2>&1; then
   printf "%s\n" "$OPTS_UID" | grep -q -- "--reuid=1000"
   ! printf "%s\n" "$OPTS_UID" | grep -q -- "--regid="
   ! printf "%s\n" "$OPTS_UID" | grep -q -- "--no-new-privs"
+
+  # Rootless keep-id mode should drop ambient/inheritable caps without switching UID/groups
+  if setpriv --help 2>&1 | grep -q -- "--ambient-caps"; then
+    OPTS_KEEP=$(build_setpriv_opts "-sys_admin,-sys_chroot" "1000" 1 1)
+    printf "%s\n" "$OPTS_KEEP" | grep -q -- "--bounding-set=-sys_admin,-sys_chroot"
+    printf "%s\n" "$OPTS_KEEP" | grep -q -- "--ambient-caps=-all"
+    printf "%s\n" "$OPTS_KEEP" | grep -q -- "--inh-caps=-all"
+    printf "%s\n" "$OPTS_KEEP" | grep -q -- "--no-new-privs"
+    ! printf "%s\n" "$OPTS_KEEP" | grep -q -- "--reuid="
+    ! printf "%s\n" "$OPTS_KEEP" | grep -q -- "--clear-groups"
+  fi
 fi

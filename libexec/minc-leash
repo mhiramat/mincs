@@ -78,14 +78,29 @@ format_setpriv_caps() { # caplist [exclude_cap]
 
 # build_setpriv_opts: inspect available setpriv(1) flags (handling differences
 # between util-linux and BusyBox builds) and print the option list to stdout.
-build_setpriv_opts() { # dropcaps userspec no_new_privs
+# When keep_id=1 (rootless keep-id mode), drop all ambient and inheritable
+# capabilities while preserving the invoking UID/GID without calling setgroups(2).
+build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
   _dropcaps=$1
   _userspec=$2
   _nnp=$3
+  _keep_id=${4:-0}
   _help=$(setpriv --help 2>&1 ||:)
   _opts=
 
-  if [ -n "$_dropcaps" ]; then
+  if [ "$_keep_id" -ne 0 ]; then
+    if ! printf "%s\n" "$_help" | grep -q -- "--ambient-caps"; then
+      echo "Error: Rootless keep-id mode requires setpriv with --ambient-caps. Pass --user 0 to run as virtual root." 1>&2
+      return 1
+    fi
+    if [ -n "$_dropcaps" ] && printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
+      _opts="$_opts --bounding-set=$_dropcaps"
+    fi
+    _opts="$_opts --ambient-caps=-all"
+    if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
+      _opts="$_opts --inh-caps=-all"
+    fi
+  elif [ -n "$_dropcaps" ]; then
     # Drop from both bounding set (prevents regaining caps on execve) and
     # inheritable set.
     if printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
@@ -105,7 +120,7 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs
     fi
   fi
 
-  if [ -n "$_userspec" ]; then
+  if [ "$_keep_id" -eq 0 ] && [ -n "$_userspec" ]; then
     # util-linux setpriv supports --reuid/--regid; BusyBox setpriv does not
     # (the caller chains chpst -u UID[:GID] when --reuid is unavailable).
     if printf "%s\n" "$_help" | grep -q -- "--reuid"; then
@@ -118,9 +133,12 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs
         _opts="$_opts --reuid=$_uid"
       fi
       # Clear supplementary groups when dropping privileges so host groups do
-      # not remain attached to the container process.
+      # not remain attached to the container process. Skip when the kernel
+      # denies setgroups(2) (single-UID unprivileged user namespaces).
       if printf "%s\n" "$_help" | grep -q -- "--clear-groups"; then
-        _opts="$_opts --clear-groups"
+        if [ ! -r /proc/self/setgroups ] || [ "$(cat /proc/self/setgroups 2>/dev/null ||:)" != "deny" ]; then
+          _opts="$_opts --clear-groups"
+        fi
       fi
     fi
   fi
@@ -161,6 +179,7 @@ DEBUG_PREFIX=${MINC_DEBUG_PREFIX:-}
 WORKDIR=${MINC_WORKDIR:-}
 ENV_LIST=${MINC_ENV_LIST:-}
 USE_X11=${MINC_X11:-0}
+KEEP_ID=${MINC_KEEP_ID:-0}
 
 # Determine whether pivot_root(2) can be used:
 # - pivot_root(2) fails with EINVAL when the active "/" mount is the kernel's
@@ -208,10 +227,11 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     :;: 'Drop sys_chroot and user-specified capabilities via setpriv';:
     ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
     SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
-    SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS")
-    # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set.
+    SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS" "$KEEP_ID")
+    # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set
+    # outside keep-id mode (in keep-id mode, UID/GID are already the host user's).
     USER_PREFIX=
-    if [ -n "$USERSPEC" ] && ! setpriv --help 2>&1 | grep -q -- "--reuid"; then
+    if [ "$KEEP_ID" -eq 0 ] && [ -n "$USERSPEC" ] && ! setpriv --help 2>&1 | grep -q -- "--reuid"; then
       if command -v chpst > /dev/null 2>&1; then
         USER_PREFIX="chpst -u $USERSPEC"
       else
@@ -231,6 +251,10 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     fi
   else
     :;: 'setpriv not found in container rootfs; fallback to direct exec/chroot';:
+    if [ "$KEEP_ID" -ne 0 ]; then
+      echo "Error: Rootless keep-id mode requires setpriv with --ambient-caps inside the container. Pass --user 0 to run as virtual root." 1>&2
+      exit 1
+    fi
     if [ -n "$DROPCAPS" ] || [ "$NO_NEW_PRIVS" -ne 0 ]; then
       echo "Error: setpriv is required in container rootfs for --nocaps/--no-new-privs." 1>&2
       exit 1
@@ -257,9 +281,22 @@ else
   :;: 'Fallback to chroot (initramfs or host-side tracer mode)';:
   command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
   CHROOT_OPT=
-  [ -n "$USERSPEC" ] && CHROOT_OPT="--userspec=$USERSPEC"
+  [ "$KEEP_ID" -eq 0 ] && [ -n "$USERSPEC" ] && CHROOT_OPT="--userspec=$USERSPEC"
   SP_PREFIX=
-  if [ -n "$DROPCAPS" ] || [ "$NO_NEW_PRIVS" -ne 0 ]; then
+  INNER_SP_PREFIX=
+  if [ "$KEEP_ID" -ne 0 ]; then
+    # In keep-id mode, chroot(2) still needs CAP_SYS_CHROOT, so drop ambient
+    # capabilities via setpriv inside the chrooted container rootfs.
+    if [ -x "$RD/usr/bin/setpriv" ] || [ -x "$RD/bin/setpriv" ]; then
+      ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
+      SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
+      SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "" "$NO_NEW_PRIVS" 1)
+      INNER_SP_PREFIX="setpriv $SP_OPTS --"
+    else
+      echo "Error: Rootless keep-id mode requires setpriv with --ambient-caps inside the container. Pass --user 0 to run as virtual root." 1>&2
+      exit 1
+    fi
+  elif [ -n "$DROPCAPS" ] || [ "$NO_NEW_PRIVS" -ne 0 ]; then
     if command -v setpriv > /dev/null 2>&1; then
       # Keep sys_chroot when invoking chroot(1) from the host side.
       SP_CAPS=$(format_setpriv_caps "$DROPCAPS" "sys_chroot")
@@ -281,9 +318,9 @@ else
   apply_env_list "$ENV_LIST"
   if [ -n "$BG" ]; then
     # shellcheck disable=SC2086
-    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" "$CMD" "$@" >> "$RD/dev/console" 2>&1
+    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1
   else
     # shellcheck disable=SC2086
-    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" "$CMD" "$@"
+    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@"
   fi
 fi

@@ -237,13 +237,59 @@ forward_sig() {
 trap 'forward_sig INT' INT
 trap 'forward_sig QUIT' QUIT
 
+# Decide whether rootless execution should preserve the host user's UID/GID
+# (keep-id mode) or enter a virtual-root user namespace (--map-root-user).
+# Keep-id is the default in rootless mode unless --user selects a different
+# UID or GID (e.g. --user 0 for virtual root, or --user 1000:1234).
+# QEMU/UML mode runs a guest kernel with its own rootfs/init, so it keeps
+# virtual-root mapping on the host side.
+is_rootless_keep_id() { # userspec host_uid host_gid [host_user] [host_group] [qemu]
+  _spec=${1:-}
+  _huid=${2:-$(id -u)}
+  _hgid=${3:-$(id -g)}
+  _huser=${4:-$(id -un 2>/dev/null || printf "%s" "$_huid")}
+  _hgroup=${5:-$(id -gn 2>/dev/null || printf "%s" "$_hgid")}
+  _qemu=${6:-}
+
+  [ -n "$_qemu" ] && return 1
+  [ -z "$_spec" ] && return 0
+
+  _su=${_spec%%:*}
+  _sg=${_spec#*:}
+  if [ "$_sg" = "$_spec" ]; then
+    _sg=
+  fi
+
+  if [ "$_su" != "$_huid" ] && [ "$_su" != "$_huser" ]; then
+    return 1
+  fi
+  if [ -n "$_sg" ] && [ "$_sg" != "$_hgid" ] && [ "$_sg" != "$_hgroup" ]; then
+    return 1
+  fi
+  return 0
+}
+
 # Determine user-namespace mapping flags for rootless execution:
-# - With util-linux >= 2.38 and /etc/subuid configured, "--map-auto" delegates
-#   subordinate UID/GID ranges via newuidmap/newgidmap so multi-UID workloads
-#   (e.g. apt, chown, --user) work inside the rootless container.
-# - Otherwise fall back to single-UID "--map-root-user" mapping.
-build_rootless_unshare_opts() {
+# - In keep-id mode (default for rootless), map the invoking user to the same
+#   UID/GID inside the container with --map-current-user --keep-caps so setup
+#   mounts/pivot_root succeed before minc-leash drops ambient capabilities.
+#   If unshare lacks these flags, fail explicitly rather than silently
+#   escalating to virtual root (UID 0).
+# - In virtual-root / alternate-UID mode (--user 0, --user 1000:1234, etc.),
+#   prefer --map-root-user --map-auto when newuidmap/newgidmap and /etc/subuid
+#   are available, falling back to single-UID --map-root-user (or BusyBox -r).
+build_rootless_unshare_opts() { # [keep_id]
+  _keep_id=${1:-0}
   _uhelp=$(unshare --help 2>&1 ||:)
+  if [ "$_keep_id" -eq 1 ]; then
+    if printf "%s\n" "$_uhelp" | grep -q -- "--map-current-user" && \
+       printf "%s\n" "$_uhelp" | grep -q -- "--keep-caps"; then
+      printf "%s\n" "--map-current-user --keep-caps"
+      return 0
+    fi
+    echo "Error: Rootless keep-id mode requires util-linux unshare with --map-current-user and --keep-caps. Pass --user 0 to run as virtual root." 1>&2
+    return 1
+  fi
   if printf "%s\n" "$_uhelp" | grep -q -- "--map-root-user"; then
     _opts="--map-root-user"
   else
@@ -272,7 +318,17 @@ if unshare --help 2>&1 | grep -q -- "-C"; then
   UNSHARE_OPT="$UNSHARE_OPT -C"
 fi
 if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
-  UNSHARE_OPT="$UNSHARE_OPT $(build_rootless_unshare_opts)"
+  MINC_HOST_UID=${MINC_HOST_UID:-$(id -u)}
+  MINC_HOST_GID=${MINC_HOST_GID:-$(id -g)}
+  export MINC_HOST_UID MINC_HOST_GID
+  if is_rootless_keep_id "${MINC_USERSPEC:-}" "$MINC_HOST_UID" "$MINC_HOST_GID" "" "" "${MINC_QEMU:-}"; then
+    MINC_KEEP_ID=1
+  else
+    MINC_KEEP_ID=0
+  fi
+  export MINC_KEEP_ID
+  _rootless_uopts=$(build_rootless_unshare_opts "$MINC_KEEP_ID")
+  UNSHARE_OPT="$UNSHARE_OPT $_rootless_uopts"
 fi
 if [ -n "$ROOTLESS_NET" ]; then
   # Create an unprivileged network namespace directly with unshare -n
