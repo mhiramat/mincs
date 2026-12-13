@@ -40,7 +40,7 @@ export LIBMOUNT_MTAB=/proc/mounts
 
 :;: 'Prepare root directory';:
 RD=$MINC_TMPDIR/root
-mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc"
+mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc" "$RD/tmp"
 
 bindmount() { # dir
   if [ -e "$1" ]; then

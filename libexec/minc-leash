@@ -76,6 +76,15 @@ format_setpriv_caps() { # caplist [exclude_cap]
   printf "%s\n" "$_out"
 }
 
+# format_drop_all_caps: convert a comma-separated capability list from
+# "setpriv --dump" into BusyBox-compatible "-cap1,-cap2,..." drop syntax
+# (preserving names such as "cap_38" unchanged).
+format_drop_all_caps() { # caplist
+  [ -n "${1:-}" ] || return 0
+  [ "$1" = "[none]" ] && return 0
+  printf "%s\n" "$1" | sed 's/\([^,][^,]*\)/-\1/g'
+}
+
 # build_setpriv_opts: inspect available setpriv(1) flags (handling differences
 # between util-linux and BusyBox builds) and print the option list to stdout.
 # When keep_id=1 (rootless keep-id mode), drop all ambient and inheritable
@@ -96,9 +105,25 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
     if [ -n "$_dropcaps" ] && printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
       _opts="$_opts --bounding-set=$_dropcaps"
     fi
-    _opts="$_opts --ambient-caps=-all"
-    if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
-      _opts="$_opts --inh-caps=-all"
+    if setpriv --ambient-caps=-all true 2>/dev/null; then
+      _opts="$_opts --ambient-caps=-all"
+      if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
+        _opts="$_opts --inh-caps=-all"
+      fi
+    else
+      # BusyBox setpriv supports --ambient-caps/--inh-caps but not the "-all"
+      # shorthand; enumerate active capabilities via "setpriv --dump" instead.
+      _dump=$(setpriv --dump 2>/dev/null ||:)
+      _amb_list=$(printf "%s\n" "$_dump" | sed -n 's/^Ambient capabilities: //p')
+      _inh_list=$(printf "%s\n" "$_dump" | sed -n 's/^Inheritable capabilities: //p')
+      _amb_drop=$(format_drop_all_caps "$_amb_list")
+      _inh_drop=$(format_drop_all_caps "$_inh_list")
+      if [ -n "$_amb_drop" ]; then
+        _opts="$_opts --ambient-caps=$_amb_drop"
+      fi
+      if [ -n "$_inh_drop" ] && printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
+        _opts="$_opts --inh-caps=$_inh_drop"
+      fi
     fi
   elif [ -n "$_dropcaps" ]; then
     # Drop from both bounding set (prevents regaining caps on execve) and
@@ -163,9 +188,16 @@ fi
 if [ $# -eq 0 ]; then
   :;: 'No command specified, use SHELL instead';:
   CMD=${SHELL:-/bin/sh}
-  if [ ! -x "$RD/$CMD" ] && [ -x "$RD/bin/sh" ]; then
-    CMD=/bin/sh
-  fi
+  # Only fall back to /bin/sh when SHELL is an absolute path missing inside the
+  # container (e.g. host SHELL=/bin/bash on an Alpine rootfs); allow bare
+  # command names such as SHELL=ps to resolve via container PATH.
+  case "$CMD" in
+    /*)
+      if [ ! -x "$RD/$CMD" ] && [ -x "$RD/bin/sh" ]; then
+        CMD=/bin/sh
+      fi
+      ;;
+  esac
 else
   CMD=$1
   shift 1
@@ -181,13 +213,29 @@ ENV_LIST=${MINC_ENV_LIST:-}
 USE_X11=${MINC_X11:-0}
 KEEP_ID=${MINC_KEEP_ID:-0}
 
+# When already running as uid 0 / gid 0 (root or rootless --user 0), no UID/GID
+# transition is needed for root userspecs. Clearing USERSPEC avoids requiring
+# --reuid/chpst on BusyBox rootfs images (such as Alpine) and avoids setgroups
+# issues on single-UID user namespaces.
+if [ "$KEEP_ID" -eq 0 ] && [ "$(id -u)" -eq 0 ] && [ "$(id -g)" -eq 0 ]; then
+  case "$USERSPEC" in
+    0|0:0|root|root:root|0:root|root:0)
+      USERSPEC=
+      ;;
+  esac
+fi
+
 # Determine whether pivot_root(2) can be used:
 # - pivot_root(2) fails with EINVAL when the active "/" mount is the kernel's
 #   initial rootfs (initramfs). Check the topmost "/" entry in /proc/mounts
 #   so environments that used switch_root onto tmpfs are detected accurately.
 # - Host-side tracers (MINC_DEBUG_PREFIX, e.g. strace from minc-trapper) must
 #   run from the host filesystem so they can write trace logs on the host.
+# - Unmounting /.orig after pivot_root requires umount inside the container
+#   rootfs; minimal bundles (such as polecat images) may omit umount and fall
+#   back to chroot unless --pivot was requested explicitly.
 USE_PIVOT=1
+PIVOT_REASON=
 ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
 if [ -n "$DEBUG_PREFIX" ]; then
   USE_PIVOT=0
@@ -197,6 +245,15 @@ elif [ "$ROOT_FSTYPE" = "rootfs" ]; then
     exit 1
   fi
   USE_PIVOT=0
+  PIVOT_REASON="initramfs"
+elif [ ! -x "$RD/bin/umount" ] && [ ! -x "$RD/usr/bin/umount" ] && \
+     [ ! -x "$RD/sbin/umount" ] && [ ! -x "$RD/usr/sbin/umount" ]; then
+  if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
+    echo "Error: pivot_root requires umount inside the container rootfs" 1>&2
+    exit 1
+  fi
+  USE_PIVOT=0
+  PIVOT_REASON="umount not found in container rootfs"
 fi
 
 if [ "$USE_PIVOT" -eq 1 ]; then
@@ -308,7 +365,7 @@ else
     fi
   fi
   if [ -z "$DEBUG_PREFIX" ]; then
-    echo "Warning: pivot_root unavailable (initramfs); chroot isolation only." 1>&2
+    echo "Warning: pivot_root unavailable (${PIVOT_REASON:-unknown}); chroot isolation only." 1>&2
   fi
   if [ "${MINC_READONLY:-0}" -ne 0 ]; then
     mount -n -o remount,ro,bind "$RD" 2>/dev/null ||:

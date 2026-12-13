@@ -3,6 +3,7 @@
 
 # Extract helper functions from libexec/minc-leash for unit testing
 eval "$(awk '/^format_setpriv_caps\(\)/,/^}/' libexec/minc-leash)"
+eval "$(awk '/^format_drop_all_caps\(\)/,/^}/' libexec/minc-leash)"
 eval "$(awk '/^build_setpriv_opts\(\)/,/^}/' libexec/minc-leash)"
 
 # Legacy capsh-style "cap_*" names and bare names should normalize cleanly
@@ -10,6 +11,9 @@ eval "$(awk '/^build_setpriv_opts\(\)/,/^}/' libexec/minc-leash)"
 [ "$(format_setpriv_caps "cap_sys_admin,sys_chroot" "sys_chroot")" = "-sys_admin" ]
 [ "$(format_setpriv_caps "all")" = "-all" ]
 [ "$(format_setpriv_caps "")" = "" ]
+[ "$(format_drop_all_caps "chown,sys_chroot,cap_38")" = "-chown,-sys_chroot,-cap_38" ]
+[ "$(format_drop_all_caps "[none]")" = "" ]
+[ "$(format_drop_all_caps "")" = "" ]
 
 if command -v setpriv > /dev/null 2>&1; then
   # Both --nocaps and --user must work together (regression test for old capsh skip bug)
