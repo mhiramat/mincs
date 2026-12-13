@@ -61,18 +61,30 @@ rm_rf_safe() { # dir
   rm -rf "$1"
 }
 
-# extract_layer_tar: extract a layer tar stream from stdin into target dir.
-# When running rootless, try extracting inside a user namespace with --map-auto
-# so file ownerships map cleanly into subordinate UIDs; fall back to
-# --no-same-owner when unprivileged user namespaces are restricted.
-extract_layer_tar() { # target_dir
+# extract_layer_tar: extract a layer tar archive (file path or stdin) into
+# target dir. Passing a file path lets GNU tar auto-detect compression (e.g.
+# gzip blobs pulled from Docker Hub). When running rootless, try extracting
+# inside a user namespace with --map-auto so file ownerships map cleanly into
+# subordinate UIDs; fall back to --no-same-owner when userns are restricted.
+extract_layer_tar() { # target_dir [archive_file]
   _dst=$1
-  if [ "$(id -u)" -eq 0 ]; then
-    tar -x -C "$_dst"
-  elif unshare --user --map-root-user --map-auto true 2>/dev/null; then
-    unshare --user --map-root-user --map-auto tar -x -C "$_dst"
+  _src=${2:-}
+  if [ -n "$_src" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      tar -xf "$_src" -C "$_dst"
+    elif unshare --user --map-root-user --map-auto true 2>/dev/null; then
+      unshare --user --map-root-user --map-auto tar -xf "$_src" -C "$_dst"
+    else
+      tar --no-same-owner -xf "$_src" -C "$_dst"
+    fi
   else
-    tar --no-same-owner -x -C "$_dst"
+    if [ "$(id -u)" -eq 0 ]; then
+      tar -x -C "$_dst"
+    elif unshare --user --map-root-user --map-auto true 2>/dev/null; then
+      unshare --user --map-root-user --map-auto tar -x -C "$_dst"
+    else
+      tar --no-same-owner -x -C "$_dst"
+    fi
   fi
 }
 
@@ -165,7 +177,7 @@ pull_docker() {
   jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | while read -r d; do
     tmproot=$(mktemp -d "$TMPDIR/layer-root-XXXXXX")
     ID=${d##*:}
-    extract_layer_tar "$tmproot" < "$TMPDIR/$d"
+    extract_layer_tar "$tmproot" "$TMPDIR/$d"
     export MINC_IMPORT_UUID="$ID"
     [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="${NAME##*/}"
     "$MINCFARM" import "$tmproot"
