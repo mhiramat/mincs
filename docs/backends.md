@@ -67,7 +67,12 @@ host resources on exit while preserving the container's exit status.
 - **Namespace entry (`unshare`)**:
   - Builds `UNSHARE_OPT="-iumpf"` (IPC, UTS, Mount, PID + fork), adding `-C`
     (Cgroup namespace) when supported.
-  - In rootless mode, `build_rootless_unshare_opts()` selects
+  - In rootless mode, `is_rootless_keep_id()` selects keep-id mode by default
+    (and when `--user` matches the invoking user's UID[:GID]), where
+    `build_rootless_unshare_opts(1)` emits `--map-current-user --keep-caps`
+    (failing explicitly if unsupported rather than escalating to UID 0). When
+    `--user 0` (virtual root), an alternate UID/GID, or `--qemu`/`--um` is
+    requested, `build_rootless_unshare_opts(0)` selects
     `--map-root-user --map-auto` when `newuidmap`/`newgidmap` and
     `/etc/subuid`/`/etc/subgid` are available, `--map-root-user` otherwise, or
     `-r` on BusyBox `unshare`.
@@ -136,9 +141,11 @@ Creates `$TMPDIR/root` (merged), `$TMPDIR/storage` (upperdir), and
    - First tries Linux 5.11+ kernel-native unprivileged OverlayFS:
      `mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD"`.
    - If that fails (e.g., kernel < 5.11 or overlapping `/` lowerdir), falls back
-     to `fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"`.
-     `squash_to_root,nosuid` maps unmapped host-root files to container UID 0
-     and prevents setuid-to-nobody failures on binaries like `umount`.
+     to `fuse-overlayfs`: in keep-id mode (`MINC_KEEP_ID=1`), passes
+     `squash_to_uid=$UID,squash_to_gid=$GID,nosuid` so copy-up writes under
+     unmapped host-root directories (such as `/home`) succeed without `EINVAL`;
+     in virtual-root mode, passes `squash_to_root,nosuid` to map unmapped
+     host-root files to container UID 0 and prevent setuid-to-nobody failures.
 3. **Privileged mode**: Standard kernel `mount -t overlay` (with legacy
    out-of-tree `overlayfs` fallback).
 
@@ -173,8 +180,13 @@ variables, and `exec`s the container workload.
   - `format_setpriv_caps()` normalizes both legacy `cap_sys_admin` and bare
     `sys_admin` names into `-sys_admin,-sys_chroot`.
   - `build_setpriv_opts()` inspects `setpriv --help` at runtime to support both
-    `util-linux` and BusyBox `setpriv` (`--bounding-set`, `--inh-caps`,
-    `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`).
+    `util-linux` and BusyBox `setpriv` (`--bounding-set`, `--ambient-caps`,
+    `--inh-caps`, `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`,
+    skipping `--clear-groups` when `/proc/self/setgroups` is `deny`).
+  - In rootless keep-id mode (`MINC_KEEP_ID=1`), `setpriv` drops all setup
+    capabilities via `--ambient-caps=-all --inh-caps=-all --bounding-set=...`
+    while keeping the invoking user's UID/GID intact (failing explicitly if
+    `setpriv --ambient-caps` is unavailable).
   - When `--user` is set on BusyBox `setpriv` (which lacks `--reuid`), chains
     BusyBox `chpst -u "$USERSPEC"` after `setpriv ... --`.
 - **Environment hygiene**: `wash "^MINC_"` unsets all internal `MINC_*`

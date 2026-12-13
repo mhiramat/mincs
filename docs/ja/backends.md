@@ -42,7 +42,7 @@ Linux Namespace の境界を越える前に必要なホスト側リソースを�
   - `INT` / `QUIT` を trap し、`$MINC_TMPDIR/pid` のコンテナ PID へ転送します。
 - **Namespace エントリ (`unshare`)**:
   - `UNSHARE_OPT="-iumpf"` に加え、対応環境では `-C`（Cgroup Namespace）を付与します。
-  - ルートレス時は `build_rootless_unshare_opts()` が `newuidmap`/`newgidmap` と `/etc/subuid`/`/etc/subgid` の有無を調べ、`--map-root-user --map-auto`、単一 UID の `--map-root-user`、または BusyBox `unshare` の `-r` を自動選択します。
+  - ルートレス時は `is_rootless_keep_id()` によりデフォルト（および実行ユーザーと同一の `--user` 指定時）で keep-id モードを選択し、`build_rootless_unshare_opts(1)` が `--map-current-user --keep-caps` を返します（非対応環境では暗黙に UID 0 へ昇格せずエラー終了）。`--user 0`（仮想 root）・別 UID/GID・`--qemu`/`--um` 指定時は `build_rootless_unshare_opts(0)` が `newuidmap`/`newgidmap` と `/etc/subuid`/`/etc/subgid` の有無を調べ、`--map-root-user --map-auto`、単一 UID の `--map-root-user`、または BusyBox `unshare` の `-r` を自動選択します。
 
 ---
 
@@ -81,7 +81,7 @@ Linux Namespace の境界を越える前に必要なホスト側リソースを�
 1. **Direct モード (`MINC_DIRECT=1`)**: `mount -o bind "$BASEDIR" "$RD"`（コピーオンライト層なし）。
 2. **ルートレスモード (`MINC_ROOTLESS=1` / `MINC_NOPRIV=1`)**:
    - まず Linux 5.11+ のカーネルネイティブ非特権 OverlayFS（`mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD"`）を試行します。
-   - 失敗した場合（カーネル 5.11 未満、または `lowerdir=/` と `upperdir` の重複等）は `fuse-overlayfs -o "squash_to_root,nosuid,lowerdir=$BASEDIR,upperdir=$UD,workdir=$WD" "$RD"` へフォールバックします。`squash_to_root,nosuid` により、ホスト root 所有ファイルが `nobody` の setuid バイナリとして扱われる問題を防止します。
+   - 失敗した場合（カーネル 5.11 未満、または `lowerdir=/` と `upperdir` の重複等）は `fuse-overlayfs` へフォールバックします。keep-id モード（`MINC_KEEP_ID=1`）では `squash_to_uid=$UID,squash_to_gid=$GID,nosuid` を付けて `/home` 配下等の copy-up で `EINVAL` になるのを防ぎ、仮想 root モードでは `squash_to_root,nosuid` でホスト root 所有ファイルをコンテナ UID 0 として扱います。
 3. **特権モード**: 標準カーネル `mount -t overlay`（古いカーネル向け `overlayfs` フォールバック付き）。
 
 ---
@@ -99,7 +99,8 @@ Linux Namespace の境界を越える前に必要なホスト側リソースを�
   - **フォールバックパス (`USE_PIVOT=0`)**: initramfs 上または `MINC_DEBUG_PREFIX`（`minc-trapper` のホスト側 `strace` 等）実行時に `chroot` を使用します。
 - **権限削減 (`setpriv` ＋ BusyBox `chpst` フォールバック)**:
   - `format_setpriv_caps()` が旧 `cap_sys_admin` 記法と `sys_admin` 記法の両方を `-sys_admin,-sys_chroot` へ正規化します。
-  - `build_setpriv_opts()` が `setpriv --help` を実行時検査し、`util-linux` と BusyBox 双方の差異（`--bounding-set`, `--inh-caps`, `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`）を吸収します。
+  - `build_setpriv_opts()` が `setpriv --help` を実行時検査し、`util-linux` と BusyBox 双方の差異（`--bounding-set`, `--ambient-caps`, `--inh-caps`, `--no-new-privs`, `--reuid`, `--regid`, `--clear-groups`）を吸収します（`/proc/self/setgroups` が `deny` の単一 UID 環境では `--clear-groups` を自動スキップ）。
+  - ルートレス keep-id モード（`MINC_KEEP_ID=1`）では `setpriv --ambient-caps=-all --inh-caps=-all --bounding-set=...` によりセットアップ用 Capability をすべて落として実行ユーザー UID/GID のまま起動します（`setpriv --ambient-caps` 非対応時は明示エラー終了）。
   - BusyBox `setpriv`（`--reuid` 非対応）上で `--user` が指定された場合は、`setpriv ... -- chpst -u "$USERSPEC"` として BusyBox の `chpst` をチェーンします。
 - **環境変数の整理**: `wash "^MINC_"` で内部変数と（`-X` 未指定時の）`DISPLAY`/`XAUTHORITY` を消去し、`apply_env_list()` で `-e KEY=VAL` を適用してから `exec` します。
 

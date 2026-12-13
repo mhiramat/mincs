@@ -37,10 +37,16 @@ and commit message conventions for AI agents and contributors working on MINCS.
 ## 3. Rootless & Security Rules
 
 - Non-root invocations automatically enable rootless mode (`MINC_ROOTLESS=1`).
-- Prefer `unshare --map-root-user --map-auto` when `newuidmap`/`newgidmap` and
-  `/etc/subuid` are available; fall back to `--map-root-user`.
+- By default, rootless mode preserves the invoking user's UID/GID (`keep-id`
+  via `unshare --map-current-user --keep-caps`, dropping ambient/inheritable
+  capabilities via `setpriv --ambient-caps=-all --inh-caps=-all` in
+  `minc-leash`). When `--user 0` (virtual root) or an alternate UID/GID is
+  requested, prefer `unshare --map-root-user --map-auto` when
+  `newuidmap`/`newgidmap` and `/etc/subuid` are available; fall back to
+  `--map-root-user`.
 - Rootless OverlayFS prefers Linux 5.11+ kernel `userxattr`, falling back to
-  `fuse-overlayfs -o squash_to_root,nosuid`.
+  `fuse-overlayfs -o squash_to_uid=$UID,squash_to_gid=$GID,nosuid` in keep-id
+  mode or `fuse-overlayfs -o squash_to_root,nosuid` in virtual-root mode.
 - Mount synthetic `/dev` `tmpfs` with `mode=0755,nosuid` (never default `1777`
   sticky mode) to avoid `EACCES` under `fs.protected_regular >= 1`.
 - Clean up directories that may contain subuid-owned files using `rm_rf_safe`

@@ -64,12 +64,12 @@
 2. **`libexec/minc-exec`（ホスト側リソース準備と Namespace エントリ）**:
    - ホスト側の Network Namespace（`ip netns`）、veth ペア、ブリッジ接続、DNAT ポートマッピングを `minc-dens` 経由で設定します（ルートレス時は `unshare -n`＋外部からの `pasta` / `slirp4netns` PID アタッチ）。
    - CPU アフィニティ（`taskset`）および Cgroups リソース制限（`minc-cage`、ルートレス Cgroup v2 委譲含む）を適用します。
-   - `unshare -iumpf -C`（ルートレス時は `--map-root-user --map-auto` または `-r`）で新しい Namespace を作成し、`minc-core` を起動します。
+   - `unshare -iumpf -C`（ルートレス時はデフォルトで keep-id の `--map-current-user --keep-caps`、`--user 0` や別 UID 指定時は `--map-root-user --map-auto` または `-r`）で新しい Namespace を作成し、`minc-core` を起動します。
 
 3. **`libexec/minc-core`（コンテナ内部ワールドの構築）**:
    - `/proc` を再マウントする**前**に `/proc/self/stat` からホスト側 PID を取得し `$MINC_TMPDIR/pid` に記録します。
    - ホスト名（UTS）を設定し、`mount --make-rprivate /` でマウント伝搬を隔離します。
-   - `minc-coat` で OverlayFS（ルートレス時は Linux 5.11+ `userxattr` または `fuse-overlayfs -o squash_to_root,nosuid`、`-D` 時は bind）をマウントします。
+   - `minc-coat` で OverlayFS（ルートレス時は Linux 5.11+ `userxattr`、または `fuse-overlayfs` で keep-id 時は `squash_to_uid/gid,nosuid`・仮想 root 時は `squash_to_root,nosuid`、`-D` 時は bind）をマウントします。
    - 合成 `/dev`（`mode=0755,nosuid` の `tmpfs`、基本デバイス、`/dev/shm`、`/dev/fd`、専用 `devpts`）、新しい `/proc`（`/proc/sys` 等の ro 化・`/proc/kcore` 等のマスク）、`/sys`、ユーザー指定の `--bind[:ro]`、専用 `/tmp` を構築します。
    - `--qemu` / `--um` 指定時は `minc-moult` へ制御を渡し、VirtIO-FS（`virtiofsd`）、VirtIO 9p、または UML `hostfs` 経由で Ermine マイクロ VM を起動します。
 
@@ -135,6 +135,6 @@ MINCS は `$MINCS_DIR`（root 時は `/var/lib/mincs`、非 root 時は `~/.loca
 2. **モダン Linux カーネル・ユーザースペース互換**:
    - **Cgroups v1 & v2（root / ルートレス両対応）**: `minc-cage` が `/sys/fs/cgroup/cgroup.controllers` と `/proc/self/cgroup` 委譲パスを自動検出。
    - **`iproute2` & `nftables`**: `minc-dens` は `nft`（`table ip mincs`）と `ip link type bridge`、`flock` IP リースを優先しつつ `iptables` / `brctl` フォールバックを維持。ルートレス時は `pasta` / `slirp4netns` を使用。
-   - **ルートレスコンテナ**: 非 root 実行時は `unshare --map-root-user --map-auto`、Linux 5.11+ `userxattr` OverlayFS（`fuse-overlayfs` フォールバック）、XDG ストレージ（`~/.local/share/mincs`）、ルートレス `polecat` を自動有効化。
+   - **ルートレスコンテナ**: 非 root 実行時はデフォルトで実行ユーザーの UID/GID を維持する keep-id モード（`unshare --map-current-user --keep-caps`＋`setpriv --ambient-caps=-all`）、`--user 0` 指定時は仮想 root（`--map-root-user --map-auto`）を使用。Linux 5.11+ `userxattr` OverlayFS（`fuse-overlayfs` フォールバック）、XDG ストレージ（`~/.local/share/mincs`）、ルートレス `polecat` を自動有効化。
    - **`setpriv(1)` による権限制御統一**: `util-linux`・BusyBox 双方で利用可能な `setpriv`（BusyBox 上の `--user` は `chpst` 併用）に一本化し、外部 `libcap`/`capsh` 依存を廃止。
    - **マイクロ VM モダン化**: アップストリーム Linux（UML 含む）・BusyBox `setpriv`・`switch_root`・`virtiofs`（9p フォールバック）・ルートレス QEMU user-net に対応。

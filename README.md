@@ -30,7 +30,7 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
 ### Core runtime (`minc`)
 - POSIX shell (`dash`, `bash`, BusyBox `ash`, etc.)
 - `coreutils`
-- `util-linux` (>= 2.24 for basic usage; >= 2.28 for `setpriv` / rootless; >= 2.38 for `--map-auto` multi-UID rootless; provides `unshare`, `setpriv`, `nsenter`, `flock`, `pivot_root`)
+- `util-linux` (>= 2.24 for basic usage; >= 2.28 for `setpriv` / rootless; >= 2.35 for `--map-current-user --keep-caps` keep-id rootless; >= 2.38 for `--map-auto` multi-UID rootless; provides `unshare`, `setpriv`, `nsenter`, `flock`, `pivot_root`)
 - OverlayFS (Linux >= 5.11 recommended for kernel-native `userxattr` rootless OverlayFS)
 - Or, BusyBox (>= 1.25 with `setpriv` enabled) for minimal / Ermine environments
 
@@ -153,7 +153,9 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
        Set container's utsname
 
 * --user *USERSPEC*  
-       Run command as given uid:gid
+       Run command as given uid:gid. In rootless mode, `minc` preserves the
+       invoking user's UID:GID by default (keep-id); pass `--user 0` to run as
+       virtual root inside the container.
 
 * --cross *arch*  
        Run command with given arch (require setting up qemu-user-mode)
@@ -404,7 +406,7 @@ sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
 ### Multi-UID operations (`apt`, `chown`, `--user`) fail in rootless mode
 
-Ensure `uidmap` (`newuidmap` / `newgidmap`) is installed and your user has subordinate UID/GID ranges in `/etc/subuid` and `/etc/subgid` (e.g. `username:100000:65536`). When `util-linux >= 2.38` and `newuidmap` are available, `minc` automatically enables `unshare --map-auto`.
+By default, rootless `minc` preserves your host UID:GID (`keep-id` mode) so you can access your own files (e.g. `~/.local`, X11/Wayland sockets, GUI apps) naturally without root privileges. To run commands as virtual root (UID `0`) or switch to other UIDs/GIDs, pass `--user 0` (or `--user UID:GID`). For multi-UID operations (`apt`, `chown`, alternate UIDs), ensure `uidmap` (`newuidmap` / `newgidmap`) is installed and your user has subordinate UID/GID ranges in `/etc/subuid` and `/etc/subgid` (e.g. `username:100000:65536`). When `util-linux >= 2.38` and `newuidmap` are available, `minc` automatically enables `unshare --map-auto`.
 
 ### Rootless Cgroup v2 resource limits fail (`not writable`)
 

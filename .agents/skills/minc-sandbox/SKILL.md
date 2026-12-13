@@ -39,8 +39,10 @@ MINC=$(command -v minc || echo ./minc)
 ```
 
 When run as a non-root user, `minc` **automatically enables rootless mode**
-(`unshare --map-root-user [--map-auto]` + `userxattr` OverlayFS or
-`fuse-overlayfs`). No `sudo` is needed.
+(`unshare --map-current-user --keep-caps` by default to preserve your host
+UID/GID, or `unshare --map-root-user [--map-auto]` when `--user 0` is passed
+for virtual root, combined with `userxattr` OverlayFS or `fuse-overlayfs`). No
+`sudo` is needed.
 
 ## Common Patterns
 
@@ -50,21 +52,24 @@ Every write inside the container goes to an ephemeral OverlayFS upperdir and is
 deleted automatically upon exit. The host filesystem is never modified.
 
 ```sh
-minc sh -c '
+minc --user 0 sh -c '
   echo "test-setting=1" >> /etc/hosts
   rm -rf /var/tmp/*
   cat /etc/hosts
 '
 ```
 
-### 2. Virtual root privileges (`make install` / packaging / permissions)
+### 2. Virtual root privileges (`--user 0` for `make install` / packaging / permissions)
 
-Inside rootless `minc`, the process runs as `uid=0 (root)` inside its own user
-namespace:
+By default, rootless `minc` preserves your host UID/GID (unprivileged keep-id
+mode, ideal for accessing `$HOME`, GUI apps, and bound project files naturally).
+When a workload needs virtual `uid=0 (root)` privileges inside its own user
+namespace (e.g. writing to `/usr/local`, `/etc`, or running `chown`), pass
+`--user 0`:
 
 ```sh
 # Test installing a project into /usr/local without touching the real host /usr/local
-minc --bind "$PWD:/src:ro" -w /src sh -c '
+minc --user 0 --bind "$PWD:/src:ro" -w /src sh -c '
   ./install.sh && command -v minc && minc --help >/dev/null
 '
 ```
@@ -112,8 +117,8 @@ create a temporary directory and pass `-t`:
 
 ```sh
 SANDBOX_DIR=$(mktemp -d)
-minc -t "$SANDBOX_DIR" sh -c 'echo step1 > /etc/sandbox-state'
-minc -t "$SANDBOX_DIR" sh -c 'cat /etc/sandbox-state'
+minc --user 0 -t "$SANDBOX_DIR" sh -c 'echo step1 > /etc/sandbox-state'
+minc --user 0 -t "$SANDBOX_DIR" sh -c 'cat /etc/sandbox-state'
 # Clean up (use unshare --map-auto fallback if subuid files were created)
 rm -rf "$SANDBOX_DIR" 2>/dev/null || unshare --user --map-root-user --map-auto rm -rf "$SANDBOX_DIR"
 ```

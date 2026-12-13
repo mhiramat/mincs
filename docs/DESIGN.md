@@ -64,7 +64,7 @@ Running a container with `minc` progresses through four distinct stages across n
 2. **`libexec/minc-exec` (Host-Side Resource & Namespace Entry)**:
    - Configures host-side network namespaces (`ip netns`), virtual Ethernet pairs (`veth`), bridge attachment, and DNAT port mappings via `minc-dens` (or rootless `pasta` / `slirp4netns`).
    - Configures CPU affinity (`taskset`) and Cgroup resource limits via `minc-cage` (including rootless Cgroup v2 delegation).
-   - Enters new Linux namespaces (`UTS`, `IPC`, `USER`, `MOUNT`, `PID`, and `CGROUP` via `unshare -iumpf -C`, plus `--map-root-user --map-auto` in rootless mode) and invokes `minc-core`.
+   - Enters new Linux namespaces (`UTS`, `IPC`, `USER`, `MOUNT`, `PID`, and `CGROUP` via `unshare -iumpf -C`, plus `--map-current-user --keep-caps` by default in rootless mode or `--map-root-user --map-auto` for `--user 0` / alternate UIDs) and invokes `minc-core`.
 
 3. **`libexec/minc-core` (Container World Assembly)**:
    - Records the container's host-namespace PID from `/proc/self/stat` before remounting `/proc`.
@@ -140,6 +140,6 @@ To keep MINCS maintainable, portable, and reliable across modern and embedded Li
 2. **Modern Linux Kernel & Userspace Compatibility**:
    - **Cgroups v1 & v2 (Root & Rootless)**: `minc-cage` detects `/sys/fs/cgroup/cgroup.controllers` at runtime for unified Cgroup v2 (`memory.max`, `cpu.weight`, `cpu.max`, `pids.max`), supports rootless delegated hierarchies via `/proc/self/cgroup`, and retains Cgroup v1 compatibility.
    - **Networking via `iproute2` & `nftables`**: `minc-dens` prefers `nft` (`table ip mincs`) and `ip link ... type bridge` with `flock`-protected IP leases, retaining `iptables` and `brctl` fallbacks. Rootless mode uses `pasta` or `slirp4netns`.
-   - **Rootless Containers**: Non-root invocations automatically use `unshare --map-root-user --map-auto`, Linux 5.11+ `userxattr` OverlayFS (with `fuse-overlayfs` fallback), XDG storage (`~/.local/share/mincs`), and `squashfuse`/`unsquashfs` for `polecat`.
+   - **Rootless Containers**: Non-root invocations automatically preserve the host UID/GID by default (`unshare --map-current-user --keep-caps` + `setpriv --ambient-caps=-all`, with `--user 0` switching to virtual-root `--map-root-user --map-auto`), use Linux 5.11+ `userxattr` OverlayFS (with `fuse-overlayfs` fallback), XDG storage (`~/.local/share/mincs`), and `squashfuse`/`unsquashfs` for `polecat`.
    - **Unified `setpriv(1)` Privilege Control**: `minc-leash` uses `setpriv` (available in both `util-linux` and BusyBox) for capability dropping, UID/GID switching, and `--no-new-privs`, eliminating the external `libcap`/`capsh` dependency.
    - **Micro-VM Modernization**: `minc-moult` and `ermine-breeder` build from upstream Linux (including UML), use BusyBox `setpriv`, support `virtiofs` (with 9p fallback), and support rootless QEMU user-mode networking.
