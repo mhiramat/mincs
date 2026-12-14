@@ -483,7 +483,7 @@ EOF
 
   cat > etc/rc.local << EOF
 #!/bin/sh
-mount -t devtmpfs dev /dev 2> /dev/null
+mount -t devtmpfs dev /dev 2> /dev/null ||:
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts 2> /dev/null ||:
 mount -t proc proc /proc
@@ -505,33 +505,89 @@ ip link set lo up
 EOF
   chmod a+x etc/rc.local
 
-  cat > mincshell.sh << EOF
+  cat > mincshell.sh << 'EOF'
 #!/bin/sh
+get_cmdline_param() { # key
+  read -r _cmdline < /proc/cmdline 2>/dev/null || return 1
+  for _tok in $_cmdline; do
+    case "$_tok" in
+      "$1"=*)
+        printf "%s\n" "${_tok#*=}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Check whether the kernel actually bound a virtio-fs device before calling
+# mount -t virtiofs; otherwise virtiofs logs "virtio-fs: tag <minc> not found".
+has_virtiofs_dev() {
+  for _d in /sys/bus/virtio/drivers/virtiofs/virtio*; do
+    [ -e "$_d" ] && return 0
+  done
+  return 1
+}
+
+mount_9p() {
+  # Use cache=mmap and a 512000-byte msize (virtio-9p max, vs. 8 KiB default)
+  # to avoid hundreds of small synchronous 9p RPCs when executing binaries.
+  if mount -t 9p -o trans=virtio,version=9p2000.L,posixacl,cache=mmap,msize=512000 minc /mnt 2>/dev/null; then
+    return 0
+  fi
+  mount -t 9p -o trans=virtio,version=9p2000.L,posixacl,cache=none minc /mnt
+}
+
 mount_host() {
-  if grep -q hostfs /proc/filesystems ; then
+  _fs=$(get_cmdline_param minc.fs ||:)
+  case "$_fs" in
+    hostfs)
+      mount -t hostfs -o sync,/ minc /mnt
+      return $?
+      ;;
+    virtiofs)
+      mount -t virtiofs minc /mnt
+      return $?
+      ;;
+    9p)
+      mount_9p
+      return $?
+      ;;
+  esac
+  if grep -q hostfs /proc/filesystems; then
     mount -t hostfs -o sync,/ minc /mnt
-  elif grep -q virtiofs /proc/filesystems && mount -t virtiofs minc /mnt 2>/dev/null; then
+  elif grep -q virtiofs /proc/filesystems && has_virtiofs_dev && mount -t virtiofs minc /mnt 2>/dev/null; then
     return 0
   else
-    mount -t 9p -o trans=virtio,version=9p2000.L,posixacl,cache=none minc /mnt
+    mount_9p
   fi
-  return \$?
+  return $?
 }
 
 run_minc() {
-if mount_host; then
-  if [ -f /mnt/run.sh ]; then
-    /bin/cttyhack sh /mnt/run.sh
-    exec poweroff
+  if mount_host; then
+    if [ -f /mnt/run.sh ]; then
+      sh /mnt/run.sh
+      _rc=$?
+      echo "$_rc" > /mnt/exitcode 2>/dev/null ||:
+      umount /mnt 2>/dev/null ||:
+      sync
+      # Use poweroff -f to invoke reboot(RB_POWER_OFF) immediately instead of
+      # signaling BusyBox init, which adds two hardcoded 1-second sleeps.
+      exec poweroff -f
+    fi
   fi
-fi
 }
 
-# Linewrap setup
-resize > /dev/null 2>&1
-printf %b '\033[?7h'
+mount | grep -q " /mnt " || run_minc
 
-mount | grep -q /mnt || run_minc
+# Interactive Ermine fallback console (e.g. ermine-breeder testrun):
+# only query terminal size and enable linewrap when running interactively so
+# non-interactive minc --qemu runs neither stall on resize(1) nor emit ANSI.
+if [ -t 0 ] && [ -t 1 ]; then
+  resize > /dev/null 2>&1 ||:
+  printf %b '\033[?7h'
+fi
 echo "=== Ermine operating console ==="
 echo "To exit the ermine OS, please run 'poweroff' command"
 echo
@@ -558,18 +614,24 @@ EOF
   rm -f init
   cat > init << 'EOF'
 #!/bin/sh
+copy_root() {
+  set --
+  for _e in /*; do
+    case "$_e" in
+      /newroot|/proc) continue ;;
+    esac
+    set -- "$@" "$_e"
+  done
+  cp -a "$@" /newroot/
+}
+
 if [ "$$" -eq 1 ] && [ ! -e /.switched_root ]; then
   mount -t proc proc /proc 2>/dev/null ||:
   ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
   if [ "$ROOT_FSTYPE" = "rootfs" ]; then
     mkdir -p /newroot
     mount -t tmpfs -o mode=0755 tmpfs /newroot
-    for _e in /*; do
-      case "$_e" in
-        /newroot|/proc) continue ;;
-      esac
-      cp -a "$_e" /newroot/
-    done
+    copy_root
     mkdir -p /newroot/proc
     : > /newroot/.switched_root
     umount /proc 2>/dev/null ||:

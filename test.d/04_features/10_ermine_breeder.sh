@@ -75,3 +75,8 @@ grep -q 'SETPRIV' ermine-breeder
 grep -q 'UNSHARE' ermine-breeder
 grep -q 'NSENTER' ermine-breeder
 grep -q 'CHPST' ermine-breeder
+
+# 6. Verify setup_rootfs generates fast-boot, virtiofs-safe mincshell.sh
+grep -q 'get_cmdline_param minc.fs' ermine-breeder
+grep -q 'has_virtiofs_dev' ermine-breeder
+grep -q 'exec poweroff -f' ermine-breeder
