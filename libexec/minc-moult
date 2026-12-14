@@ -69,6 +69,19 @@ find_virtiofsd() {
   fi
 }
 
+# Locate lightweight qboot BIOS firmware when installed; qboot skips SeaBIOS
+# POST and option-ROM scanning, cutting ~100ms off x86 boot and avoiding
+# SeaBIOS ANSI clear-screen banners on serial stdout.
+find_qboot() {
+  if [ -r /usr/share/qemu/qboot.rom ]; then
+    echo /usr/share/qemu/qboot.rom
+  elif [ -r /usr/share/qboot/bios.bin ]; then
+    echo /usr/share/qboot/bios.bin
+  else
+    return 1
+  fi
+}
+
 # Normalize ARCH and setup QEMU-related variables.
 prepare_arch() { # arch
   ARCH=${1:-}
@@ -82,20 +95,32 @@ prepare_arch() { # arch
       ARCH=x86_64
       QEMU_TTY=ttyS0
       QEMU_ARCH=$ARCH
+      # Disable unused ICH9 peripherals (6-port AHCI SATA + DVD-ROM, SMBus,
+      # PS/2 i8042, VGA graphics) to skip ~350ms of guest kernel device probing.
+      _q35_opts="q35,sata=off,smbus=off,i8042=off,graphics=off"
       if [ "$HOSTARCH" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        QEMU_OPT="$QEMU_OPT -M q35 -enable-kvm -cpu host"
+        QEMU_OPT="$QEMU_OPT -M $_q35_opts -enable-kvm -cpu host"
       else
-        QEMU_OPT="$QEMU_OPT -M q35"
+        QEMU_OPT="$QEMU_OPT -M $_q35_opts"
+      fi
+      _qboot=$(find_qboot 2>/dev/null ||:)
+      if [ -n "$_qboot" ]; then
+        QEMU_OPT="$QEMU_OPT -bios $_qboot"
       fi
       ;;
     i[3456]86)
       ARCH=i386
       QEMU_TTY=ttyS0
       QEMU_ARCH=$ARCH
+      _pc_opts="pc,i8042=off,graphics=off"
       if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        QEMU_OPT="$QEMU_OPT -M pc -enable-kvm"
+        QEMU_OPT="$QEMU_OPT -M $_pc_opts -enable-kvm"
       else
-        QEMU_OPT="$QEMU_OPT -M pc"
+        QEMU_OPT="$QEMU_OPT -M $_pc_opts"
+      fi
+      _qboot=$(find_qboot 2>/dev/null ||:)
+      if [ -n "$_qboot" ]; then
+        QEMU_OPT="$QEMU_OPT -bios $_qboot"
       fi
       ;;
     arm|armv7l)
@@ -164,31 +189,56 @@ minc_moult() { # arch virtdir kernel_opt
 
   if [ "$ARCH" = "um" ]; then
     # User-Mode Linux runs the Linux kernel directly as a host process
-    exec "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
+    "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
       "initrd=$ERMINEDIR/initramfs.$ARCH" "hostfs=$2" \
-      con0=fd:0,fd:1 con1=null con=pts "$3" console=ttyS0
+      con0=fd:0,fd:1 con1=null con=pts "$3" minc.fs=hostfs console=ttyS0
+    return $?
   fi
+
+  # On x86_64/i386, strip default QEMU devices (VGA, floppy, parallel, USB)
+  # with -nodefaults and attach only the serial console to stdio.
+  # Keep -serial mon:stdio on interactive TTYs (Ctrl-C goes to guest; Ctrl-A x
+  # exits QEMU) and raw -serial stdio when non-interactive (piped/redirected).
+  # Other architectures keep -nographic to preserve platform consoles (e.g.
+  # s390x sclpconsole).
+  case "$ARCH" in
+    x86_64|i386)
+      if [ -t 0 ]; then
+        CONSOLE_OPT="-display none -nodefaults -serial mon:stdio"
+      else
+        CONSOLE_OPT="-display none -nodefaults -serial stdio"
+      fi
+      ;;
+    *)
+      CONSOLE_OPT="-nographic"
+      ;;
+  esac
 
   # Configure VM networking:
   # - Privileged mode with MINC_IP uses a host TAP attached to mincbr0.
   # - Rootless mode uses QEMU user-mode networking (SLIRP) with hostfwd rules.
+  # Pass romfile= on virtio-net-pci to skip loading the iPXE option ROM (avoids
+  # boot delay and iPXE banners on serial stdout).
   if [ -n "${MINC_IP:-}" ]; then
     :;: 'Setup qemu TAP network option with scripts';:
     [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
     QEMU_OPT="$QEMU_OPT \
       -netdev type=tap,script=$LIBEXEC/ermine-ifup,downscript=no,id=net0 \
-      -device virtio-net-pci,netdev=net0"
+      -device virtio-net-pci,netdev=net0,romfile="
   elif [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
     :;: 'Setup rootless qemu user-mode networking';:
     _usernet=$(build_qemu_usernet_opts "${MINC_PORT_MAP:-}")
-    QEMU_OPT="$QEMU_OPT -netdev $_usernet -device virtio-net-pci,netdev=net0"
+    QEMU_OPT="$QEMU_OPT -netdev $_usernet -device virtio-net-pci,netdev=net0,romfile="
   fi
 
   # Prefer virtiofs when virtiofsd is available (much faster than 9p);
   # set MINC_QEMU_FS=9p to force 9p fallback.
+  # Communicate the active transport via minc.fs=<type> so the guest mounts
+  # it directly without probing an absent virtiofs device.
   VIRTIOFSD_PID=
   VIRTIOFS_SOCK="$2/virtiofs.sock"
   VIRTIOFSD_BIN=$(find_virtiofsd 2>/dev/null ||:)
+  FS_TYPE=9p
   if [ "${MINC_QEMU_FS:-auto}" != "9p" ] && [ -n "$VIRTIOFSD_BIN" ]; then
     :;: 'Start virtiofsd for high-performance host directory sharing';:
     rm -f "$VIRTIOFS_SOCK"
@@ -196,13 +246,14 @@ minc_moult() { # arch virtdir kernel_opt
       --sandbox=none > /dev/null 2>&1 &
     VIRTIOFSD_PID=$!
     _tries=0
-    while [ ! -S "$VIRTIOFS_SOCK" ] && [ "$_tries" -lt 50 ]; do
+    while [ ! -S "$VIRTIOFS_SOCK" ] && [ "$_tries" -lt 50 ] && kill -0 "$VIRTIOFSD_PID" 2>/dev/null; do
       sleep 0.05 2>/dev/null || sleep 1
       _tries=$((_tries + 1))
     done
     if [ -S "$VIRTIOFS_SOCK" ]; then
+      FS_TYPE=virtiofs
       FS_OPT="-object memory-backend-memfd,id=mem,size=$VM_MEM,share=on \
-        -numa node,memdev=mem \
+        -machine memory-backend=mem \
         -chardev socket,id=char0,path=$VIRTIOFS_SOCK \
         -device vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=minc"
     else
@@ -214,21 +265,16 @@ minc_moult() { # arch virtdir kernel_opt
     FS_OPT="-virtfs local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
   fi
 
+  _rc=0
+  # shellcheck disable=SC2086
+  "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
+    -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
+    -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
+    -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
+    $FS_OPT || _rc=$?
   if [ -n "$VIRTIOFSD_PID" ]; then
-    _rc=0
-    # shellcheck disable=SC2086
-    "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
-      -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
-      -smp "$NR_CPUS" -nographic -append "$3 console=tty0" -device virtio-rng-pci \
-      $FS_OPT || _rc=$?
     kill "$VIRTIOFSD_PID" 2>/dev/null ||:
     rm -f "$VIRTIOFS_SOCK"
-    return "$_rc"
   fi
-
-  # shellcheck disable=SC2086
-  exec "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
-    -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
-    -smp "$NR_CPUS" -nographic -append "$3 console=tty0" -device virtio-rng-pci \
-    $FS_OPT
+  return "$_rc"
 }
