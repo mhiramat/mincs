@@ -19,11 +19,15 @@ eval "$(awk '/^oci_variant\(\)/,/^}/' libexec/minc-smuggler)"
 [ "$(oci_arch s390x)" = "s390x" ]
 [ "$(oci_arch loongarch64)" = "loongarch64" ]
 
-# --- 2. Unit test for minc-trapper readelf -d dependency lookup ---
+# --- 2. Unit tests for minc-trapper helpers (readelf -d, normalize_path) ---
 
 eval "$(awk '/^getreqlibs\(\)/,/^}/' libexec/minc-trapper)"
+eval "$(awk '/^normalize_path\(\)/,/^}/' libexec/minc-trapper)"
 REQ_SH=$(getreqlibs /bin/sh)
 [ -n "$REQ_SH" ]
+[ "$(normalize_path '/opt/a/b/../../.pnpm/pkg')" = "/opt/.pnpm/pkg" ]
+[ "$(normalize_path '//usr/lib/locale/ja_JP.utf8/../C.utf8/LC_PAPER')" = "/usr/lib/locale/C.utf8/LC_PAPER" ]
+[ "$(normalize_path '/../../..')" = "/" ]
 
 # --- 3. Unit test for minc-trapper --inspect (netstat ports + /proc/PID/fd) ---
 
@@ -205,6 +209,105 @@ SCRIPT
       fi
       [ ! -d "$BGDIR" ]
     fi
+
+    # 4d. Regression tests for bugreport.md (#1-#7):
+    #     - #1: Relative (pnpm-style) and absolute directory symlinks (no EEXIST)
+    #     - #2: Shebang (#!) entrypoint script (#!/bin/sh and #!/usr/bin/env)
+    #     - #3: RMDIRS runs before MKDIRS (wipes test data, leaves empty dir)
+    #     - #4: set -e enforced inside test_command() (failing cmd fails build)
+    #     - #5: No double-copying of upperdir files installed by install_command()
+    #     - #6: Env hygiene (LC_ALL=C, proxy scrub, TRAP_ENV) & EXCLUDE_PATHS
+    #     - #7: SquashFS --comp (auto/zstd and gzip)
+    mkdir -p "$PDIR/lower-src/opt/ext-real" "$PDIR/lower-src/opt/skip"
+    echo "EXT_ABS_OK" > "$PDIR/lower-src/opt/ext-real/data.txt"
+    echo "SKIP_SECRET" > "$PDIR/lower-src/opt/skip/secret.txt"
+    ln -s "$PDIR/lower-src/opt/ext-real" "$PDIR/lower-src/opt/ext-link"
+
+    cat > "$PDIR/bugfixes.polecat" << SCRIPT
+COMMAND="/opt/app/entrypoint.sh"
+RMDIRS="/var/lib/app"
+MKDIRS="/var/lib/app"
+EXCLUDE_PATHS="/opt/skip/*"
+TRAP_ENV="MY_TRAP_VAR=hello_trap"
+
+install_command() {
+  mkdir -p /opt/app/node_modules/.pnpm/sdk/node_modules/@scope/sdk \
+           /opt/app/node_modules/@scope \
+           /var/lib/app
+  echo "PNPM_REL_OK" > /opt/app/node_modules/.pnpm/sdk/node_modules/@scope/sdk/pkg.txt
+  ln -s ../.pnpm/sdk/node_modules/@scope/sdk /opt/app/node_modules/@scope/sdk
+  mkdir -p /opt/abs-real
+  echo "ABS_DIR_OK" > /opt/abs-real/item.txt
+  ln -s /opt/abs-real /opt/abs-link
+  cat > /opt/app/entrypoint.sh << 'SH'
+#!/bin/sh
+set -eu
+cat /opt/app/node_modules/@scope/sdk/pkg.txt
+cat /opt/abs-link/item.txt
+cat "$PDIR/lower-src/opt/ext-link/data.txt"
+printf "ENV:%s:%s:%s\n" "\${LC_ALL:-UNSET}" "\${HTTP_PROXY:-UNSET}" "\${MY_TRAP_VAR:-UNSET}"
+echo "dirty" > /var/lib/app/dirty.txt
+[ -f "$PDIR/lower-src/opt/skip/secret.txt" ] && cat "$PDIR/lower-src/opt/skip/secret.txt" > /dev/null || true
+if [ -f /var/lib/app/dirty.txt ]; then
+  echo "VAR_DIR_READY"
+fi
+SH
+  chmod 755 /opt/app/entrypoint.sh
+}
+SCRIPT
+    # Run with poisoned host locale/proxy env and --exclude for the lowerdir file
+    BUILD_LOG=$(HTTP_PROXY="http://127.0.0.1:1" LANG="ja_JP.UTF-8" \
+      ./polecat --exclude "$PDIR/lower-src/opt/skip/*" -o "$PDIR/bugfixes.sh" -s "$PDIR/bugfixes.polecat" /)
+    [ -x "$PDIR/bugfixes.sh" ]
+    # #5: install_command() regular file should not be double-copied
+    ! printf "%s\n" "$BUILD_LOG" | grep -q "^Install /opt/app/entrypoint.sh$"
+    # #6: Verify LC_ALL=C, scrubbed HTTP_PROXY, and TRAP_ENV during trapping
+    printf "%s\n" "$BUILD_LOG" | grep -qx "ENV:C:UNSET:hello_trap"
+    # Run the built bundle: #1 (symlinks), #2 (#!/bin/sh), #3 (RMDIRS->MKDIRS), #6 (exclude)
+    RUN_OUT=$("$PDIR/bugfixes.sh")
+    printf "%s\n" "$RUN_OUT" | grep -qx "PNPM_REL_OK"
+    printf "%s\n" "$RUN_OUT" | grep -qx "ABS_DIR_OK"
+    printf "%s\n" "$RUN_OUT" | grep -qx "EXT_ABS_OK"
+    printf "%s\n" "$RUN_OUT" | grep -qx "VAR_DIR_READY"
+    # Verify RMDIRS wiped dirty.txt during build while MKDIRS recreated /var/lib/app,
+    # and EXCLUDE_PATHS prevented secret.txt from being bundled.
+    "$PDIR/bugfixes.sh" -- -c 'test -d /var/lib/app' 2>/dev/null || true
+    UNS_DIR=$(mktemp -d "$PDIR/uns-XXXXXX")
+    SIZE_SFS=$(awk -F= '/^SIZE=/{print $2; exit}' "$PDIR/bugfixes.sh")
+    TOTAL_SFS=$(stat --format=%s "$PDIR/bugfixes.sh")
+    OFFS_SFS=$((TOTAL_SFS - SIZE_SFS))
+    tail -c +"$((OFFS_SFS + 1))" "$PDIR/bugfixes.sh" > "$PDIR/bugfixes.sfs"
+    unsquashfs -f -d "$UNS_DIR" "$PDIR/bugfixes.sfs" > /dev/null
+    [ -d "$UNS_DIR/var/lib/app" ]
+    [ ! -e "$UNS_DIR/var/lib/app/dirty.txt" ]
+    [ ! -e "$UNS_DIR/$PDIR/lower-src/opt/skip/secret.txt" ]
+    [ -L "$UNS_DIR/opt/app/node_modules/@scope/sdk" ]
+    [ -L "$UNS_DIR/opt/abs-link" ]
+
+    # #2b: #!/usr/bin/env sh shebang script + #7 explicit --comp gzip
+    cat > "$PDIR/envsb.polecat" << 'SCRIPT'
+COMMAND="/opt/env-hello.sh"
+install_command() {
+  mkdir -p /opt
+  cat > /opt/env-hello.sh << 'SH'
+#!/usr/bin/env sh
+echo "ENV_SHEBANG_OK"
+SH
+  chmod 755 /opt/env-hello.sh
+}
+SCRIPT
+    ./polecat --comp gzip -o "$PDIR/envsb.sh" -s "$PDIR/envsb.polecat" / > /dev/null
+    [ "$("$PDIR/envsb.sh")" = "ENV_SHEBANG_OK" ]
+
+    # #4: Failing command inside test_command() before trailing "return 0" must fail build
+    cat > "$PDIR/failtest.polecat" << 'SCRIPT'
+COMMAND="/bin/sleep 5"
+test_command() {
+  false
+  return 0
+}
+SCRIPT
+    ! ./polecat -o "$PDIR/should-fail.sh" -s "$PDIR/failtest.polecat" / > /dev/null 2>&1
 
     rm -rf "$PDIR"
   fi

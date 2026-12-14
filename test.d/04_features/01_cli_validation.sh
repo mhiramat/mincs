@@ -35,6 +35,10 @@
 ! ./polecat -o
 ! ./polecat --arch
 ! ./polecat --arch invalidarch / /bin/true
+! ./polecat --comp
+! ./polecat --comp invalidalgo / /bin/true
+! ./polecat --exclude
+! ./polecat -e
 
 # install.sh default user install ($HOME/.local) and --skill / --uninstall test
 INST_HOME=$(mktemp -d "$SHARED_DIR/inst-home-XXXXXX")
