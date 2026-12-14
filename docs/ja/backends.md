@@ -193,11 +193,12 @@ Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.1
 Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-system-<arch>` または User-Mode Linux（`--um`）で起動します（9 アーキテクチャ対応：`x86_64`, `i386`, `arm`, `arm64`, `powerpc`, `riscv`, `loongarch`, `s390`, `um`）。
 
 ### 実装詳細
-- **アーキテクチャ・KVM 最適化 (`prepare_arch`)**: ネイティブ KVM 利用時は `x86_64` で `-M q35 -enable-kvm -cpu host`、`arm64` で `-M virt,gic-version=3 -enable-kvm -cpu host` を選択し、クロス実行時は各アーキテクチャの標準仮想マシン設定を使用します。
+- **アーキテクチャ・KVM 最適化 (`prepare_arch`, `find_qboot`)**: `x86_64` では不要デバイスを省いた `-M q35,sata=off,smbus=off,i8042=off,graphics=off`（KVM 利用時は `-enable-kvm -cpu host`）と利用可能時の `-bios qboot.rom`、`arm64` ネイティブ KVM では `-M virt,gic-version=3 -enable-kvm -cpu host` を選択します。`virtio-net-pci` の iPXE ROM も `romfile=` で無効化し、x86 では `-display none -nodefaults` と `-no-reboot` を付与します。
 - **メモリサイズ解決 (`resolve_vm_mem`)**: `MINC_MEM_LIMIT`（接尾辞付きまたはバイト数、最小 `128M`、デフォルト `2G`）を QEMU `-m` / UML `mem=` へ変換します。
 - **ホスト共有 (`virtiofs` → `9p` → `hostfs`)**:
-  - `virtiofsd`（`PATH` / `/usr/libexec/virtiofsd` / `/usr/lib/qemu/virtiofsd`）が利用可能（かつ `MINC_QEMU_FS != 9p`）なら、`$virtdir/virtiofs.sock` 上で `virtiofsd --sandbox=none` を起動し、QEMU へ `memory-backend-memfd,share=on`＋`vhost-user-fs-pci`（`tag=minc`）を渡します（VM 終了時に `virtiofsd` を確実に停止）。
+  - `virtiofsd`（`PATH` / `/usr/libexec/virtiofsd` / `/usr/lib/qemu/virtiofsd`）が利用可能（かつ `MINC_QEMU_FS != 9p`）なら、`$virtdir/virtiofs.sock` 上で `virtiofsd --sandbox=none` を起動し、QEMU へ `memory-backend-memfd,share=on`＋`-machine memory-backend=mem`＋`vhost-user-fs-pci`（`tag=minc`）を渡します（VM 終了時に `virtiofsd` を確実に停止）。
   - `virtiofsd` が無ければ VirtIO 9p（`-virtfs ...,mount_tag=minc`）、UML では `hostfs=$2` を使用します。
+  - 選択した共有方式をカーネル引数 `minc.fs=virtiofs|9p|hostfs` で明示伝達し、ゲスト側 `/mincshell.sh` が不要な `virtiofs` プローブを行わず即マウントできるようにします（9p は `cache=mmap,msize=512000`）。またコマンドの終了コードを `/mnt/exitcode` 経由でホストへ伝播し、`poweroff -f` で即座に VM を終了します。
 - **VM ネットワーク**:
   - **特権時 (`MINC_IP` 設定時)**: `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用。`libexec/ermine-ifup` が TAP デバイスを promiscuous モードで起動し、`mincbr0` へ接続します。
   - **ルートレス時 (`MINC_ROOTLESS=1`)**: QEMU user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。

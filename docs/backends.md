@@ -338,20 +338,30 @@ Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
 `um`).
 
 ### Implementation Details
-- **Architecture & KVM tuning (`prepare_arch`)**: Normalizes architecture names
-  and selects optimal machine/CPU flags (`-M q35 -enable-kvm -cpu host` on
-  native KVM `x86_64`, `-M virt,gic-version=3 -enable-kvm -cpu host` on native
-  KVM `arm64`, and appropriate emulation targets for cross-arch).
+- **Architecture & KVM tuning (`prepare_arch`, `find_qboot`)**: Normalizes
+  architecture names and selects minimal, fast-boot machine/CPU flags
+  (`-M q35,sata=off,smbus=off,i8042=off,graphics=off -enable-kvm -cpu host`
+  with `-bios qboot.rom` when available on `x86_64`, `-M virt,gic-version=3
+  -enable-kvm -cpu host` on native KVM `arm64`, and appropriate emulation
+  targets for cross-arch). Disables the `virtio-net-pci` iPXE option ROM
+  (`romfile=`), drops unused default devices on x86 (`-display none
+  -nodefaults`), and passes `-no-reboot`.
 - **Resource sizing (`resolve_vm_mem`)**: Translates `MINC_MEM_LIMIT` (suffix
   or raw bytes, minimum `128M`, default `2G`) into QEMU `-m` / UML `mem=`.
 - **Host directory sharing (`virtiofs` → `9p` → `hostfs`)**:
   - Locates `virtiofsd` (`PATH`, `/usr/libexec/virtiofsd`,
     `/usr/lib/qemu/virtiofsd`). When found (and `MINC_QEMU_FS != 9p`), launches
     `virtiofsd --sandbox=none` on `$virtdir/virtiofs.sock`, configures QEMU
-    with `memory-backend-memfd,share=on` + `vhost-user-fs-pci` (`tag=minc`),
-    and cleans up `virtiofsd` on VM exit.
+    with `memory-backend-memfd,share=on` + `-machine memory-backend=mem` +
+    `vhost-user-fs-pci` (`tag=minc`), and cleans up `virtiofsd` on VM exit.
   - Falls back to VirtIO 9p (`-virtfs ...,mount_tag=minc`) when `virtiofsd` is
     absent, or `hostfs=$2` for User-Mode Linux.
+  - Passes the active transport explicitly via kernel parameter
+    `minc.fs=virtiofs|9p|hostfs` so Ermine's `/mincshell.sh` mounts it directly
+    without probing an absent `virtiofs` device (avoiding `virtio-fs: tag
+    <minc> not found` errors), uses `cache=mmap,msize=512000` for 9p, writes
+    the workload's exit status to `/mnt/exitcode` for host propagation, and
+    shuts down immediately with `poweroff -f`.
 - **VM networking**:
   - **Privileged (`MINC_IP` set)**: Uses `-netdev type=tap,script=$LIBEXEC/ermine-ifup`
     + `virtio-net-pci`. `libexec/ermine-ifup` brings the TAP interface up in
