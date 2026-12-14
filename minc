@@ -86,8 +86,24 @@ qemuarch() { # arch
   esac
 }
 
-get_qemu_bin() { # arch
-  grep interpreter "/proc/sys/fs/binfmt_misc/qemu-$1" | cut -f 2 -d " "
+# Resolve the host qemu-user interpreter from binfmt_misc for a foreign arch.
+# When the binfmt_misc entry carries the "F" (fix-binary) flag, the kernel
+# holds an open file descriptor from the host mount namespace, so no bind mount
+# inside the container rootfs is needed (prints empty string and succeeds).
+resolve_cross_qemu() { # qemu_arch
+  _entry="/proc/sys/fs/binfmt_misc/qemu-$1"
+  if [ ! -r "$_entry" ]; then
+    echo "Error: $_entry not found. Install qemu-user-static/qemu-user-binfmt, or use --qemu with an Ermine image." 1>&2
+    return 1
+  fi
+  _flags=$(awk '/^flags:/{print $2}' "$_entry")
+  case "$_flags" in
+    *F*)
+      # Kernel opened the interpreter at registration time; no bind mount needed.
+      return 0
+      ;;
+  esac
+  awk '/^interpreter /{print $2}' "$_entry"
 }
 
 abspath() { # path
@@ -131,6 +147,7 @@ export MINC_KEEP_ID=0
 KEEPDIR=0
 USE_FARM=
 MINC_TMPDIR=
+CROSS_ARCH_REQUESTED=0
 export MINC_DEBUG_PREFIX=
 export MINC_RWBIND=
 export MINC_OPT_PTY=
@@ -390,8 +407,7 @@ $_env_entry"
     MINC_ARCH=$(qemuarch "$1")
     export MINC_ARCH
     [ -z "$MINC_ARCH" ] && usage "\"$1\" is not supported cross arch."
-    MINC_CROSS_QEMU=$(get_qemu_bin "$MINC_ARCH")
-    export MINC_CROSS_QEMU
+    CROSS_ARCH_REQUESTED=1
     shift 1
     ;;
   --nopriv)
@@ -427,6 +443,16 @@ $_env_entry"
     ;;
 esac
 done
+
+# Resolve qemu-user interpreter after option parsing so --qemu --arch does not
+# require binfmt_misc and passing the host's own architecture is a no-op.
+if [ "$CROSS_ARCH_REQUESTED" -eq 1 ] && [ -z "${MINC_QEMU:-}" ]; then
+  _host_qarch=$(qemuarch "$(uname -m)")
+  if [ "$MINC_ARCH" != "$_host_qarch" ]; then
+    MINC_CROSS_QEMU=$(resolve_cross_qemu "$MINC_ARCH") || exit 1
+    export MINC_CROSS_QEMU
+  fi
+fi
 
 # Remove a temporary directory safely, falling back to unshare --map-auto in
 # rootless mode when overlayfs/fuse-overlayfs created files owned by subuids.

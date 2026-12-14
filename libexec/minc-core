@@ -82,7 +82,7 @@ bindmount2() { # hostpath containerpath
       touch "$RD$2"
     fi
   fi
-  if [ -f "$1" ] && [ ! -f "$RD$2" ]; then
+  if [ ! -d "$1" ] && [ -e "$1" ] && [ ! -e "$RD$2" ]; then
     mkdir -p "$(dirname "$RD$2")"
     touch "$RD$2"
   fi
@@ -116,7 +116,7 @@ bindmount2 "$MINC_TMPDIR/hosts" /etc/hosts
 
 if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
   :;: 'Bind qemu-user-mode for cross-arch container';:
-  mkdir -p "$RD/usr/bin/"
+  mkdir -p "$RD/$(dirname "$MINC_CROSS_QEMU")"
   [ -x "$RD/$MINC_CROSS_QEMU" ] || touch "$RD/$MINC_CROSS_QEMU"
   bindmount "$MINC_CROSS_QEMU"
 fi
