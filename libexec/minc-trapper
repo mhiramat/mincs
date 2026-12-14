@@ -1,10 +1,12 @@
 #!/bin/sh
-# minc-trapper : Mini-container dependency trapper 
+# minc-trapper : Mini-container dependency, port, and file-descriptor trapper
 #
 # Copyright (C) 2015 Masami Hiramatsu <masami.hiramatsu@gmail.com>
 # This program is released under the MIT License, see LICENSE.
 #
-# This requires strace to trace open files
+# Requires strace to trace opened files and readelf/objdump for ELF deps.
+# Optionally uses netstat (or ss / procfs) and /proc/<PID>/fd to identify
+# listening TCP/UDP ports, Unix domain sockets, open files, and pipes.
 
 LIBEXEC=$(dirname "$0")
 MINCEXEC=$LIBEXEC/minc-exec
@@ -13,13 +15,557 @@ MINCFARM=$LIBEXEC/minc-farm
 
 set -eu
 [ -n "${MINC_DEBUG:-}" ] && set -x
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
 
 usage() { # [error messages]
   [ $# -ne 0 ] && echo "Error: $*"
   echo "minc-trapper: Mini container dependency trapper"
-  echo "Usage: $0 [-r rootdir] <minc-tempdir> <command>"
+  echo "Usage: $0 [-r rootdir] <minc-tempdir> <command> [args...]"
+  echo "       $0 --inspect <minc-tempdir>"
   exit $#
 }
+
+# Collect a root PID and all of its descendant PIDs (space-separated).
+# Uses /proc/<pid>/task/*/children when available, with a ps(1) fallback.
+collect_pid_tree() { # root_pid
+  _queue=$1
+  _seen=" "
+  _all=
+  while [ -n "$_queue" ]; do
+    _next=
+    for _p in $_queue; do
+      case "$_seen" in
+        *" $_p "*) continue ;;
+      esac
+      [ -d "/proc/$_p" ] || continue
+      _seen="${_seen}${_p} "
+      _all="${_all:+$_all }$_p"
+      _kids=
+      for _cf in /proc/"$_p"/task/*/children; do
+        [ -r "$_cf" ] || continue
+        _k=$(cat "$_cf" 2>/dev/null ||:)
+        [ -n "$_k" ] && _kids="${_kids:+$_kids }$_k"
+      done
+      if [ -z "$_kids" ]; then
+        _kids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v pp="$_p" '$2 == pp { print $1 }' | xargs ||:)
+      fi
+      [ -n "$_kids" ] && _next="${_next:+$_next }$_kids"
+    done
+    _queue=$_next
+  done
+  printf "%s\n" "$_all"
+}
+
+# Normalize a host-visible container path by stripping $MINC_TMPDIR/root prefix.
+strip_root_prefix() { # path root_prefix
+  case "$1" in
+    "$2"/*) printf "/%s\n" "${1#"$2"/}" ;;
+    "$2") printf "/\n" ;;
+    *) printf "%s\n" "$1" ;;
+  esac
+}
+
+# Append a line to a file only if it is not already present.
+append_unique() { # file line
+  _f=$1
+  _l=$2
+  [ -n "$_l" ] || return 0
+  if [ ! -f "$_f" ] || ! grep -Fqx -- "$_l" "$_f" 2>/dev/null; then
+    printf "%s\n" "$_l" >> "$_f"
+  fi
+}
+
+# Inspect open files, pipes, FIFOs, and sockets of a container process tree
+# via /proc/<PID>/fd.
+inspect_open_fds() { # tmpdir pid_list
+  _tmpdir=$1
+  _pids=$2
+  _root_prefix="$_tmpdir/root"
+  _fd_file="$_tmpdir/trapped.fds"
+  _fd_paths="$_tmpdir/trapped.fdfiles"
+  _inherited="$_tmpdir/.inherited.fds"
+  _sock_inodes=
+
+  for _p in $_pids; do
+    [ -d "/proc/$_p/fd" ] || continue
+    _comm=$(cat "/proc/$_p/comm" 2>/dev/null ||:)
+    case "$_comm" in
+      strace|fuse-overlayfs|minc-leash) continue ;;
+    esac
+    for _fd in /proc/"$_p"/fd/*; do
+      [ -L "$_fd" ] || continue
+      _tgt=$(readlink "$_fd" 2>/dev/null ||:)
+      [ -n "$_tgt" ] || continue
+      # Ignore file descriptors inherited from the host caller before container start
+      if [ -f "$_inherited" ] && grep -Fqx -- "$_tgt" "$_inherited" 2>/dev/null; then
+        continue
+      fi
+      case "$_tgt" in
+        pipe:\[*\])
+          append_unique "$_fd_file" "pipe $_tgt"
+          ;;
+        socket:\[*\])
+          append_unique "$_fd_file" "socket $_tgt"
+          _ino=${_tgt#socket:\[}
+          _ino=${_ino%\]}
+          _sock_inodes="${_sock_inodes:+$_sock_inodes }$_ino"
+          ;;
+        anon_inode:*)
+          append_unique "$_fd_file" "anon_inode $_tgt"
+          ;;
+        /*)
+          case "$_tgt" in
+            *" (deleted)")
+              append_unique "$_fd_file" "deleted $_tgt"
+              continue
+              ;;
+          esac
+          _cpath=$(strip_root_prefix "$_tgt" "$_root_prefix")
+          # Skip host-side trace logs, pseudo-terminals, and virtual filesystems
+          case "$_cpath" in
+            "$_tmpdir"*|/dev/*|/proc/*|/sys/*)
+              continue
+              ;;
+          esac
+          if [ -p "$_fd" ]; then
+            append_unique "$_fd_file" "fifo $_cpath"
+          else
+            append_unique "$_fd_file" "file $_cpath"
+            case "$_cpath" in
+              /tmp/*|/run/*|/var/run/*) ;;
+              *) append_unique "$_fd_paths" "$_cpath" ;;
+            esac
+          fi
+          ;;
+      esac
+    done
+  done
+  printf "%s\n" "$_sock_inodes"
+}
+
+# Parse /proc/<pid>/net/{tcp,tcp6,udp,udp6,unix} as a fallback when netstat/ss
+# are unavailable or cannot display PID mappings.
+inspect_ports_procfs() { # cpid tmpdir sock_inodes isolated_netns
+  _cpid=$1
+  _tmpdir=$2
+  _inodes=$3
+  _iso=$4
+  _ports_file="$_tmpdir/trapped.ports"
+  _root_prefix="$_tmpdir/root"
+
+  for _proto in tcp tcp6 udp udp6; do
+    _pf="/proc/$_cpid/net/$_proto"
+    [ -r "$_pf" ] || continue
+    awk -v proto="$_proto" -v inodes=" $_inodes " -v iso="$_iso" '
+      function hex2dec(h,  i, c, v) {
+        h = tolower(h); v = 0
+        for (i = 1; i <= length(h); i++) {
+          c = index("0123456789abcdef", substr(h, i, 1)) - 1
+          if (c < 0) return 0
+          v = v * 16 + c
+        }
+        return v
+      }
+      NR == 1 { next }
+      {
+        st = $4
+        ino = $10
+        if (iso != "1" && index(inodes, " " ino " ") == 0) next
+        if ((proto == "tcp" || proto == "tcp6") && st != "0A") next
+        if ((proto == "udp" || proto == "udp6") && st != "07") next
+        split($2, a, ":")
+        port = hex2dec(a[2])
+        if (port > 0) print proto " *:" port
+      }
+    ' "$_pf" 2>/dev/null | while IFS= read -r _line; do
+      append_unique "$_ports_file" "$_line"
+    done
+  done
+
+  _uf="/proc/$_cpid/net/unix"
+  if [ -r "$_uf" ]; then
+    awk -v inodes=" $_inodes " -v iso="$_iso" '
+      NR == 1 { next }
+      {
+        flags = $4
+        st = $6
+        ino = $7
+        path = $8
+        if (path == "") next
+        if (iso != "1" && index(inodes, " " ino " ") == 0) next
+        if (st == "01" && flags == "00010000") print path
+      }
+    ' "$_uf" 2>/dev/null | while IFS= read -r _upath; do
+      _upath=$(strip_root_prefix "$_upath" "$_root_prefix")
+      append_unique "$_ports_file" "unix $_upath"
+    done
+  fi
+}
+
+# Inspect listening TCP/UDP ports and Unix domain sockets opened by the
+# container process tree using netstat (preferred), ss, or /proc/net/*.
+inspect_listening_ports() { # cpid tmpdir pid_list sock_inodes
+  _cpid=$1
+  _tmpdir=$2
+  _pids=$3
+  _inodes=$4
+  _ports_file="$_tmpdir/trapped.ports"
+  _root_prefix="$_tmpdir/root"
+
+  # Filter out host-side strace PIDs so only container app PIDs are matched.
+  _app_pids=
+  for _p in $_pids; do
+    _comm=$(cat "/proc/$_p/comm" 2>/dev/null ||:)
+    case "$_comm" in
+      strace|fuse-overlayfs|minc-leash) continue ;;
+    esac
+    _app_pids="${_app_pids:+$_app_pids }$_p"
+  done
+  [ -n "$_app_pids" ] || return 0
+
+  _self_net=$(readlink /proc/self/ns/net 2>/dev/null ||:)
+  _cont_net=$(readlink "/proc/$_cpid/ns/net" 2>/dev/null ||:)
+  _isolated=0
+  if [ -n "$_self_net" ] && [ -n "$_cont_net" ] && [ "$_self_net" != "$_cont_net" ]; then
+    _isolated=1
+  fi
+
+  _parsed=0
+  if command -v netstat > /dev/null 2>&1; then
+    _ns_cmd="netstat"
+    if [ "$_isolated" -eq 1 ]; then
+      if command -v nsenter > /dev/null 2>&1 && nsenter -t "$_cpid" -n true 2>/dev/null; then
+        _ns_cmd="nsenter -t $_cpid -n netstat"
+      else
+        _ns_cmd=""
+      fi
+    fi
+    if [ -n "$_ns_cmd" ]; then
+      # Listening TCP/UDP ports via netstat -lntup (or -lntu inside isolated netns)
+      # shellcheck disable=SC2086
+      $_ns_cmd -lntup 2>/dev/null | awk -v pids=" $_app_pids " -v iso="$_isolated" '
+        /^(tcp|tcp6|udp|udp6)[[:space:]]/ {
+          proto = $1
+          local_addr = $4
+          if (iso == "1") {
+            print proto " " local_addr
+            next
+          }
+          for (i = 6; i <= NF; i++) {
+            if ($i ~ /^[0-9]+\//) {
+              split($i, p, "/")
+              if (index(pids, " " p[1] " ") > 0) {
+                print proto " " local_addr
+              }
+              break
+            }
+          }
+        }
+      ' | while IFS= read -r _line; do
+        append_unique "$_ports_file" "$_line"
+      done
+
+      # Listening Unix domain sockets via netstat -lnxp
+      # shellcheck disable=SC2086
+      $_ns_cmd -lnxp 2>/dev/null | awk -v pids=" $_app_pids " -v iso="$_isolated" '
+        /^unix[[:space:]]/ && /LISTENING/ {
+          path = $NF
+          if (path !~ /^(\/|@)/) next
+          if (iso == "1") {
+            print path
+            next
+          }
+          for (i = 1; i < NF; i++) {
+            if ($i ~ /^[0-9]+\//) {
+              split($i, p, "/")
+              if (index(pids, " " p[1] " ") > 0) {
+                print path
+              }
+              break
+            }
+          }
+        }
+      ' | while IFS= read -r _upath; do
+        _upath=$(strip_root_prefix "$_upath" "$_root_prefix")
+        append_unique "$_ports_file" "unix $_upath"
+      done
+      _parsed=1
+    fi
+  elif command -v ss > /dev/null 2>&1 && [ "$_isolated" -eq 0 ]; then
+    ss -lntupH 2>/dev/null | awk -v pids=" $_app_pids " '
+      {
+        proto = $1
+        local_addr = $5
+        line = $0
+        while (match(line, /pid=[0-9]+/)) {
+          p = substr(line, RSTART + 4, RLENGTH - 4)
+          if (index(pids, " " p " ") > 0) {
+            print proto " " local_addr
+            break
+          }
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+    ' | while IFS= read -r _line; do
+      append_unique "$_ports_file" "$_line"
+    done
+    ss -lnxpH 2>/dev/null | awk -v pids=" $_app_pids " '
+      {
+        local_addr = $5
+        if (local_addr !~ /^(\/|@)/) next
+        line = $0
+        while (match(line, /pid=[0-9]+/)) {
+          p = substr(line, RSTART + 4, RLENGTH - 4)
+          if (index(pids, " " p " ") > 0) {
+            print local_addr
+            break
+          }
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+    ' | while IFS= read -r _upath; do
+      _upath=$(strip_root_prefix "$_upath" "$_root_prefix")
+      append_unique "$_ports_file" "unix $_upath"
+    done
+    _parsed=1
+  fi
+
+  if [ "$_parsed" -eq 0 ]; then
+    inspect_ports_procfs "$_cpid" "$_tmpdir" "$_inodes" "$_isolated"
+  fi
+}
+
+# Run both /proc/<PID>/fd and netstat/procfs listening-port inspection for a
+# live container tracked under $1 (MINC_TMPDIR).
+inspect_container_runtime() { # tmpdir
+  _tmpdir=$1
+  [ -s "$_tmpdir/pid" ] || return 0
+  _cpid=$(cat "$_tmpdir/pid" 2>/dev/null ||:)
+  [ -n "$_cpid" ] && kill -0 "$_cpid" 2>/dev/null || return 0
+  _pids=$(collect_pid_tree "$_cpid")
+  [ -n "$_pids" ] || return 0
+  _inodes=$(inspect_open_fds "$_tmpdir" "$_pids")
+  inspect_listening_ports "$_cpid" "$_tmpdir" "$_pids" "$_inodes"
+}
+
+# Architecture-independent ELF DT_NEEDED library lookup via readelf -d
+# (falls back to objdump -p if readelf is absent).
+getreqlibs() { # binary
+  if command -v readelf > /dev/null 2>&1; then
+    LC_ALL=C readelf -d "$1" 2>/dev/null | awk '/\(NEEDED\)/{gsub(/^\[|\]$/, "", $NF); print $NF}' | xargs
+  else
+    LC_ALL=C objdump -p "$1" 2>/dev/null | awk '/NEEDED/{print $2}' | xargs
+  fi
+}
+
+getinterp() { # binary
+  LC_ALL=C readelf -l "$1" 2>/dev/null | awk -F': ' '/Requesting program interpreter/{sub(/\]$/, "", $2); print $2}'
+}
+
+libpath() { # libname
+  chroot "$MINC_TMPDIR/root" ldconfig -p 2>/dev/null | grep -m 1 "$1" | cut -f 2 -d \> | tr -d ' '
+}
+
+fileexist() { # path
+  [ -f "$1" ] || [ -L "$1" ]
+}
+
+isabspath() { # file
+  case "$1" in /*) return 0;; *) return 1;; esac
+}
+
+# Build unshare flags for rootless OverlayFS + chroot extraction.
+build_extract_unshare_opts() {
+  _uhelp=$(unshare --help 2>&1 ||:)
+  if printf "%s\n" "$_uhelp" | grep -q -- "--map-root-user"; then
+    _opts="--map-root-user"
+  else
+    _opts="-r"
+  fi
+  if printf "%s\n" "$_uhelp" | grep -q -- "--map-auto"; then
+    _me=$(id -un 2>/dev/null || id -u)
+    _uid=$(id -u)
+    if [ -r /etc/subuid ] && grep -qE "^(${_me}|${_uid}):" /etc/subuid && \
+       [ -r /etc/subgid ] && grep -qE "^(${_me}|${_uid}):" /etc/subgid && \
+       command -v newuidmap > /dev/null 2>&1 && command -v newgidmap > /dev/null 2>&1; then
+      _opts="$_opts --map-auto"
+    fi
+  fi
+  printf "%s\n" "$_opts"
+}
+
+# Mount OverlayFS, copy all traced files, /proc/<PID>/fd files, transitive ELF
+# shared libraries, and ELF loaders into $OUT_TARGET, then merge into $TARGET.
+extract_trapped_files() { # tmpdir traceout
+  MINC_TMPDIR=$1
+  TRACEOUT=$2
+  TARGET=$MINC_TMPDIR/storage
+
+  # Stage trapped files into a separate directory outside the mounted OverlayFS
+  # upperdir ($TARGET): modifying upperdir directly while OverlayFS is mounted is
+  # undefined and hides usrmerge symlinks such as /lib64 -> usr/lib64.
+  OUT_TARGET="$MINC_TMPDIR/trapped"
+  mkdir -p "$OUT_TARGET"
+
+  mincinst() { # libpath
+    [ -n "$1" ] || return 0
+    # Never bundle the host qemu-user interpreter into the target container.
+    if [ -n "${MINC_CROSS_QEMU:-}" ] && [ "$1" = "$MINC_CROSS_QEMU" ]; then
+      return 0
+    fi
+    case "$1" in
+      /proc/*|/sys/*|/dev/*|"$MINC_TMPDIR"|"$MINC_TMPDIR"/*) return 0 ;;
+    esac
+    fileexist "$OUT_TARGET/$1" && return 0
+    fileexist "$MINC_TMPDIR/root/$1" || return 0
+    dir=$(dirname "$1")
+    mkdir -p "$OUT_TARGET/$dir"
+    echo "Install $1"
+    cp -fP "$MINC_TMPDIR/root/$1" "$OUT_TARGET/$dir"
+    # symlink must be followed
+    orig=$(readlink "$MINC_TMPDIR/root/$1") || return 0
+    isabspath "$orig" || orig=$dir/$orig
+    [ -n "$orig" ] && mincinst "$orig"
+    return 0
+  }
+
+  _cross_mounted=0
+  EXTRACT_TRAP="\"$MINCCOAT\" unbind \"$MINC_TMPDIR\"; rm -rf \"$OUT_TARGET\""
+  # shellcheck disable=SC2317
+  cleanup_extract() {
+    _rc=$?
+    if [ "$_cross_mounted" -eq 1 ] && [ -n "${MINC_CROSS_QEMU:-}" ]; then
+      umount "$MINC_TMPDIR/root/$MINC_CROSS_QEMU" 2>/dev/null ||:
+    fi
+    if [ -n "$EXTRACT_TRAP" ]; then
+      eval "$EXTRACT_TRAP"
+    fi
+    return "$_rc"
+  }
+  trap cleanup_extract EXIT
+
+  "$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
+
+  # Bind-mount host qemu-user interpreter inside the merged rootfs so
+  # "chroot $MINC_TMPDIR/root ldconfig -p" works on cross-arch rootfs.
+  if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
+    mkdir -p "$MINC_TMPDIR/root/$(dirname "$MINC_CROSS_QEMU")"
+    [ -e "$MINC_TMPDIR/root/$MINC_CROSS_QEMU" ] || touch "$MINC_TMPDIR/root/$MINC_CROSS_QEMU"
+    mount --bind "$MINC_CROSS_QEMU" "$MINC_TMPDIR/root/$MINC_CROSS_QEMU"
+    _cross_mounted=1
+  fi
+
+  # Install all files accessed during strace
+  if [ -f "$TRACEOUT" ]; then
+    grep '"' "$TRACEOUT" | cut -f 2 -d '"' | while IFS= read -r _path; do
+      mincinst "$_path"
+    done
+  fi
+
+  # Install any additional open files discovered via /proc/<PID>/fd
+  if [ -f "$MINC_TMPDIR/trapped.fdfiles" ]; then
+    while IFS= read -r _path; do
+      mincinst "$_path"
+    done < "$MINC_TMPDIR/trapped.fdfiles"
+  fi
+
+  # Make a dependency list in existing binaries and detect ELF interpreters.
+  LIBS=
+  INTERPS=
+  while IFS= read -r i; do
+    [ -n "$i" ] || continue
+    _req=$(getreqlibs "$i")
+    [ -n "$_req" ] && LIBS="${LIBS:+$LIBS }$_req"
+    interp=$(getinterp "$i")
+    [ -n "$interp" ] && INTERPS="${INTERPS:+$INTERPS }$interp"
+  done << EOF
+$(find "$OUT_TARGET" "$TARGET" -type f)
+EOF
+
+  # Loop until all shared library dependencies are resolved.
+  SEEN_LIBS=" "
+  while [ -n "$LIBS" ]; do
+    _LIBS=
+    for i in $LIBS; do
+      case "$SEEN_LIBS" in
+        *" $i "*) continue ;;
+      esac
+      SEEN_LIBS="${SEEN_LIBS}${i} "
+      # Copy required libraries.
+      p=$(libpath "$i")
+      [ -n "$p" ] || continue
+      mincinst "$p" || continue
+      _req=$(getreqlibs "$MINC_TMPDIR/root/$p")
+      [ -n "$_req" ] && _LIBS="${_LIBS:+$_LIBS }$_req"
+    done
+    LIBS=$_LIBS
+  done
+
+  # Copy detected ELF loader(s); only add x86_64 fallback on x86_64 targets.
+  for interp in $INTERPS; do
+    mincinst "$interp" ||:
+  done
+  case "${MINC_ARCH:-$(uname -m)}" in
+    x86_64|amd64)
+      mincinst /lib64/ld-linux-x86-64.so.2 ||:
+      ;;
+  esac
+
+  if [ "$_cross_mounted" -eq 1 ] && [ -n "${MINC_CROSS_QEMU:-}" ]; then
+    umount "$MINC_TMPDIR/root/$MINC_CROSS_QEMU" 2>/dev/null ||:
+    _cross_mounted=0
+  fi
+
+  # Unmount OverlayFS before merging staged files into $TARGET (upperdir).
+  "$MINCCOAT" unbind "$MINC_TMPDIR"
+  cp -a "$OUT_TARGET/." "$TARGET/"
+  rm -rf "$OUT_TARGET"
+  EXTRACT_TRAP=
+
+  # Prepare system dirs
+  echo "Add primitive directories"
+  cd "$TARGET/"
+  mkdir -p tmp var/run
+}
+
+# Handle internal / helper subcommands first
+case "${1:-}" in
+  --inspect)
+    [ $# -ge 2 ] || usage "--inspect requires <minc-tempdir>."
+    inspect_container_runtime "$2"
+    exit 0
+    ;;
+  --stop)
+    [ $# -ge 2 ] || usage "--stop requires <minc-tempdir>."
+    if [ -s "$2/pid" ]; then
+      _spid=$(cat "$2/pid" 2>/dev/null ||:)
+      if [ -n "$_spid" ] && kill -0 "$_spid" 2>/dev/null; then
+        _sent=0
+        for _p in $(collect_pid_tree "$_spid"); do
+          [ "$_p" = "$_spid" ] && continue
+          _comm=$(cat "/proc/$_p/comm" 2>/dev/null ||:)
+          case "$_comm" in
+            strace|fuse-overlayfs) continue ;;
+          esac
+          if kill -TERM "$_p" 2>/dev/null; then
+            _sent=1
+          fi
+        done
+        if [ "$_sent" -eq 0 ]; then
+          kill -TERM "$_spid" 2>/dev/null ||:
+        fi
+      fi
+    fi
+    exit 0
+    ;;
+  --extract)
+    [ $# -ge 3 ] || usage "--extract requires <minc-tempdir> <traceout>."
+    extract_trapped_files "$2" "$3"
+    exit 0
+    ;;
+esac
 
 [ $# -lt 2 ] && usage "$0 requires at least 2 arguments."
 
@@ -50,13 +596,32 @@ MINC_TMPDIR=$1
 TARGET=$MINC_TMPDIR/storage
 shift 1
 [ -d "$MINC_TMPDIR" ] || usage "$MINC_TMPDIR is not a directory"
-[ -d "$TARGET" ] || usage "$MINC_TMPDIR is not a minc tempdir"
+mkdir -p "$TARGET"
 
-# Run once to trace open files
-TRACEOUT=$(mktemp /tmp/traceout-XXXXXXXX)
-TRAPCMD="rm -f \"$TRACEOUT\""
+# Run once under strace while periodically inspecting /proc/<PID>/fd and
+# listening TCP/UDP/Unix sockets via netstat.
+TRACEOUT="$MINC_TMPDIR/traceout"
+: > "$TRACEOUT"
+rm -f "$MINC_TMPDIR/trapped.ports" "$MINC_TMPDIR/trapped.fds" "$MINC_TMPDIR/trapped.fdfiles" "$MINC_TMPDIR/.inherited.fds"
+# Snapshot host caller's already-open fd targets so inherited descriptors are
+# not misattributed to the containerized application.
+: > "$MINC_TMPDIR/.inherited.fds"
+for _hfd in /proc/"$$"/fd/*; do
+  [ -L "$_hfd" ] || continue
+  _htgt=$(readlink "$_hfd" 2>/dev/null ||:)
+  [ -n "$_htgt" ] && append_unique "$MINC_TMPDIR/.inherited.fds" "$_htgt"
+done
+SAMPLER_PID=
+TRAPCMD="rm -f \"$TRACEOUT\" \"$MINC_TMPDIR/.inherited.fds\""
+# shellcheck disable=SC2317
 cleanup_trapper() {
+  _rc=$?
+  if [ -n "${SAMPLER_PID:-}" ]; then
+    kill -KILL "$SAMPLER_PID" 2>/dev/null ||:
+    wait "$SAMPLER_PID" 2>/dev/null ||:
+  fi
   [ -n "$TRAPCMD" ] && eval "$TRAPCMD"
+  return "$_rc"
 }
 trap cleanup_trapper EXIT
 trap '' INT
@@ -64,105 +629,50 @@ trap '' INT
 export MINC_BASEDIR
 export MINC_TMPDIR
 
+:;: 'Start background sampler for listening ports (netstat) and open fds (/proc/PID/fd)' ;:
+SAMPLER_STOP="$MINC_TMPDIR/.sampler.stop"
+rm -f "$SAMPLER_STOP"
+(
+  trap - TERM INT
+  while [ ! -f "$SAMPLER_STOP" ]; do
+    inspect_container_runtime "$MINC_TMPDIR" 2>/dev/null ||:
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+) &
+SAMPLER_PID=$!
+
 export MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"
 [ "${MINC_IGNORE_STATE:-0}" -ne 0 ] && set +e
 "$MINCEXEC" "$@"
 [ "${MINC_IGNORE_STATE:-0}" -ne 0 ] && set -e
 trap - INT
 
-getreqlibs() { # binary
-  LC_ALL=C objdump -p "$1" 2>/dev/null | awk '/NEEDED/{print $2}' | xargs
-}
+: > "$SAMPLER_STOP"
+kill -TERM "$SAMPLER_PID" 2>/dev/null ||:
+kill -KILL "$SAMPLER_PID" 2>/dev/null ||:
+wait "$SAMPLER_PID" 2>/dev/null ||:
+rm -f "$SAMPLER_STOP"
+SAMPLER_PID=
 
-getinterp() { # binary
-  LC_ALL=C readelf -l "$1" 2>/dev/null | awk -F': ' '/Requesting program interpreter/{sub(/\]$/, "", $2); print $2}'
-}
+:;: 'Extract trapped files and resolve ELF dependencies' ;:
+if [ "$(id -u)" -eq 0 ]; then
+  extract_trapped_files "$MINC_TMPDIR" "$TRACEOUT"
+else
+  # Rootless extraction: enter a user+mount namespace so minc-coat (OverlayFS)
+  # and "chroot ... ldconfig -p" succeed without host root privileges.
+  export MINC_ROOTLESS=1
+  export MINC_NOPRIV=1
+  export MINC_KEEP_ID=0
+  _uopts=$(build_extract_unshare_opts)
+  # shellcheck disable=SC2086
+  unshare -m $_uopts "$0" --extract "$MINC_TMPDIR" "$TRACEOUT"
+fi
 
-libpath() { # libname
-  chroot "$MINC_TMPDIR/root" ldconfig -p 2>/dev/null | grep -m 1 "$1" | cut -f 2 -d \> | tr -d ' '
-}
-
-fileexist() { # path
-  [ -f "$1" ] || [ -L "$1" ]
-}
-
-isabspath() { # file
-  case "$1" in /*) return 0;; *) return 1;; esac
-}
-
-# Stage trapped files into a separate directory outside the mounted OverlayFS
-# upperdir ($TARGET): modifying upperdir directly while OverlayFS is mounted is
-# undefined and hides usrmerge symlinks such as /lib64 -> usr/lib64.
-OUT_TARGET="$MINC_TMPDIR/trapped"
-mkdir -p "$OUT_TARGET"
-
-mincinst() { # libpath
-  fileexist "$OUT_TARGET/$1" && return 0
-  fileexist "$MINC_TMPDIR/root/$1" || return 0
-  dir=$(dirname "$1")
-  mkdir -p "$OUT_TARGET/$dir"
-  echo "Install $1"
-  cp -fP "$MINC_TMPDIR/root/$1" "$OUT_TARGET/$dir"
-  # symlink must be followed
-  orig=$(readlink "$MINC_TMPDIR/root/$1") || return 0
-  isabspath "$orig" || orig=$dir/$orig
-  [ -n "$orig" ] && mincinst "$orig"
-  return 0
-}
-
-"$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
-TRAPCMD="\"$MINCCOAT\" unbind \"$MINC_TMPDIR\"; rm -rf \"$OUT_TARGET\"; $TRAPCMD"
-
-# Install all accessed files
-for i in $(grep \" "$TRACEOUT" | cut -f 2 -d \" | xargs); do
-  mincinst "$i"
-done
-
-# Make a dependency list in existing binaries and detect ELF interpreters.
-LIBS=
-INTERPS=
-while IFS= read -r i; do
-  [ -n "$i" ] || continue
-  _req=$(getreqlibs "$i")
-  [ -n "$_req" ] && LIBS="${LIBS:+$LIBS }$_req"
-  interp=$(getinterp "$i")
-  [ -n "$interp" ] && INTERPS="${INTERPS:+$INTERPS }$interp"
-done << EOF
-$(find "$OUT_TARGET" "$TARGET" -type f)
-EOF
-
-# Loop until all shared library dependencies are resolved.
-SEEN_LIBS=" "
-while [ -n "$LIBS" ]; do
-  _LIBS=
-  for i in $LIBS; do
-    case "$SEEN_LIBS" in
-      *" $i "*) continue ;;
-    esac
-    SEEN_LIBS="${SEEN_LIBS}${i} "
-    # Copy required libraries.
-    p=$(libpath "$i")
-    [ -n "$p" ] || continue
-    mincinst "$p" || continue
-    _req=$(getreqlibs "$MINC_TMPDIR/root/$p")
-    [ -n "$_req" ] && _LIBS="${_LIBS:+$_LIBS }$_req"
-  done
-  LIBS=$_LIBS
-done
-
-# Copy ELF loader(s)
-for interp in $INTERPS /lib64/ld-linux-x86-64.so.2; do
-  mincinst "$interp" ||:
-done
-
-# Unmount OverlayFS before merging staged files into $TARGET (upperdir).
-"$MINCCOAT" unbind "$MINC_TMPDIR"
-cp -a "$OUT_TARGET/." "$TARGET/"
-rm -rf "$OUT_TARGET"
-TRAPCMD="rm -f \"$TRACEOUT\""
-
-# Prepare system dirs
-echo "Add primitive directories"
-cd "$TARGET/"
-mkdir -p tmp var/run
-
+if [ -s "$MINC_TMPDIR/trapped.ports" ]; then
+  echo "--- Detected listening ports/sockets ---"
+  cat "$MINC_TMPDIR/trapped.ports"
+fi
+if [ -s "$MINC_TMPDIR/trapped.fds" ]; then
+  echo "--- Detected open files/pipes (/proc/PID/fd) ---"
+  cat "$MINC_TMPDIR/trapped.fds"
+fi
