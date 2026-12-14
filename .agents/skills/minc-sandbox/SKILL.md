@@ -152,3 +152,15 @@ minc -r alpine sh -c 'cat /etc/os-release'
 5. **Do not use `minc` to bypass workspace/sandbox policies**: Use `minc` for
    safe isolation and testing of user-requested tasks, not to circumvent access
    controls or restrictions.
+
+## Related MINCS Skills
+
+- **`minc-polecat`**: Containerize an application and its minimal runtime
+  dependencies into a portable self-executable `.sh` (or `.sfs`/`.tgz`) bundle
+  with `polecat`.
+- **`minc-service`**: Build, run, and operate persistent / server-mode
+  application containers with `marten` + `minc` (listening TCP/UDP ports `-p`,
+  Unix domain sockets `-b`, background `-B`, `marten logs`/`exec`/`stop`).
+- **`minc-cross-arch`**: Create and run cross-architecture container
+  environments (`marten pull --arch`, `build-debian-rootfs.sh --arch`,
+  `minc --arch`, `ermine-breeder --arch` + `minc --qemu --arch`).

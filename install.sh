@@ -9,8 +9,8 @@ set -eu
 TOPDIR=$(cd "$(dirname "$0")" && pwd)
 BINS="minc marten polecat"
 LIBS="libexec/*"
-SKILL_NAME="minc-sandbox"
-SKILL_SRC="$TOPDIR/.agents/skills/$SKILL_NAME"
+SKILLS_SRC_DIR="$TOPDIR/.agents/skills"
+SKILLS="minc-sandbox minc-polecat minc-service minc-cross-arch"
 
 # shellcheck disable=SC1091
 . "$TOPDIR/libexec/minc-dens"
@@ -22,8 +22,8 @@ Usage: $0 [options]
  options:
   --user              Install for current user under \$HOME/.local (default)
   --system            Install system-wide under /usr/local (requires root)
-  --skill             Also install/uninstall the Antigravity agent skill
-                      (into \${GEMINI_CONFIG_DIR:-\$HOME/.gemini/config}/skills/$SKILL_NAME)
+  --skill             Also install/uninstall all MINCS Antigravity agent skills
+                      (into \${GEMINI_CONFIG_DIR:-\$HOME/.gemini/config}/skills/)
   --install-skill     Alias of --skill
   --minimum           Install only core minc runtime scripts
   --ermine            Build and install ermine micro-VM images
@@ -98,7 +98,7 @@ if [ -z "${LIBEXEC:-}" ]; then
   LIBEXEC="$PREFIX/libexec"
 fi
 BIN="$PREFIX/bin"
-SKILL_DST="${GEMINI_CONFIG_DIR:-${HOME}/.gemini/config}/skills/$SKILL_NAME"
+SKILLS_DST_DIR="${GEMINI_CONFIG_DIR:-${HOME}/.gemini/config}/skills"
 
 if [ -n "$UNINSTALL" ] && [ "$(id -u)" -eq 0 ]; then
   rmmincbr ||:
@@ -144,13 +144,17 @@ for i in $LIBS; do
 done
 
 if [ "$INSTALL_SKILL" -eq 1 ]; then
-  if [ -n "$UNINSTALL" ]; then
-    uninstall "skill $SKILL_NAME" "$SKILL_DST"
-  else
-    echo "Install Antigravity skill $SKILL_NAME into $SKILL_DST"
-    mkdir -p "$SKILL_DST"
-    cp "$SKILL_SRC/SKILL.md" "$SKILL_DST/SKILL.md"
-  fi
+  for _skill in $SKILLS; do
+    _src="$SKILLS_SRC_DIR/$_skill"
+    _dst="$SKILLS_DST_DIR/$_skill"
+    if [ -n "$UNINSTALL" ]; then
+      uninstall "skill $_skill" "$_dst"
+    elif [ -f "$_src/SKILL.md" ]; then
+      echo "Install Antigravity skill $_skill into $_dst"
+      mkdir -p "$_dst"
+      cp "$_src/SKILL.md" "$_dst/SKILL.md"
+    fi
+  done
 fi
 
 # Only hint about PATH for interactive default/--system installs, not for
