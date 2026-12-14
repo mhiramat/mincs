@@ -11,7 +11,6 @@ absdir() {
 __LIBEXEC=$(dirname "$0")/libexec
 LIBEXEC=$(absdir "$__LIBEXEC")
 MINCEXEC=$LIBEXEC/minc-exec
-MINCCOAT=$LIBEXEC/minc-coat
 TRAPPER=$LIBEXEC/minc-trapper
 MINCFARM=$LIBEXEC/minc-farm
 OUTFILE=polecat-out
@@ -27,13 +26,56 @@ export PATH
 usage() { # [error messages]
   [ $# -ne 0 ] && echo "$*"
   echo "$0 - Build a self-executable containered application"
-  echo "Usage: $0 [options] <rootdir> [command]"
+  echo "Usage: $0 [options] <rootdir|image> [command]"
   echo " options:"
   echo "    -h or --help           Show this help"
   echo "    -o or --output <FILE>  Output to FILE (default: ${OUTFILE}.${FORMAT})"
   echo "    -s or --script <FILE>  Use FILE as build-script"
   echo "    -f or --format <FORMAT> Output format (tgz, squashfs(sfs), sh)"
+  echo "    -t or --tempdir <DIR>  Use DIR as working directory"
+  echo "    --arch or --cross <ARCH> Build bundle for target architecture"
+  echo "    --ignore-state         Ignore non-zero exit during trapping stage"
+  echo "    --debug                Enable debug tracing (set -x)"
   exit $#
+}
+
+# Normalize architecture name to QEMU user-mode arch
+qemuarch() { # arch
+  case "$1" in
+    amd64|x86_64) echo x86_64 ;;
+    i[3456]86|386) echo i386 ;;
+    arm|armv7l|armel|armhf) echo arm ;;
+    arm64|aarch64) echo aarch64 ;;
+    ppc64|ppc64le|ppc64el|powerpc) echo ppc64le ;;
+    riscv64|riscv) echo riscv64 ;;
+    loongarch64|loongarch) echo loongarch64 ;;
+    s390|s390x) echo s390x ;;
+  esac
+}
+
+# Resolve qemu-user interpreter from binfmt_misc (respecting "F" fix-binary flag)
+resolve_cross_qemu() { # qemu_arch
+  _entry="/proc/sys/fs/binfmt_misc/qemu-$1"
+  if [ ! -r "$_entry" ]; then
+    echo "Error: $_entry not found. Install qemu-user-static/qemu-user-binfmt to build cross-arch bundles." 1>&2
+    return 1
+  fi
+  _flags=$(awk '/^flags:/{print $2}' "$_entry")
+  case "$_flags" in
+    *F*) return 0 ;;
+  esac
+  awk '/^interpreter /{print $2}' "$_entry"
+}
+
+# Remove a directory safely, falling back to unshare --map-auto in rootless mode
+# shellcheck disable=SC2317
+rm_rf_safe() { # dir
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
 }
 
 export MINC_DEBUG_PREFIX=
@@ -58,17 +100,39 @@ export MINC_CPU_QUOTA=
 export MINC_PID_MAX=
 export MINC_CROSS_QEMU=
 export MINC_NOPRIV=
+export MINC_ROOTLESS=
+export MINC_KEEP_ID=0
+export MINC_HOST_UID=0
+export MINC_HOST_GID=0
 export MINC_QEMU=
 export MINC_FTRACE=
 export MINC_IGNORE_STATE=0
 export MINC_PORT_MAP=
-MINC_ARCH=$(uname -m)
+MINC_ARCH=$(qemuarch "$(uname -m)" 2>/dev/null || uname -m)
 export MINC_ARCH
 export MINC_BACKGROUND=
 export MINC_PIVOT=0
 export MINC_SSHFS_HOST=
+export MINC_ENV_LIST=
+export MINC_WORKDIR=
+export MINC_READONLY=0
+export MINC_NO_NEW_PRIVS=0
+export MINC_DNS=
+export MINC_X11=0
+
+# Automatically enable rootless virtual-root build mode when invoked as non-root
+if [ "$(id -u)" -ne 0 ]; then
+  export MINC_ROOTLESS=1
+  export MINC_NOPRIV=1
+  export MINC_USERSPEC=0
+  MINC_HOST_UID=$(id -u)
+  MINC_HOST_GID=$(id -g)
+  export MINC_HOST_UID MINC_HOST_GID
+fi
+
 SCRIPT=
 TMPDIR=
+CROSS_ARCH_REQUESTED=0
 
 [ $# -eq 0 ] && usage
 while [ $# -ne 0 ]; do
@@ -100,6 +164,14 @@ while [ $# -ne 0 ]; do
       TMPDIR=$2
       shift 2
       ;;
+    --arch|--cross)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      MINC_ARCH=$(qemuarch "$2")
+      export MINC_ARCH
+      [ -z "$MINC_ARCH" ] && usage "\"$2\" is not supported cross arch."
+      CROSS_ARCH_REQUESTED=1
+      shift 2
+      ;;
     --debug)
       set -x
       export MINC_DEBUG=1
@@ -117,6 +189,14 @@ done
 
 [ $# -eq 0 ] && usage
 
+if [ "$CROSS_ARCH_REQUESTED" -eq 1 ]; then
+  _host_qarch=$(qemuarch "$(uname -m)" 2>/dev/null || uname -m)
+  if [ "$MINC_ARCH" != "$_host_qarch" ]; then
+    MINC_CROSS_QEMU=$(resolve_cross_qemu "$MINC_ARCH") || exit 1
+    export MINC_CROSS_QEMU
+  fi
+fi
+
 USE_FARM=no
 if [ ! -d "$1" ]; then
   # ensure the given id image exists
@@ -127,68 +207,120 @@ fi
 ROOTFS=$1
 shift 1
 
-:;: Preparing working dir ;:
+:;: 'Preparing working dir' ;:
+POLECAT_CLEANUP_DIR=
 # shellcheck disable=SC2317
 cleanup_polecat() {
-  [ -n "${POLECAT_CLEANUP_DIR:-}" ] && rm -rf "$POLECAT_CLEANUP_DIR"
+  _rc=$?
+  [ -n "${POLECAT_CLEANUP_DIR:-}" ] && rm_rf_safe "$POLECAT_CLEANUP_DIR"
+  return "$_rc"
 }
 if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ] ; then
   export MINC_TMPDIR="$TMPDIR"
 else
-  MINC_TMPDIR=$(mktemp -d polecat-XXXXXXXX)
+  MINC_TMPDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/polecat-XXXXXXXX")
   MINC_TMPDIR=$(cd "$MINC_TMPDIR" && pwd)
   export MINC_TMPDIR
   POLECAT_CLEANUP_DIR=$MINC_TMPDIR
   trap cleanup_polecat EXIT
 fi
 
-# Working sub-directories
+# Resolve source rootfs / marten image stack
 if [ "$USE_FARM" = "image" ]; then
   MINC_BASEDIR=$("$MINCFARM" imagestack "$ROOTFS")
   export MINC_BASEDIR
 else
-  export MINC_BASEDIR="$ROOTFS"
+  MINC_BASEDIR=$(absdir "$ROOTFS")
+  export MINC_BASEDIR
 fi
-"$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
-RD=$MINC_TMPDIR/root
 
-# At first, install minc libs
-mkdir -p "$RD/opt/libexec"
-cp "$LIBEXEC"/minc* "$RD/opt/libexec/"
+# Populate MINCS runtime helpers directly in OverlayFS upperdir ($MINC_TMPDIR/storage)
+# so no host-side OverlayFS mount is needed prior to minc-exec/minc-trapper.
+UD=$MINC_TMPDIR/storage
+mkdir -p "$UD/opt/libexec"
+cp "$LIBEXEC"/minc* "$UD/opt/libexec/"
 
 # Scripting mode
-if [ -n "$SCRIPT" ] && [ -f "$SCRIPT" ]; then
+if [ -n "$SCRIPT" ]; then
+  [ -f "$SCRIPT" ] || usage "Error: build script not found: $SCRIPT"
   MKDIRS=
   RMDIRS=
   COMMAND=
   # shellcheck disable=SC1090
   . "$SCRIPT" || usage "Importing error: $SCRIPT"
-  cp "$SCRIPT" "$RD/opt/libexec/"
-  # Build install script
-  cat > "$RD/install.sh" << EOF
+  [ -n "$COMMAND" ] || usage "Error: COMMAND is not set in $SCRIPT"
+  cp "$SCRIPT" "$UD/opt/libexec/"
+
+  if type install_command > /dev/null 2>&1; then
+    # Build install script in upperdir
+    cat > "$UD/install.sh" << EOF
 #!/bin/sh
 set -eu
 . /opt/libexec/$(basename "$SCRIPT")
 install_command
 EOF
-  chmod a+x "$RD"/*.sh
-  trap "" INT
-  "$MINCCOAT" unbind "$MINC_TMPDIR"
+    chmod a+x "$UD/install.sh"
+    trap '' INT
 
-  # Install phase
-  echo "--- Installation stage ---"
-  export MINC_TMPDIR
-  "$MINCEXEC" /install.sh
+    # Install phase
+    echo "--- Installation stage ---"
+    export MINC_TMPDIR
+    "$MINCEXEC" /install.sh
+  fi
 
-  # Testing phase
+  # Testing / trapping phase
   trap '' TERM
-  echo "--- Testing stage (Press ^C after test run) ---"
-  # shellcheck disable=SC2086
-  "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" $COMMAND
+  if type test_command > /dev/null 2>&1; then
+    :;: 'Automated testing stage driven by test_command()' ;:
+    echo "--- Automated testing stage ---"
+    export MINC_IGNORE_STATE=1
+    rm -f "$MINC_TMPDIR/pid" "$MINC_TMPDIR/test.rc"
+    (
+      # Wait for containerized process to start and record its host PID
+      _tries=0
+      while [ ! -s "$MINC_TMPDIR/pid" ] && [ "$_tries" -lt 200 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        _tries=$((_tries + 1))
+      done
+      _trc=0
+      if [ -s "$MINC_TMPDIR/pid" ]; then
+        test_command || _trc=$?
+        # Capture a final netstat + /proc/<PID>/fd snapshot before stopping
+        "$TRAPPER" --inspect "$MINC_TMPDIR" 2>/dev/null ||:
+        _cpid=$(cat "$MINC_TMPDIR/pid" 2>/dev/null ||:)
+        if [ -n "$_cpid" ]; then
+          # Signal traced application descendants first so strace flushes its log cleanly
+          "$TRAPPER" --stop "$MINC_TMPDIR" 2>/dev/null || kill -TERM "$_cpid" 2>/dev/null ||:
+          _w=0
+          while [ "$_w" -lt 50 ] && kill -0 "$_cpid" 2>/dev/null; do
+            sleep 0.1 2>/dev/null || sleep 1
+            _w=$((_w + 1))
+          done
+          if kill -0 "$_cpid" 2>/dev/null; then
+            kill -KILL "$_cpid" 2>/dev/null ||:
+          fi
+        fi
+      else
+        _trc=1
+      fi
+      echo "$_trc" > "$MINC_TMPDIR/test.rc"
+    ) &
+    _test_driver_pid=$!
+    # shellcheck disable=SC2086
+    "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" $COMMAND
+    wait "$_test_driver_pid" ||:
+    if [ -s "$MINC_TMPDIR/test.rc" ] && [ "$(cat "$MINC_TMPDIR/test.rc")" -ne 0 ]; then
+      echo "Error: test_command failed during polecat trapping stage." 1>&2
+      exit 1
+    fi
+  else
+    echo "--- Testing stage (Press ^C after test run) ---"
+    # shellcheck disable=SC2086
+    "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" $COMMAND
+  fi
 
   # Note that this could cause directory traversal. Do not shoot your foot.
   echo "--- Preparing files ---"
-  UD=$MINC_TMPDIR/storage
   if [ -n "$MKDIRS" ]; then
     for i in $MKDIRS; do mkdir -p "$UD/$i"; done
   fi
@@ -197,21 +329,38 @@ EOF
   fi
   rm -f "$UD/install.sh"
   trap - INT
+  trap - TERM
 
   # Now we can directly use upper directory as root directory.
   RD=$UD
 else
-  "$MINCCOAT" unbind "$MINC_TMPDIR"
   # Simple command execution
+  [ $# -ge 1 ] || usage "Error: command is required when -s is not given"
   COMMAND="$*"
   "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" "$@"
   RD=$MINC_TMPDIR/storage
 fi
 
+:;: "Cleaning OverlayFS whiteouts and stale sockets from rootfs" ;:
+# Remove OverlayFS whiteout character devices (0/0), fuse-overlayfs .wh.*
+# markers, and transient Unix socket nodes left from the trapping run so
+# rootless unsquashfs does not fail trying to mknod device nodes.
+find "$RD" \( -type c -o -type s -o -name '.wh.*' \) -exec rm -f {} + 2>/dev/null ||:
+
 :;: "Adding some required files" ;:
 mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc" "$RD/tmp"
 touch "$RD/etc/hosts"
 touch "$RD/etc/resolv.conf"
+
+# Summarize detected ports/sockets and open files/pipes for embedding in stub
+PORTS_META=
+if [ -s "$MINC_TMPDIR/trapped.ports" ]; then
+  PORTS_META=$(sed 's/^/  /' "$MINC_TMPDIR/trapped.ports")
+fi
+FDS_META=
+if [ -s "$MINC_TMPDIR/trapped.fds" ]; then
+  FDS_META=$(awk '$1 == "pipe" || $1 == "fifo" || $1 == "file" { print "  " $0 }' "$MINC_TMPDIR/trapped.fds" | head -n 40)
+fi
 
 OUTDIR=$(dirname "$OUTFILE")
 mkdir -p "$OUTDIR"
@@ -225,37 +374,142 @@ esac
 :;: "Output files in specified format" ;:
 case $FORMAT in
   tgz)
-  (cd "$RD" && tar czf "$TARGET_OUT" .)
-  exit 0
-  ;;
+    (cd "$RD" && tar czf "$TARGET_OUT" .)
+    printf "done: " ; ls -sh "$TARGET_OUT"
+    exit 0
+    ;;
   squashfs|sfs)
-  mksquashfs "$RD" "$TARGET_OUT"
-  exit 0
-  ;;
+    mksquashfs "$RD" "$TARGET_OUT" -noappend
+    printf "done: " ; ls -sh "$TARGET_OUT"
+    exit 0
+    ;;
 esac
 
 # Make a squashfs image
 SFS=$MINC_TMPDIR/rootfs.sfs
-mksquashfs "$RD" "$SFS"
+mksquashfs "$RD" "$SFS" -noappend
 
 SIZE=$(stat --format=%s "$SFS")
-cat > "$MINC_TMPDIR/polecat.sh" << EOF
+{
+  cat << EOF
 #!/bin/sh
 set -eu
+case ":\$PATH:" in *:/usr/sbin:*) ;; *) PATH="\$PATH:/usr/sbin" ;; esac
+case ":\$PATH:" in *:/sbin:*) ;; *) PATH="\$PATH:/sbin" ;; esac
+export PATH
+
 SELF=\$0
 SIZE=$SIZE
-TOTAL=\$(stat --format=%s "\$SELF")
-OFFS=\$((TOTAL - SIZE))
-PLCDIR=\$(mktemp -d /tmp/polecat-run-XXXXXXXX)
-TRAPCMD="rm -rf \"\$PLCDIR\""
-cleanup_polecat_run() {
-  _rc=\$?
-  if [ -n "\$TRAPCMD" ]; then
-    eval "\$TRAPCMD"
-  fi
-  return "\$_rc"
+POLECAT_ARCH="$MINC_ARCH"
+POLECAT_CMD="$COMMAND"
+EOF
+
+  cat << 'EOF'
+polecat_usage() {
+  [ $# -ne 0 ] && echo "$*" 1>&2
+  cat << USAGE
+Self-executable MINCS polecat container
+  Bundled command : $POLECAT_CMD
+  Target arch     : $POLECAT_ARCH
+
+Usage: $SELF [runtime-options] [-- command-args...]
+Runtime options:
+  -h, --help               Show this help and detected ports/fds metadata
+  --info                   Show bundled metadata only
+  -b, --bind HOST[:CONT[:ro]]
+                           Bind-mount host dir/file/socket into container
+  -p, --port HOST:CONT[:udp]
+                           Forward host port to container port (implies -n)
+  -n, --net [MODE]         Use network namespace (raw[,if]|dens|pasta|slirp4netns)
+  -e, --env KEY[=VAL]      Set environment variable inside container
+  -w, --workdir DIR        Set initial working directory inside container
+  -B, --background         Run container in background (logs in temp dir)
+  --name UTSNAME           Set container hostname
+  --dns IP                 Set DNS nameserver (repeatable)
+  --user UID[:GID]         Run as specified UID[:GID]
+  --readonly               Mount container rootfs read-only
+  --no-new-privs           Enable PR_SET_NO_NEW_PRIVS
+  --nocaps CAPS            Drop capabilities via setpriv
+  --arch, --cross ARCH     Override QEMU user-mode target architecture
+  --debug                  Enable debug tracing (set -x)
+  --                       Pass remaining arguments to bundled command
+USAGE
+  show_trapped_meta
+  exit $#
 }
-trap cleanup_polecat_run EXIT
+
+show_trapped_meta() {
+  if [ -n "$POLECAT_PORTS_INFO" ]; then
+    printf "\nDetected listening ports/sockets (during build):\n%s\n" "$POLECAT_PORTS_INFO"
+  fi
+  if [ -n "$POLECAT_FDS_INFO" ]; then
+    printf "\nDetected open files/pipes (during build):\n%s\n" "$POLECAT_FDS_INFO"
+  fi
+}
+
+qemuarch() {
+  case "$1" in
+    amd64|x86_64) echo x86_64 ;;
+    i[3456]86|386) echo i386 ;;
+    arm|armv7l|armel|armhf) echo arm ;;
+    arm64|aarch64) echo aarch64 ;;
+    ppc64|ppc64le|ppc64el|powerpc) echo ppc64le ;;
+    riscv64|riscv) echo riscv64 ;;
+    loongarch64|loongarch) echo loongarch64 ;;
+    s390|s390x) echo s390x ;;
+  esac
+}
+
+resolve_cross_qemu() {
+  _entry="/proc/sys/fs/binfmt_misc/qemu-$1"
+  if [ ! -r "$_entry" ]; then
+    echo "Error: $_entry not found. Install qemu-user-static/qemu-user-binfmt to run $1 bundles on $(uname -m)." 1>&2
+    return 1
+  fi
+  _flags=$(awk '/^flags:/{print $2}' "$_entry")
+  case "$_flags" in
+    *F*) return 0 ;;
+  esac
+  awk '/^interpreter /{print $2}' "$_entry"
+}
+
+abspath() {
+  if [ -d "$1" ]; then
+    (cd "$1" && pwd)
+  elif [ -e "$1" ]; then
+    (cd "$(dirname "$1")" && printf "%s/%s\n" "$(pwd)" "$(basename "$1")")
+  else
+    return 1
+  fi
+}
+
+abspath2() {
+  if [ $# -eq 2 ]; then
+    printf "%s:%s\n" "$(abspath "$1")" "$2"
+  else
+    _abs=$(abspath "$1")
+    printf "%s:%s\n" "$_abs" "$_abs"
+  fi
+}
+
+rm_rf_safe() {
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
+}
+EOF
+
+  printf "POLECAT_PORTS_INFO='"
+  printf "%s" "$PORTS_META" | sed "s/'/'\\\\''/g"
+  printf "'\n"
+  printf "POLECAT_FDS_INFO='"
+  printf "%s" "$FDS_META" | sed "s/'/'\\\\''/g"
+  printf "'\n"
+
+  cat << 'EOF'
 export MINC_DEBUG_PREFIX=
 export MINC_RWBIND=
 export MINC_OPT_PTY=""
@@ -263,7 +517,7 @@ export MINC_CPUMASK=
 export MINC_NETNS=
 export MINC_NETMODE=
 export MINC_PIVOT=0
-[ -n "\${MINC_DEBUG:-}" ] || export MINC_DEBUG=
+[ -n "${MINC_DEBUG:-}" ] || export MINC_DEBUG=
 export MINC_USE_DEV=
 export MINC_MNT_DEBUGFS=
 export MINC_UTSNAME=
@@ -290,39 +544,209 @@ export MINC_READONLY=0
 export MINC_NO_NEW_PRIVS=0
 export MINC_DNS=
 export MINC_X11=0
-export MINC_BASEDIR=\$PLCDIR/rootfs
-export MINC_TMPDIR=\$PLCDIR/tmp
-mkdir "\$MINC_BASEDIR" "\$MINC_TMPDIR"
-if [ "\$(id -u)" -eq 0 ]; then
-  mount -t squashfs -o ro,loop,offset=\$OFFS "\$SELF" "\$MINC_BASEDIR"
-  TRAPCMD="umount \"\$MINC_BASEDIR\";\$TRAPCMD"
+export MINC_PORT_MAP=
+export MINC_BACKGROUND=
+export MINC_ARCH="$POLECAT_ARCH"
+USER_SPECIFIED=0
+
+while [ $# -ne 0 ]; do
+  case "$1" in
+    --)
+      shift 1
+      break
+      ;;
+    -h|--help)
+      polecat_usage
+      ;;
+    --info)
+      echo "Bundled command : $POLECAT_CMD"
+      echo "Target arch     : $POLECAT_ARCH"
+      show_trapped_meta
+      exit 0
+      ;;
+    -b|--bind)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      bind_arg=$2
+      bind_mode=
+      case "$bind_arg" in
+        *:ro) bind_mode=":ro"; bind_arg=${bind_arg%:ro} ;;
+        *:rw) bind_arg=${bind_arg%:rw} ;;
+      esac
+      host_path=${bind_arg%%:*}
+      cont_path=${bind_arg#*:}
+      if [ "$host_path" != "$bind_arg" ]; then
+        bind_spec=$(abspath2 "$host_path" "$cont_path")
+      else
+        bind_spec=$(abspath2 "$host_path")
+      fi
+      export MINC_RWBIND="$MINC_RWBIND ${bind_spec}${bind_mode}"
+      shift 2
+      ;;
+    -p|--port)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_PORT_MAP="$2 $MINC_PORT_MAP"
+      export MINC_NETNS="minc$$"
+      export MINC_NETMODE="dens"
+      shift 2
+      ;;
+    -n|--net)
+      export MINC_NETNS="minc$$"
+      shift 1
+      if [ $# -ne 0 ]; then
+        case "$1" in
+          raw*|dens|pasta|slirp4netns)
+            export MINC_NETMODE="$1"
+            shift 1
+            ;;
+        esac
+      fi
+      ;;
+    -e|--env)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      case "$2" in
+        *=*) _env_entry=$2 ;;
+        *)
+          _env_val=$(eval "printf '%s' \"\${$2:-}\"")
+          _env_entry="$2=$_env_val"
+          ;;
+      esac
+      if [ -n "$MINC_ENV_LIST" ]; then
+        MINC_ENV_LIST="$MINC_ENV_LIST
+$_env_entry"
+      else
+        MINC_ENV_LIST="$_env_entry"
+      fi
+      export MINC_ENV_LIST
+      shift 2
+      ;;
+    -w|--workdir)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_WORKDIR="$2"
+      shift 2
+      ;;
+    -B|--background)
+      export MINC_BACKGROUND=":;: 'Exit.';:"
+      shift 1
+      ;;
+    --name)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_UTSNAME="$2"
+      shift 2
+      ;;
+    --dns)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_DNS="${MINC_DNS:+${MINC_DNS} }$2"
+      shift 2
+      ;;
+    --user)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_USERSPEC="$2"
+      USER_SPECIFIED=1
+      shift 2
+      ;;
+    --readonly)
+      export MINC_READONLY=1
+      shift 1
+      ;;
+    --no-new-privs)
+      export MINC_NO_NEW_PRIVS=1
+      shift 1
+      ;;
+    --nocaps)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      export MINC_DROPCAPS="$2"
+      shift 2
+      ;;
+    --arch|--cross)
+      [ $# -ge 2 ] || polecat_usage "Error: $1 requires an argument"
+      MINC_ARCH=$(qemuarch "$2")
+      [ -n "$MINC_ARCH" ] || polecat_usage "Error: unsupported arch: $2"
+      export MINC_ARCH
+      shift 2
+      ;;
+    --debug)
+      set -x
+      export MINC_DEBUG=1
+      shift 1
+      ;;
+    -*)
+      polecat_usage "Error: unknown option: $1 (use -- before application arguments)"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+# Auto-enable QEMU user-mode emulation when host architecture differs from bundle arch
+_host_qarch=$(qemuarch "$(uname -m)" 2>/dev/null || uname -m)
+if [ -n "$MINC_ARCH" ] && [ "$MINC_ARCH" != "$_host_qarch" ]; then
+  MINC_CROSS_QEMU=$(resolve_cross_qemu "$MINC_ARCH") || exit 1
+  export MINC_CROSS_QEMU
+fi
+
+TOTAL=$(stat --format=%s "$SELF")
+OFFS=$((TOTAL - SIZE))
+PLCDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/polecat-run-XXXXXXXX")
+TRAPCMD="rm -rf \"$PLCDIR\" 2>/dev/null || unshare --user --map-root-user --map-auto rm -rf \"$PLCDIR\" 2>/dev/null || rm -rf \"$PLCDIR\""
+cleanup_polecat_run() {
+  _rc=$?
+  if [ -n "$TRAPCMD" ]; then
+    eval "$TRAPCMD"
+  fi
+  return "$_rc"
+}
+trap cleanup_polecat_run EXIT
+
+export MINC_BASEDIR=$PLCDIR/rootfs
+export MINC_TMPDIR=$PLCDIR/tmp
+mkdir "$MINC_BASEDIR" "$MINC_TMPDIR"
+
+if [ "$(id -u)" -eq 0 ]; then
+  mount -t squashfs -o ro,loop,offset=$OFFS "$SELF" "$MINC_BASEDIR"
+  TRAPCMD="umount \"$MINC_BASEDIR\"; $TRAPCMD"
 else
   # Rootless execution: mount SquashFS via squashfuse or extract via unsquashfs.
-  # Minimal polecat bundles typically omit setpriv, so run in virtual-root mode
-  # (MINC_USERSPEC=0) where minc-leash can exec directly without setpriv.
+  # Minimal polecat bundles typically omit setpriv, so default to virtual-root
+  # mode (MINC_USERSPEC=0) unless --user was specified explicitly.
   export MINC_ROOTLESS=1
   export MINC_NOPRIV=1
-  export MINC_USERSPEC=0
+  MINC_HOST_UID=$(id -u)
+  MINC_HOST_GID=$(id -g)
+  export MINC_HOST_UID MINC_HOST_GID
+  if [ "$USER_SPECIFIED" -eq 0 ]; then
+    export MINC_USERSPEC=0
+  fi
   if command -v squashfuse > /dev/null 2>&1; then
-    squashfuse -o "offset=\$OFFS" "\$SELF" "\$MINC_BASEDIR"
+    squashfuse -o "offset=$OFFS" "$SELF" "$MINC_BASEDIR"
     if command -v fusermount3 > /dev/null 2>&1; then
-      TRAPCMD="fusermount3 -u \"\$MINC_BASEDIR\";\$TRAPCMD"
+      TRAPCMD="fusermount3 -u \"$MINC_BASEDIR\"; $TRAPCMD"
     else
-      TRAPCMD="fusermount -u \"\$MINC_BASEDIR\";\$TRAPCMD"
+      TRAPCMD="fusermount -u \"$MINC_BASEDIR\"; $TRAPCMD"
     fi
   elif command -v unsquashfs > /dev/null 2>&1; then
-    tail -c +\$((OFFS + 1)) "\$SELF" > "\$PLCDIR/rootfs.sfs"
-    unsquashfs -f -d "\$MINC_BASEDIR" "\$PLCDIR/rootfs.sfs" > /dev/null
-    rm -f "\$PLCDIR/rootfs.sfs"
+    tail -c +$((OFFS + 1)) "$SELF" > "$PLCDIR/rootfs.sfs"
+    unsquashfs -f -d "$MINC_BASEDIR" "$PLCDIR/rootfs.sfs" > /dev/null
+    rm -f "$PLCDIR/rootfs.sfs"
   else
     echo "Error: Rootless polecat requires squashfuse or unsquashfs." 1>&2
     exit 1
   fi
 fi
+
+if [ -n "$MINC_BACKGROUND" ]; then
+  export MINC_BACKGROUND="$TRAPCMD"
+  TRAPCMD=
+  setsid sh "$MINC_BASEDIR/opt/libexec/minc-exec" $POLECAT_CMD "$@" 1> "$PLCDIR/log" 2> "$PLCDIR/debug" < /dev/null &
+  echo "Run polecat container in background. Dir: $PLCDIR Log: $PLCDIR/log"
+  exit 0
+fi
+
 trap '' INT
-sh "\$MINC_BASEDIR/opt/libexec/minc-exec" $COMMAND
-exit \$?
+sh "$MINC_BASEDIR/opt/libexec/minc-exec" $POLECAT_CMD "$@"
+exit $?
 EOF
+} > "$MINC_TMPDIR/polecat.sh"
 
 cat "$MINC_TMPDIR/polecat.sh" "$SFS" > "$TARGET_OUT"
 chmod a+x "$TARGET_OUT"
