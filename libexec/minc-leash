@@ -273,7 +273,9 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   rmdir /.orig 2>/dev/null ||:
   if [ "${MINC_READONLY:-0}" -ne 0 ]; then
     :;: 'Remount container rootfs read-only after pivot_root cleanup';:
-    mount -n -o remount,ro / 2>/dev/null || mount -n -o remount,ro,bind / 2>/dev/null ||:
+    # Prefer remount,ro,bind so only this mount entry becomes read-only without
+    # flipping MS_RDONLY on the underlying superblock (important in -D / --qemu).
+    mount -n -o remount,ro,bind / 2>/dev/null || mount -n -o remount,ro / 2>/dev/null ||:
   fi
   cd "${WORKDIR:-/}"
 
