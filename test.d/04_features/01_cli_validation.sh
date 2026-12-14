@@ -21,6 +21,9 @@
 
 # marten subcommands without required args should fail cleanly
 ! ./marten pull
+! ./marten pull --arch
+! ./marten pull --arch arm64
+! ./marten pull --arch invalidarch alpine
 ! ./marten import
 ! ./marten commit
 ! ./marten rm
@@ -30,16 +33,23 @@
 # polecat without rootdir after option should fail cleanly
 ! ./polecat -f tgz
 ! ./polecat -o
+! ./polecat --arch
+! ./polecat --arch invalidarch / /bin/true
 
 # install.sh default user install ($HOME/.local) and --skill / --uninstall test
 INST_HOME=$(mktemp -d "$SHARED_DIR/inst-home-XXXXXX")
 HOME="$INST_HOME" ./install.sh --skill
 [ -x "$INST_HOME/.local/bin/minc" ]
 [ -x "$INST_HOME/.local/bin/marten" ]
+[ -x "$INST_HOME/.local/bin/polecat" ]
 [ -x "$INST_HOME/.local/libexec/minc-exec" ]
-[ -f "$INST_HOME/.gemini/config/skills/minc-sandbox/SKILL.md" ]
+for _sk in minc-sandbox minc-polecat minc-service minc-cross-arch; do
+  [ -f "$INST_HOME/.gemini/config/skills/$_sk/SKILL.md" ]
+done
 grep -q "^LIBEXEC=$INST_HOME/.local/libexec\$" "$INST_HOME/.local/bin/minc"
 HOME="$INST_HOME" ./install.sh --uninstall --skill
 [ ! -e "$INST_HOME/.local/bin/minc" ]
-[ ! -e "$INST_HOME/.gemini/config/skills/minc-sandbox" ]
+for _sk in minc-sandbox minc-polecat minc-service minc-cross-arch; do
+  [ ! -e "$INST_HOME/.gemini/config/skills/$_sk" ]
+done
 rm -rf "$INST_HOME"
