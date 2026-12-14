@@ -82,7 +82,7 @@ By default, `install.sh` installs MINCS for the current user under `$HOME/.local
  $ ./install.sh
 ```
 
-To also install the Antigravity agent skill (`minc-sandbox`) into `~/.gemini/config/skills/minc-sandbox`:
+To also install the MINCS Antigravity agent skills (`minc-sandbox`, `minc-polecat`, `minc-service`, `minc-cross-arch`) into `~/.gemini/config/skills/`:
 
 ```sh
  $ ./install.sh --skill
@@ -194,8 +194,8 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 * import *DIR*|*DOCKERIMAGE*  
 	Import DIR or DOCKERIMAGE as an image
 
-* pull *DOCKERTAG*  
-	Import Docker image from dockerhub (without docker)
+* pull *[--arch ARCH] [--name NAME] DOCKERTAG*  
+	Import Docker image from dockerhub (without docker; supports cross-arch OCI manifests)
 
 * commit *UUID*  
 	Commit specified container to image
@@ -278,20 +278,34 @@ d4fceeeb758e5103c39daf44c73404bf476ef6fd6b7a9a11e2260fcc1797c806
 * -o or --output *FILE*  
        Output to FILE instead of *polecat-out.sh*
 
+* -s or --script *FILE*  
+       Use FILE as build script (`COMMAND`, `MKDIRS`, `RMDIRS`, `install_command()`, and optional non-interactive `test_command()`)
+
+* -f or --format *FORMAT*  
+       Output format: `sh` (default self-executable), `squashfs`/`sfs`, or `tgz`
+
+* --arch / --cross *ARCH*  
+       Build a cross-architecture bundle (uses `qemu-user-static` on foreign hosts, runs natively on matching hosts)
+
+* --ignore-state  
+       Ignore non-zero exit status during dependency trapping (useful for servers stopped by signal)
+
 ### Examples
 
-To build an executable debian stable container, run a debootstrap on
-a directory and run polecat.
+To build an executable container (works both as root and rootless):
 
 ```sh
- $ sudo debootstrap stable debroot
- $ sudo polecat debroot /bin/bash
+ $ polecat -o ./my-ps.sh / /bin/ps
 ```
 
-You'll see the `polecat-out.sh` in current directory, that is
-a self-executable binary. So, you can just run it.
+You'll see `my-ps.sh` in the current directory, which is a self-executable
+container accepting `minc`-compatible runtime flags (`-b`, `-p`, `-n`, `-B`,
+`-e`, `-w`, `--readonly`, `--arch`, `-- <args>`):
 
-` ./polecat-out.sh`
+```sh
+ $ ./my-ps.sh --info
+ $ ./my-ps.sh -B -p 18080:8080 -b ./sock:/run/app
+```
 
 ## Ermine
 

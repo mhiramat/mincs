@@ -98,7 +98,7 @@ and running container lifecycles.
 | :--- | :--- | :--- |
 | `lc` / `list` | `minc-farm lc` | List containers with ID, PID, live `STATUS` (`RUNNING`/`STOPPED`), and name |
 | `li` / `images` | `minc-farm li` | List images with ID, disk usage, and name/tag |
-| `pull [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Pull multi-arch OCI / Docker v2 image from Docker Hub and import each layer |
+| `pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Pull native or cross-arch OCI / Docker v2 image from Docker Hub and import each layer |
 | `import DIR\|ARCHIVE` | `minc-farm import` | Import a directory or `docker save` archive (`manifest.json` or legacy `repositories`) |
 | `commit UUID` | `minc-farm commit` | Commit a container's OverlayFS `storage/` upper layer as a new image layer |
 | `rm UUID` | `minc-farm rm` | Remove a container (using `rm_rf_safe`) |
@@ -130,15 +130,22 @@ actually accesses into a portable SquashFS image or self-executing shell
 script (`polecat-out.sh`).
 
 ### Build Pipeline
-1. **Workspace & runtime embedding**: Mounts the source rootfs (directory or
-   `minc-farm` image stack) via `minc-coat` and copies `libexec/minc*` into
-   `/opt/libexec/` inside the container overlay.
+1. **Workspace & runtime embedding (root & rootless)**: Automatically enables
+   rootless virtual-root mode when run as non-root. Copies `libexec/minc*`
+   directly into `$MINC_TMPDIR/storage/opt/libexec/` without requiring a host
+   OverlayFS mount, and optionally resolves `--arch`/`--cross` via
+   `binfmt_misc`.
 2. **Optional scripted installation (`-s SCRIPT`)**: Sources the build script,
    runs `install_command` inside the container via `minc-exec`, then traces the
-   application with `minc-trapper` and applies `MKDIRS`/`RMDIRS`.
+   application with `minc-trapper`. If `test_command()` is defined, `polecat`
+   drives non-interactive server testing automatically, snapshots listening
+   ports (`netstat`) and open fds (`/proc/<PID>/fd`), and stops the container
+   cleanly before applying `MKDIRS`/`RMDIRS`.
 3. **Dependency trapping**: Without `-s`, invokes `minc-trapper` directly on the
-   target command to capture all opened files, ELF `NEEDED` libraries, and
-   `PT_INTERP` loaders into `$MINC_TMPDIR/storage/`.
+   target command to capture opened files, `/proc/<PID>/fd` files/pipes,
+   `netstat` listening ports/Unix sockets, architecture-independent ELF `NEEDED`
+   libraries (`readelf -d`), and `PT_INTERP` loaders into `$MINC_TMPDIR/storage/`,
+   cleaning OverlayFS whiteouts and transient sockets before packing.
 4. **Packaging (`-f sh|squashfs|sfs|tgz`)**:
    - `tgz`: creates a gzipped tarball of the minimal rootfs.
    - `squashfs`/`sfs`: packs with `mksquashfs`.
@@ -146,15 +153,21 @@ script (`polecat-out.sh`).
      SquashFS payload and marks the combined file executable.
 
 ### Self-Executing Stub Implementation
-At runtime, the generated `.sh` calculates `OFFS=$((TOTAL - SIZE))` to locate
-its appended SquashFS image:
+At runtime, the generated `.sh` parses `minc`-compatible runtime flags
+(`-b/--bind`, `-p/--port`, `-n/--net`, `-e/--env`, `-w/--workdir`,
+`-B/--background`, `--name`, `--dns`, `--user`, `--readonly`, `--no-new-privs`,
+`--nocaps`, `--arch`/`--cross`, `--info`, `-- <cmd-args>`), embeds the detected
+ports/fds metadata, auto-enables `binfmt_misc` QEMU emulation when the host
+architecture differs from `POLECAT_ARCH`, and calculates `OFFS=$((TOTAL - SIZE))`
+to locate its appended SquashFS image:
 - **Root mode**: loop-mounts the embedded SquashFS with
   `mount -t squashfs -o ro,loop,offset=$OFFS "$SELF" "$MINC_BASEDIR"`, overlays
   it via `minc-coat`, and launches `minc-exec`.
 - **Rootless mode**: automatically sets `MINC_ROOTLESS=1` and mounts via
   `squashfuse -o offset=$OFFS` (cleaned up with `fusermount3 -u` /
   `fusermount -u`), or extracts via `tail -c +$((OFFS + 1))` + `unsquashfs`
-  when `squashfuse` is unavailable.
+  when `squashfuse` is unavailable (deferring cleanup to `MINC_BACKGROUND`
+  when `-B` is active).
 
 ---
 

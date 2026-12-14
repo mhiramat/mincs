@@ -158,7 +158,7 @@ Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.1
 `curl` と `jq` のみを使って Docker Hub Registry HTTP API v2 からマニフェスト、`config.json`、レイヤー blob をダウンロードします。
 
 ### 実装詳細
-- `uname -m` を OCI プラットフォーム名（`amd64`, `arm64`, `arm`, `386`, `ppc64le`, `riscv64`, `s390x`, `loongarch64`）へ変換します。
+- `MINC_PULL_ARCH`（未指定時はホストの `uname -m`）を OCI プラットフォーム名（`amd64`, `arm64`, `arm`（`v7`/`v5` variant 対応）, `386`, `ppc64le`, `riscv64`, `s390x`, `loongarch64`）へ変換します。
 - `auth.docker.io` から匿名 Bearer トークンを取得し、OCI Image Index・Docker Manifest List・OCI/Docker v2 Manifest に対応する `Accept` ヘッダでマニフェストを取得します。
 - マルチアーキ Index（`.manifests != null`）の場合は一致する `linux/<arch>` のサブマニフェストへ解決し、`config.json` と `.layers[].digest` の全 blob を保存します。
 
@@ -170,9 +170,9 @@ Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.1
 `polecat` が生成する最小コンテナ向けに、コマンド実行時に必要なファイル・共有ライブラリ・動的ローダを自動収集します。
 
 ### 実装詳細
-1. `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"` を付けて `minc-exec` 内でコマンドを 1 回実行します。
-2. `minc-coat` で元 rootfs をマウントし、トレースされた全ファイル（シンボリックリンク先も再帰追跡）を `$MINC_TMPDIR/storage` へコピーします。
-3. コピー済み ELF ファイルから `objdump -p`（`NEEDED`）と `readelf -l`（`PT_INTERP`）を抽出し、`chroot "$MINC_TMPDIR/root" ldconfig -p` で実体パスを解決して推移的依存が尽きるまで反復コピーします。
+1. ホスト呼び出し元の既存 FD を除外リストとして記録し、バックグラウンド監視サンプラを起動したうえで `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"` を付けて `minc-exec` 内でコマンドを実行します。
+2. コンテナのプロセスツリー稼働中（および `--inspect` 呼び出し時）に、`netstat -lntup`/`-lnxp`（`ss`・`/proc/<PID>/net/*` フォールバック付き）で待受 TCP/UDP ポートと Unix ドメインソケットを `$MINC_TMPDIR/trapped.ports` へ、`/proc/<PID>/fd/*` で開いているファイル・名前付き FIFO・パイプ・ソケットを `$MINC_TMPDIR/trapped.fds` へ記録します。
+3. ルートレス時は自動的に `unshare -m --map-root-user [--map-auto]` 内に入り、`minc-coat` で元 rootfs をマウントしてトレース／FD 検出済みファイルをステージングディレクトリへコピー後、アーキテクチャ非依存の `readelf -d`（`objdump -p` フォールバック）と `readelf -l`、`chroot "$MINC_TMPDIR/root" ldconfig -p` で推移的依存ライブラリを解決して `$MINC_TMPDIR/storage` へマージします。
 
 ---
 

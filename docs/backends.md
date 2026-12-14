@@ -284,8 +284,9 @@ Downloads image manifests, config JSON, and layer tarballs directly from Docker
 Hub Registry HTTP API v2 using only `curl` and `jq`.
 
 ### Implementation Details
-- Maps `uname -m` to OCI platform architectures (`amd64`, `arm64`, `arm`, `386`,
-  `ppc64le`, `riscv64`, `s390x`, `loongarch64`).
+- Maps `MINC_PULL_ARCH` (or host `uname -m`) to OCI platform architectures
+  (`amd64`, `arm64`, `arm` with `v7`/`v5` variant matching, `386`, `ppc64le`,
+  `riscv64`, `s390x`, `loongarch64`).
 - Obtains an anonymous Bearer pull token from `auth.docker.io`.
 - Requests manifests with `Accept` headers covering OCI Image Indexes, Docker
   Manifest Lists, OCI Image Manifests, and Docker v2 Manifests.
@@ -302,15 +303,21 @@ Automatically discovers the minimal set of files, shared libraries, and dynamic
 linkers required to run a command inside an isolated `polecat` bundle.
 
 ### Implementation Details
-1. Runs the target command inside `minc-exec` with
-   `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"`.
-2. Mounts the source rootfs via `minc-coat` and copies every file path opened
-   in `$TRACEOUT` into `$MINC_TMPDIR/storage`, recursively following symlinks
-   (`mincinst`).
-3. Scans all copied ELF files with `objdump -p` (`NEEDED` shared libraries) and
-   `readelf -l` (`PT_INTERP` dynamic loader), resolves library paths via
-   `chroot "$MINC_TMPDIR/root" ldconfig -p`, and iterates until transitive
-   shared-library dependencies are satisfied.
+1. Snapshots host caller FDs to ignore inherited descriptors, starts a
+   background runtime sampler, and runs the target command inside `minc-exec`
+   with `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"`.
+2. While the container process tree is alive (and on explicit `--inspect`
+   calls), inspects listening TCP/UDP ports and Unix domain sockets via
+   `netstat -lntup`/`-lnxp` (with `ss` and `/proc/<PID>/net/*` fallbacks) into
+   `$MINC_TMPDIR/trapped.ports`, and inspects `/proc/<PID>/fd/*` to record open
+   files, named FIFOs, anonymous pipes, and sockets into
+   `$MINC_TMPDIR/trapped.fds`.
+3. Mounts the source rootfs via `minc-coat` (entering `unshare -m --map-root-user [--map-auto]`
+   automatically in rootless mode), copies all traced and FD-discovered files
+   (following symlinks) into `$MINC_TMPDIR/trapped`, scans ELF `NEEDED`
+   libraries with architecture-independent `readelf -d` (fallback `objdump -p`)
+   and `PT_INTERP` with `readelf -l`, resolves transitive libraries via
+   `chroot "$MINC_TMPDIR/root" ldconfig -p`, and merges into `$MINC_TMPDIR/storage`.
 
 ---
 

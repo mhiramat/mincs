@@ -61,7 +61,7 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 | :--- | :--- | :--- |
 | `lc` / `list` | `minc-farm lc` | コンテナ一覧（ID、PID、`kill -0` による `RUNNING`/`STOPPED`、名前）を表示 |
 | `li` / `images` | `minc-farm li` | イメージ一覧（ID、ディスク使用量、名前／タグ）を表示 |
-| `pull [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Docker Hub からマルチアーキ OCI / Docker v2 イメージを取得し各レイヤーを登録 |
+| `pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Docker Hub からネイティブ／異アーキテクチャの OCI / Docker v2 イメージを取得し各レイヤーを登録 |
 | `import DIR\|ARCHIVE` | `minc-farm import` | ディレクトリまたは `docker save` アーカイブ（`manifest.json` / 旧 `repositories`）を取り込み |
 | `commit UUID` | `minc-farm commit` | コンテナの OverlayFS `storage/` 差分を新規イメージレイヤーとして確定 |
 | `rm UUID` | `minc-farm rm` | コンテナを削除（`rm_rf_safe` で subuid ファイルにも対応） |
@@ -84,18 +84,18 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 **役割**: 単一アプリケーションと、その実行時に実際に参照されたファイル・共有ライブラリだけを抽出し、持ち運び可能な SquashFS イメージまたは自己実行型シェルスクリプト（`polecat-out.sh`）を生成します。
 
 ### ビルドパイプライン
-1. **作業環境とランタイム埋め込み**: 元の rootfs（ディレクトリまたは `minc-farm` イメージスタック）を `minc-coat` でマウントし、`libexec/minc*` をコンテナ内 `/opt/libexec/` にコピーします。
-2. **スクリプトによるインストール（`-s SCRIPT` 指定時）**: ビルドスクリプトを読み込んで `install_command` をコンテナ内で実行後、`minc-trapper` でテスト実行をトレースし、`MKDIRS`/`RMDIRS` を適用します。
-3. **依存ファイル収集**: `-s` 未指定時は直接 `minc-trapper` を実行し、オープンされた全ファイル・ELF `NEEDED` ライブラリ・`PT_INTERP` ローダを `$MINC_TMPDIR/storage/` へ収集します。
+1. **作業環境とランタイム埋め込み（root・ルートレス両対応）**: 非 root 実行時は自動的にルートレス仮想 root モードへ切り替わり、ホスト側 OverlayFS マウントを行わず `$MINC_TMPDIR/storage/opt/libexec/` へ直接 `libexec/minc*` を配置します。`--arch`/`--cross` 指定時は `binfmt_misc` からクロス実行用インタプリタを解決します。
+2. **スクリプトによるインストール（`-s SCRIPT` 指定時）**: ビルドスクリプトを読み込んで `install_command` をコンテナ内で実行後、`minc-trapper` でテスト実行をトレースします。`test_command()` が定義されていれば非対話でサーバ試験、`netstat`＋`/proc/<PID>/fd` スナップショット取得、安全な停止までを自動実行し、`MKDIRS`/`RMDIRS` を適用します。
+3. **依存ファイル・ポート・FD 収集**: `-s` 未指定時は直接 `minc-trapper` を実行し、オープンされたファイル、`/proc/<PID>/fd` のファイル／パイプ、`netstat` による待受ポート／Unix ソケット、アーキテクチャ非依存の ELF `NEEDED` ライブラリ（`readelf -d`）、`PT_INTERP` ローダを `$MINC_TMPDIR/storage/` へ収集し、OverlayFS ホワイトアウトや一時ソケットを除去します。
 4. **パッケージング (`-f sh|squashfs|sfs|tgz`)**:
    - `tgz`: 最小 rootfs を `.tar.gz` 化。
    - `squashfs` / `sfs`: `mksquashfs` で SquashFS イメージ化。
    - `sh`（デフォルト）: SquashFS ペイロードの先頭に自己展開 POSIX シェルスタブを連結して実行権限を付与。
 
 ### 自己実行スタブの動作
-実行時、生成された `.sh` は `OFFS=$((TOTAL - SIZE))` で自身の末尾にある SquashFS オフセットを計算します：
+実行時、生成された `.sh` は `minc` 互換の実行時オプション（`-b/--bind`, `-p/--port`, `-n/--net`, `-e/--env`, `-w/--workdir`, `-B/--background`, `--name`, `--dns`, `--user`, `--readonly`, `--no-new-privs`, `--nocaps`, `--arch`/`--cross`, `--info`, `-- <cmd-args>`）を解釈し、検出済みポート／FD メタデータを内蔵します。ホストと `POLECAT_ARCH` が異なる場合は `binfmt_misc` 経由の QEMU 実行を自動有効化し、`OFFS=$((TOTAL - SIZE))` で末尾の SquashFS オフセットを計算します：
 - **root 実行時**: `mount -t squashfs -o ro,loop,offset=$OFFS "$SELF" "$MINC_BASEDIR"` でループバックマウントし、`minc-coat` 経由で `minc-exec` を起動します。
-- **ルートレス実行時**: 自動的に `MINC_ROOTLESS=1` を設定し、`squashfuse -o offset=$OFFS` で FUSE マウント（終了時は `fusermount3 -u` / `fusermount -u`）、`squashfuse` が無い環境では `tail -c +$((OFFS + 1))`＋`unsquashfs` で一時展開して起動します。
+- **ルートレス実行時**: 自動的に `MINC_ROOTLESS=1` を設定し、`squashfuse -o offset=$OFFS` で FUSE マウント（終了時は `fusermount3 -u` / `fusermount -u`）、`squashfuse` が無い環境では `tail -c +$((OFFS + 1))`＋`unsquashfs` で一時展開して起動します（`-B` 時は終了時アンマウントを `MINC_BACKGROUND` に委譲）。
 
 ---
 
