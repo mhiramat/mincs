@@ -46,3 +46,37 @@ printf "%s\n" "$UNET" | grep -q "user,id=net0"
 printf "%s\n" "$UNET" | grep -q "hostfwd=tcp::8080-:80"
 printf "%s\n" "$UNET" | grep -q "hostfwd=udp::5353-:53"
 printf "%s\n" "$UNET" | grep -q "hostfwd=tcp::9000-:9000"
+
+# Verify x86_64 fast-boot machine options (no unused SATA/SMBus/i8042/VGA)
+QEMU_OPT=
+prepare_arch x86_64
+printf "%s\n" "$QEMU_OPT" | grep -q "q35,sata=off,smbus=off,i8042=off,graphics=off"
+
+# End-to-end QEMU micro-VM checks when host QEMU and Ermine x86_64 image exist
+if [ "$(uname -m)" = "x86_64" ] && command -v qemu-system-x86_64 > /dev/null 2>&1 && \
+   [ -f ./libexec/ermine/vmlinuz.x86_64 ] && [ -f ./libexec/ermine/initramfs.x86_64 ]; then
+  # 1. Clean stdout (no CR, no SeaBIOS/iPXE/ANSI banner when qboot is present)
+  QOUT=$(./minc --qemu echo hello)
+  if find_qboot > /dev/null 2>&1; then
+    [ "$QOUT" = "hello" ]
+  else
+    printf "%s\n" "$QOUT" | grep -qx "hello"
+  fi
+
+  # 2. No spurious virtio-fs tag error in guest dmesg
+  QDMESG=$(./minc --qemu dmesg)
+  ! printf "%s\n" "$QDMESG" | grep -q "virtio-fs: tag <minc> not found"
+
+  # 3. Exit status propagation from guest command
+  _rc=0
+  ./minc --qemu sh -c 'exit 42' || _rc=$?
+  [ "$_rc" -eq 42 ]
+
+  # 4. Option forwarding (-e, -w, --name, --dns, --no-new-privs, --readonly)
+  QOPTS=$(./minc --qemu -e FOO=bar -w /tmp --name qemutest --dns 1.1.1.1 --no-new-privs \
+    sh -c 'printf "%s|%s|%s|%s|%s\n" "$FOO" "$(pwd)" "$(hostname)" "$(awk "/^nameserver/{print \$2; exit}" /etc/resolv.conf)" "$(awk "/^NoNewPrivs:/{print \$2}" /proc/self/status)"')
+  printf "%s\n" "$QOPTS" | grep -q "bar|/tmp|qemutest|1.1.1.1|1"
+
+  QRO=$(./minc --qemu --readonly sh -c 'touch /should_fail 2>/dev/null && echo WRITABLE || echo READONLY_OK')
+  printf "%s\n" "$QRO" | grep -q "READONLY_OK"
+fi

@@ -121,16 +121,46 @@ if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
   bindmount "$MINC_CROSS_QEMU"
 fi
 
+shell_quote() { # str
+  printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+}
+
 if [ -n "${MINC_QEMU:-}" ]; then
   :
   : 'Enter qemu-system or user-mode-linux container (ermine)'
   :
   # shellcheck disable=SC1090
   . "$MINCMOULT"
-  MINC_GUEST_OPT="-r /mnt/root --name $(hostname)"
+  MINC_GUEST_OPT="-r /mnt/root --name $(shell_quote "$(hostname)")"
   [ -n "${MINC_USE_DEV:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --usedev"
   [ -n "${MINC_MNT_DEBUGFS:-}" ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --debugfs"
   [ "${MINC_PIVOT:-0}" -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --pivot"
+  [ "${MINC_READONLY:-0}" -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --readonly"
+  [ "${MINC_NO_NEW_PRIVS:-0}" -ne 0 ] && MINC_GUEST_OPT="$MINC_GUEST_OPT --no-new-privs"
+  if [ -n "${MINC_DROPCAPS:-}" ]; then
+    MINC_GUEST_OPT="$MINC_GUEST_OPT --nocaps $(shell_quote "$MINC_DROPCAPS")"
+  fi
+  if [ -n "${MINC_WORKDIR:-}" ]; then
+    MINC_GUEST_OPT="$MINC_GUEST_OPT --workdir $(shell_quote "$MINC_WORKDIR")"
+  fi
+  if [ -n "${MINC_USERSPEC:-}" ]; then
+    MINC_GUEST_OPT="$MINC_GUEST_OPT --user $(shell_quote "$MINC_USERSPEC")"
+  fi
+  if [ -n "${MINC_ENV_LIST:-}" ]; then
+    while IFS= read -r _env_line; do
+      [ -n "$_env_line" ] || continue
+      MINC_GUEST_OPT="$MINC_GUEST_OPT -e $(shell_quote "$_env_line")"
+    done << EOF
+$MINC_ENV_LIST
+EOF
+  fi
+  if [ -r "$MINC_TMPDIR/resolv.conf" ]; then
+    while read -r _rk _rns _rrest; do
+      if [ "$_rk" = "nameserver" ] && [ -n "$_rns" ]; then
+        MINC_GUEST_OPT="$MINC_GUEST_OPT --dns $(shell_quote "$_rns")"
+      fi
+    done < "$MINC_TMPDIR/resolv.conf"
+  fi
 
   :;: 'Since host mounts overlayfs on rootfs, guest skips it.';:
   MINC_GUEST_OPT="$MINC_GUEST_OPT -D"
@@ -139,22 +169,38 @@ if [ -n "${MINC_QEMU:-}" ]; then
   # into a single executable name inside run.sh.
   if [ $# -ne 0 ]; then
     for _arg in "$@"; do
-      _quoted=$(printf "%s\n" "$_arg" | sed "s/'/'\\\\''/g")
-      MINC_GUEST_OPT="$MINC_GUEST_OPT '$_quoted'"
+      MINC_GUEST_OPT="$MINC_GUEST_OPT $(shell_quote "$_arg")"
     done
   fi
 
   :;: 'Prepare run.sh for qemu/um internal container';:
-  ROWS=$(tput lines 2>/dev/null || echo 24)
-  COLS=$(tput cols 2>/dev/null || echo 80)
-  echo "#!/bin/sh" > "$MINC_TMPDIR/run.sh"
-  echo "stty rows $ROWS; stty cols $COLS" >> "$MINC_TMPDIR/run.sh"
-  echo "minc $MINC_GUEST_OPT" >> "$MINC_TMPDIR/run.sh"
+  {
+    echo "#!/bin/sh"
+    if [ -t 1 ]; then
+      ROWS=$(tput lines 2>/dev/null || echo 24)
+      COLS=$(tput cols 2>/dev/null || echo 80)
+      echo "stty rows $ROWS cols $COLS 2>/dev/null ||:"
+    else
+      # Suppress serial TTY LF->CRLF translation so piped/captured stdout
+      # does not gain trailing CR characters.
+      echo "stty -onlcr 2>/dev/null ||:"
+    fi
+    echo "exec minc $MINC_GUEST_OPT"
+  } > "$MINC_TMPDIR/run.sh"
 
   user_bindmount
 
-  minc_moult "${MINC_ARCH:-}" "$MINC_TMPDIR" "ro quiet ${MINC_KERNEL_OPT:-}"
-  exit $? # failsafe
+  rm -f "$MINC_TMPDIR/exitcode"
+  _vm_rc=0
+  minc_moult "${MINC_ARCH:-}" "$MINC_TMPDIR" "ro quiet ${MINC_KERNEL_OPT:-}" || _vm_rc=$?
+  if [ -s "$MINC_TMPDIR/exitcode" ]; then
+    _cmd_rc=$(cat "$MINC_TMPDIR/exitcode")
+    case "$_cmd_rc" in
+      *[!0-9]*|"") ;;
+      *) exit "$_cmd_rc" ;;
+    esac
+  fi
+  exit "$_vm_rc"
 fi
 
 if [ ! -L "$RD/etc/mtab" ] && [ -e "$RD/etc/mtab" ]; then
