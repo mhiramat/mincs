@@ -375,11 +375,29 @@ else
   :;: 'Wash out internal MINC_* environment variables';:
   wash "^MINC_"
   apply_env_list "$ENV_LIST"
-  if [ -n "$BG" ]; then
+  if [ -n "$DEBUG_PREFIX" ]; then
+    # Run host-side tracer (e.g. strace from minc-trapper) as a child of PID 1
+    # rather than exec'ing into PID 1: in rootless mode, daemonized helpers such
+    # as fuse-overlayfs are reparented to PID 1, which would cause strace (as
+    # PID 1) to block forever waiting on fuse-overlayfs after the command exits.
+    _trace_rc=0
+    if [ -n "$BG" ]; then
+      # shellcheck disable=SC2086
+      $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1 &
+    else
+      # shellcheck disable=SC2086
+      $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" &
+    fi
+    _trace_pid=$!
+    trap 'kill -TERM "$_trace_pid" 2>/dev/null ||:' TERM
+    trap 'kill -INT "$_trace_pid" 2>/dev/null ||:' INT
+    wait "$_trace_pid" || _trace_rc=$?
+    exit "$_trace_rc"
+  elif [ -n "$BG" ]; then
     # shellcheck disable=SC2086
-    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1
+    exec $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1
   else
     # shellcheck disable=SC2086
-    exec $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@"
+    exec $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@"
   fi
 fi
