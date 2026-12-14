@@ -15,6 +15,10 @@ TRAPPER=$LIBEXEC/minc-trapper
 MINCFARM=$LIBEXEC/minc-farm
 OUTFILE=polecat-out
 FORMAT="sh"
+COMP="auto"
+KEEP_ENV=0
+EXCLUDE_CLI=
+TRAP_ENV_CLI=
 
 # Exit if any errors
 set -e
@@ -34,6 +38,10 @@ usage() { # [error messages]
   echo "    -f or --format <FORMAT> Output format (tgz, squashfs(sfs), sh)"
   echo "    -t or --tempdir <DIR>  Use DIR as working directory"
   echo "    --arch or --cross <ARCH> Build bundle for target architecture"
+  echo "    --comp <ALGO>          SquashFS compression (auto, zstd, gzip, lz4, lzo, xz, lzma, none)"
+  echo "    --exclude <PATTERN>    Exclude matching container paths from bundle (repeatable)"
+  echo "    -e or --env <KEY=VAL>  Set environment variable during trapping (repeatable)"
+  echo "    --keep-env             Keep host locale/proxy env vars during trapping"
   echo "    --ignore-state         Ignore non-zero exit during trapping stage"
   echo "    --debug                Enable debug tracing (set -x)"
   exit $#
@@ -76,6 +84,78 @@ rm_rf_safe() { # dir
     unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
   fi
   rm -rf "$1"
+}
+
+# Resolve mksquashfs compression flags (prefer zstd on auto when supported
+# by both mksquashfs and unsquashfs for faster rootless startup).
+resolve_squashfs_comp_opts() { # algo
+  _algo=${1:-auto}
+  if [ "$_algo" = "auto" ]; then
+    if mksquashfs -help 2>&1 | grep -qw zstd && \
+       { ! command -v unsquashfs > /dev/null 2>&1 || unsquashfs -help 2>&1 | grep -qw zstd; }; then
+      echo "-comp zstd"
+    else
+      echo "-comp gzip"
+    fi
+    return 0
+  fi
+  case "$_algo" in
+    none) echo "-noD -noI -noF -noX" ;;
+    zstd|gzip|lz4|lzo|xz|lzma) echo "-comp $_algo" ;;
+    *)
+      echo "Error: unsupported SquashFS compressor: $_algo" 1>&2
+      return 1
+      ;;
+  esac
+}
+
+# Append KEY=VAL entry to newline-delimited MINC_ENV_LIST
+append_minc_env() { # key=val
+  if [ -n "${MINC_ENV_LIST:-}" ]; then
+    MINC_ENV_LIST="$MINC_ENV_LIST
+$1"
+  else
+    MINC_ENV_LIST="$1"
+  fi
+  export MINC_ENV_LIST
+}
+
+# Sanitize host locale and proxy environment variables for deterministic
+# trapping and loopback test_command() calls, then apply TRAP_ENV / -e entries.
+prepare_trap_env() { # [extra_env_words]
+  if [ "$KEEP_ENV" -eq 0 ]; then
+    unset LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES \
+      LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT \
+      LC_IDENTIFICATION LANGUAGE \
+      HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy ||:
+    export LC_ALL=C
+    export LANG=C
+    export NO_PROXY="127.0.0.1,localhost"
+    export no_proxy="127.0.0.1,localhost"
+    append_minc_env "LC_ALL=C"
+    append_minc_env "LANG=C"
+    append_minc_env "NO_PROXY=127.0.0.1,localhost"
+    append_minc_env "no_proxy=127.0.0.1,localhost"
+  fi
+  if [ -n "${1:-}" ]; then
+    for _te in $1; do
+      case "$_te" in
+        *=*)
+          append_minc_env "$_te"
+          export "${_te%%=*}=${_te#*=}"
+          ;;
+      esac
+    done
+  fi
+  if [ -n "$TRAP_ENV_CLI" ]; then
+    while IFS= read -r _te; do
+      [ -n "$_te" ] || continue
+      append_minc_env "$_te"
+      export "${_te%%=*}=${_te#*=}"
+    done << EOF_TE
+$TRAP_ENV_CLI
+EOF_TE
+  fi
 }
 
 export MINC_DEBUG_PREFIX=
@@ -172,6 +252,40 @@ while [ $# -ne 0 ]; do
       CROSS_ARCH_REQUESTED=1
       shift 2
       ;;
+    --comp)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      case "$2" in
+        auto|zstd|gzip|lz4|lzo|xz|lzma|none) COMP=$2 ;;
+        *) usage "Error: unsupported SquashFS compressor: $2" ;;
+      esac
+      shift 2
+      ;;
+    --exclude)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      EXCLUDE_CLI="${EXCLUDE_CLI:+$EXCLUDE_CLI }$2"
+      shift 2
+      ;;
+    -e|--env)
+      [ $# -ge 2 ] || usage "Error: $1 requires an argument"
+      case "$2" in
+        *=*) _eentry=$2 ;;
+        *)
+          _eval=$(eval "printf '%s' \"\${$2:-}\"")
+          _eentry="$2=$_eval"
+          ;;
+      esac
+      if [ -n "$TRAP_ENV_CLI" ]; then
+        TRAP_ENV_CLI="$TRAP_ENV_CLI
+$_eentry"
+      else
+        TRAP_ENV_CLI="$_eentry"
+      fi
+      shift 2
+      ;;
+    --keep-env)
+      KEEP_ENV=1
+      shift 1
+      ;;
     --debug)
       set -x
       export MINC_DEBUG=1
@@ -243,20 +357,29 @@ cp "$LIBEXEC"/minc* "$UD/opt/libexec/"
 # Scripting mode
 if [ -n "$SCRIPT" ]; then
   [ -f "$SCRIPT" ] || usage "Error: build script not found: $SCRIPT"
+  SCRIPT_ABS="$(absdir "$(dirname "$SCRIPT")")/$(basename "$SCRIPT")"
   MKDIRS=
   RMDIRS=
   COMMAND=
+  EXCLUDE_PATHS=
+  TRAP_ENV=
+  SQUASHFS_COMP=
   # shellcheck disable=SC1090
-  . "$SCRIPT" || usage "Importing error: $SCRIPT"
+  . "$SCRIPT_ABS" || usage "Importing error: $SCRIPT"
   [ -n "$COMMAND" ] || usage "Error: COMMAND is not set in $SCRIPT"
-  cp "$SCRIPT" "$UD/opt/libexec/"
+  if [ "$COMP" = "auto" ] && [ -n "$SQUASHFS_COMP" ]; then
+    COMP=$SQUASHFS_COMP
+  fi
+  MINC_EXCLUDE_PATHS="${EXCLUDE_PATHS}${EXCLUDE_CLI:+${EXCLUDE_PATHS:+ }$EXCLUDE_CLI}"
+  export MINC_EXCLUDE_PATHS
+  cp "$SCRIPT_ABS" "$UD/opt/libexec/"
 
   if type install_command > /dev/null 2>&1; then
     # Build install script in upperdir
     cat > "$UD/install.sh" << EOF
 #!/bin/sh
 set -eu
-. /opt/libexec/$(basename "$SCRIPT")
+. /opt/libexec/$(basename "$SCRIPT_ABS")
 install_command
 EOF
     chmod a+x "$UD/install.sh"
@@ -267,6 +390,9 @@ EOF
     export MINC_TMPDIR
     "$MINCEXEC" /install.sh
   fi
+
+  # Sanitize host locale/proxy env and apply TRAP_ENV before trapping/testing
+  prepare_trap_env "$TRAP_ENV"
 
   # Testing / trapping phase
   trap '' TERM
@@ -284,10 +410,16 @@ EOF
       done
       _trc=0
       if [ -s "$MINC_TMPDIR/pid" ]; then
-        test_command || _trc=$?
+        _cpid=$(cat "$MINC_TMPDIR/pid" 2>/dev/null ||:)
+        if [ -z "$_cpid" ] || ! kill -0 "$_cpid" 2>/dev/null; then
+          _trc=1
+        else
+          # Execute test_command() in a fresh "sh -eu" process so POSIX "||"
+          # in the driver does not suppress set -e inside test_command().
+          sh -eu -c '. "$1"; test_command' _ "$SCRIPT_ABS" || _trc=$?
+        fi
         # Capture a final netstat + /proc/<PID>/fd snapshot before stopping
         "$TRAPPER" --inspect "$MINC_TMPDIR" 2>/dev/null ||:
-        _cpid=$(cat "$MINC_TMPDIR/pid" 2>/dev/null ||:)
         if [ -n "$_cpid" ]; then
           # Signal traced application descendants first so strace flushes its log cleanly
           "$TRAPPER" --stop "$MINC_TMPDIR" 2>/dev/null || kill -TERM "$_cpid" 2>/dev/null ||:
@@ -319,13 +451,14 @@ EOF
     "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" $COMMAND
   fi
 
+  # Remove test artifacts first (RMDIRS) before creating clean empty dirs (MKDIRS).
   # Note that this could cause directory traversal. Do not shoot your foot.
   echo "--- Preparing files ---"
-  if [ -n "$MKDIRS" ]; then
-    for i in $MKDIRS; do mkdir -p "$UD/$i"; done
-  fi
   if [ -n "$RMDIRS" ]; then
     for i in $RMDIRS; do rm -rf "${UD:?}/$i"; done
+  fi
+  if [ -n "$MKDIRS" ]; then
+    for i in $MKDIRS; do mkdir -p "$UD/$i"; done
   fi
   rm -f "$UD/install.sh"
   trap - INT
@@ -336,6 +469,9 @@ EOF
 else
   # Simple command execution
   [ $# -ge 1 ] || usage "Error: command is required when -s is not given"
+  MINC_EXCLUDE_PATHS=$EXCLUDE_CLI
+  export MINC_EXCLUDE_PATHS
+  prepare_trap_env ""
   COMMAND="$*"
   "$TRAPPER" -r "$ROOTFS" "$MINC_TMPDIR" "$@"
   RD=$MINC_TMPDIR/storage
@@ -379,7 +515,9 @@ case $FORMAT in
     exit 0
     ;;
   squashfs|sfs)
-    mksquashfs "$RD" "$TARGET_OUT" -noappend
+    SFS_COMP_OPTS=$(resolve_squashfs_comp_opts "$COMP")
+    # shellcheck disable=SC2086
+    mksquashfs "$RD" "$TARGET_OUT" -noappend $SFS_COMP_OPTS
     printf "done: " ; ls -sh "$TARGET_OUT"
     exit 0
     ;;
@@ -387,7 +525,9 @@ esac
 
 # Make a squashfs image
 SFS=$MINC_TMPDIR/rootfs.sfs
-mksquashfs "$RD" "$SFS" -noappend
+SFS_COMP_OPTS=$(resolve_squashfs_comp_opts "$COMP")
+# shellcheck disable=SC2086
+mksquashfs "$RD" "$SFS" -noappend $SFS_COMP_OPTS
 
 SIZE=$(stat --format=%s "$SFS")
 {
@@ -510,6 +650,78 @@ EOF
   printf "'\n"
 
   cat << 'EOF'
+# Resolve mksquashfs compression flags (prefer zstd on auto when supported
+# by both mksquashfs and unsquashfs for faster rootless startup).
+resolve_squashfs_comp_opts() { # algo
+  _algo=${1:-auto}
+  if [ "$_algo" = "auto" ]; then
+    if mksquashfs -help 2>&1 | grep -qw zstd && \
+       { ! command -v unsquashfs > /dev/null 2>&1 || unsquashfs -help 2>&1 | grep -qw zstd; }; then
+      echo "-comp zstd"
+    else
+      echo "-comp gzip"
+    fi
+    return 0
+  fi
+  case "$_algo" in
+    none) echo "-noD -noI -noF -noX" ;;
+    zstd|gzip|lz4|lzo|xz|lzma) echo "-comp $_algo" ;;
+    *)
+      echo "Error: unsupported SquashFS compressor: $_algo" 1>&2
+      return 1
+      ;;
+  esac
+}
+
+# Append KEY=VAL entry to newline-delimited MINC_ENV_LIST
+append_minc_env() { # key=val
+  if [ -n "${MINC_ENV_LIST:-}" ]; then
+    MINC_ENV_LIST="$MINC_ENV_LIST
+$1"
+  else
+    MINC_ENV_LIST="$1"
+  fi
+  export MINC_ENV_LIST
+}
+
+# Sanitize host locale and proxy environment variables for deterministic
+# trapping and loopback test_command() calls, then apply TRAP_ENV / -e entries.
+prepare_trap_env() { # [extra_env_words]
+  if [ "$KEEP_ENV" -eq 0 ]; then
+    unset LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES \
+      LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT \
+      LC_IDENTIFICATION LANGUAGE \
+      HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy ||:
+    export LC_ALL=C
+    export LANG=C
+    export NO_PROXY="127.0.0.1,localhost"
+    export no_proxy="127.0.0.1,localhost"
+    append_minc_env "LC_ALL=C"
+    append_minc_env "LANG=C"
+    append_minc_env "NO_PROXY=127.0.0.1,localhost"
+    append_minc_env "no_proxy=127.0.0.1,localhost"
+  fi
+  if [ -n "${1:-}" ]; then
+    for _te in $1; do
+      case "$_te" in
+        *=*)
+          append_minc_env "$_te"
+          export "${_te%%=*}=${_te#*=}"
+          ;;
+      esac
+    done
+  fi
+  if [ -n "$TRAP_ENV_CLI" ]; then
+    while IFS= read -r _te; do
+      [ -n "$_te" ] || continue
+      append_minc_env "$_te"
+      export "${_te%%=*}=${_te#*=}"
+    done << EOF_TE
+$TRAP_ENV_CLI
+EOF_TE
+  fi
+}
+
 export MINC_DEBUG_PREFIX=
 export MINC_RWBIND=
 export MINC_OPT_PTY=""
