@@ -22,7 +22,7 @@ usage() { # [error messages]
   echo "    stop UUID           Gracefully stop a running container (SIGTERM -> SIGKILL)"
   echo "    kill UUID [SIG]     Send a signal to a running container (default: KILL)"
   echo "    logs [-f] [--debug] UUID  Show container stdout/stderr log (-f to follow)"
-  echo "    pull [USER/]NAME[:TAG] Import a docker image from Dockerhub"
+  echo "    pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG] Import a docker image from Dockerhub"
   echo "    import DIR|IMAGE    Import DIR or Docker IMAGE as an image"
   echo "    commit UUID         Commit specified container to image"
   echo "    rename UUID NAME    Rename given UUID container to NAME"
@@ -157,7 +157,45 @@ import_docker() {
   exit 0
 }
 
+normalize_pull_arch() { # arch
+  case "$1" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    armv7l|arm|armhf|armel) echo arm ;;
+    i[3456]86|386) echo 386 ;;
+    ppc64le|ppc64el|ppc64|powerpc) echo ppc64le ;;
+    riscv64|riscv) echo riscv64 ;;
+    s390x|s390) echo s390x ;;
+    loongarch64|loongarch) echo loongarch64 ;;
+    *) return 1 ;;
+  esac
+}
+
 pull_docker() {
+  PULL_ARCH=
+  PULL_NAME=
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      --arch|--cross)
+        [ $# -ge 2 ] || usage "Error: $1 requires an architecture argument"
+        PULL_ARCH=$2
+        shift 2
+        ;;
+      --name)
+        [ $# -ge 2 ] || usage "Error: $1 requires a name argument"
+        PULL_NAME=$2
+        shift 2
+        ;;
+      -*)
+        usage "Error: unknown pull option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  [ $# -ge 1 ] || usage "Error: pull requires an image tag"
+
   TAG=${1##*:}
   NAME=${1%%:*}
   USER=${NAME%%/*}
@@ -168,10 +206,22 @@ pull_docker() {
   if [ -z "$USER" ] || [ "$USER" = "$NAME" ]; then
     NAME="library/$NAME"
   fi
-  echo "Trying to pull $NAME:$TAG"
+  IMG_NAME=${PULL_NAME:-${NAME##*/}}
+  if [ -n "$PULL_ARCH" ]; then
+    OCI_TARGET=$(normalize_pull_arch "$PULL_ARCH") || usage "Error: unsupported architecture: $PULL_ARCH"
+    OCI_HOST=$(normalize_pull_arch "$(uname -m)" 2>/dev/null || uname -m)
+    export MINC_PULL_ARCH="$PULL_ARCH"
+    if [ -z "$PULL_NAME" ] && [ "$OCI_TARGET" != "$OCI_HOST" ]; then
+      IMG_NAME="${NAME##*/}-${OCI_TARGET}"
+    fi
+    echo "Trying to pull $NAME:$TAG (linux/$OCI_TARGET)"
+  else
+    unset MINC_PULL_ARCH ||:
+    echo "Trying to pull $NAME:$TAG"
+  fi
   TMPDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/backyard-XXXXXX")
   "$MINCSMGL" "$NAME" "$TAG" "$TMPDIR"
-  echo "Pulled. Importing image: $NAME"
+  echo "Pulled. Importing image: $IMG_NAME"
   LASTID=$(jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | tail -n 1)
   LASTID=${LASTID##*:}
   jq -r '.layers[].digest' < "$TMPDIR/manifest.json" | while read -r d; do
@@ -179,7 +229,7 @@ pull_docker() {
     ID=${d##*:}
     extract_layer_tar "$tmproot" "$TMPDIR/$d"
     export MINC_IMPORT_UUID="$ID"
-    [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="${NAME##*/}"
+    [ "$ID" = "$LASTID" ] && export MINC_IMPORT_NAME="$IMG_NAME"
     "$MINCFARM" import "$tmproot"
     export MINC_BASE_UUID="$ID"
     rm_rf_safe "$tmproot"
@@ -316,7 +366,7 @@ case $cmd in
     ;;
   pull)
     [ $# -ge 1 ] || usage "Error: pull requires an image tag"
-    pull_docker "$1"
+    pull_docker "$@"
     ;;
   import)
     [ $# -ge 1 ] || usage "Error: import requires a directory or archive"

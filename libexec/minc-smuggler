@@ -1,17 +1,25 @@
 #!/bin/sh
 # minc-smuggler: Transfer images from Docker Registry server
 
-oci_arch() {
-  case "$(uname -m)" in
+oci_arch() { # [arch]
+  case "${1:-$(uname -m)}" in
     x86_64|amd64) echo amd64 ;;
     aarch64|arm64) echo arm64 ;;
     armv7l|arm|armhf|armel) echo arm ;;
-    i[3456]86) echo 386 ;;
-    ppc64le|ppc64el) echo ppc64le ;;
-    riscv64) echo riscv64 ;;
-    s390x) echo s390x ;;
-    loongarch64) echo loongarch64 ;;
-    *) uname -m ;;
+    i[3456]86|386) echo 386 ;;
+    ppc64le|ppc64el|ppc64|powerpc) echo ppc64le ;;
+    riscv64|riscv) echo riscv64 ;;
+    s390x|s390) echo s390x ;;
+    loongarch64|loongarch) echo loongarch64 ;;
+    *) printf "%s\n" "${1:-$(uname -m)}" ;;
+  esac
+}
+
+oci_variant() { # [arch]
+  case "${1:-$(uname -m)}" in
+    armv7l|armhf) echo v7 ;;
+    armel) echo v5 ;;
+    *) ;;
   esac
 }
 
@@ -60,8 +68,19 @@ cd "$DLDIR"
 echo "Downloading manifest.json"
 get_manifest "$REPO" "$TAG" "$TOKEN" > manifest.json
 if jq -e '.manifests != null' < manifest.json >/dev/null 2>&1; then
-  ARCH=$(oci_arch)
-  SUB_DIGEST=$(jq -r --arg arch "$ARCH" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' < manifest.json | head -n 1)
+  ARCH=$(oci_arch "${MINC_PULL_ARCH:-}")
+  VARIANT=$(oci_variant "${MINC_PULL_ARCH:-}")
+  SUB_DIGEST=
+  if [ -n "$VARIANT" ]; then
+    SUB_DIGEST=$(jq -r --arg arch "$ARCH" --arg var "$VARIANT" \
+      '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch and .platform.variant == $var) | .digest' \
+      < manifest.json | head -n 1)
+  fi
+  if [ -z "$SUB_DIGEST" ] || [ "$SUB_DIGEST" = "null" ]; then
+    SUB_DIGEST=$(jq -r --arg arch "$ARCH" \
+      '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' \
+      < manifest.json | head -n 1)
+  fi
   if [ -z "$SUB_DIGEST" ] || [ "$SUB_DIGEST" = "null" ]; then
     echo "Error: No linux/$ARCH manifest found for $REPO:$TAG" 1>&2
     exit 1
