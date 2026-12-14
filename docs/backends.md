@@ -313,10 +313,14 @@ linkers required to run a command inside an isolated `polecat` bundle.
    files, named FIFOs, anonymous pipes, and sockets into
    `$MINC_TMPDIR/trapped.fds`.
 3. Mounts the source rootfs via `minc-coat` (entering `unshare -m --map-root-user [--map-auto]`
-   automatically in rootless mode), copies all traced and FD-discovered files
-   (following symlinks) into `$MINC_TMPDIR/trapped`, scans ELF `NEEDED`
-   libraries with architecture-independent `readelf -d` (fallback `objdump -p`)
-   and `PT_INTERP` with `readelf -l`, resolves transitive libraries via
+   automatically in rootless mode), copies successfully accessed traced and
+   FD-discovered files (skipping failed `-1` probes, upperdir regular-file
+   duplicates, and `MINC_EXCLUDE_PATHS` globs while preserving both relative
+   and absolute directory symlinks via canonical path resolution) into
+   `$MINC_TMPDIR/trapped`, resolves transitive `#!` shebang interpreters
+   (including `/usr/bin/env <cmd>`), scans ELF `NEEDED` libraries with
+   architecture-independent `readelf -d` (fallback `objdump -p`) and `PT_INTERP`
+   with `readelf -l`, resolves transitive libraries via
    `chroot "$MINC_TMPDIR/root" ldconfig -p`, and merges into `$MINC_TMPDIR/storage`.
 
 ---

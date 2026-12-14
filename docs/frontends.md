@@ -136,19 +136,26 @@ script (`polecat-out.sh`).
    OverlayFS mount, and optionally resolves `--arch`/`--cross` via
    `binfmt_misc`.
 2. **Optional scripted installation (`-s SCRIPT`)**: Sources the build script,
-   runs `install_command` inside the container via `minc-exec`, then traces the
-   application with `minc-trapper`. If `test_command()` is defined, `polecat`
-   drives non-interactive server testing automatically, snapshots listening
-   ports (`netstat`) and open fds (`/proc/<PID>/fd`), and stops the container
-   cleanly before applying `MKDIRS`/`RMDIRS`.
-3. **Dependency trapping**: Without `-s`, invokes `minc-trapper` directly on the
-   target command to capture opened files, `/proc/<PID>/fd` files/pipes,
-   `netstat` listening ports/Unix sockets, architecture-independent ELF `NEEDED`
-   libraries (`readelf -d`), and `PT_INTERP` loaders into `$MINC_TMPDIR/storage/`,
-   cleaning OverlayFS whiteouts and transient sockets before packing.
-4. **Packaging (`-f sh|squashfs|sfs|tgz`)**:
+   runs `install_command` inside the container via `minc-exec`, sanitizes host
+   locale/proxy env vars (applying `TRAP_ENV` / `-e`, unless `--keep-env` is
+   set), and traces the application with `minc-trapper`. If `test_command()` is
+   defined, `polecat` runs it inside a fresh `sh -eu` process (preserving
+   `set -e`), snapshots listening ports (`netstat`) and open fds
+   (`/proc/<PID>/fd`), stops the container cleanly, and applies `RMDIRS` before
+   `MKDIRS` (allowing test-data wipe + clean empty directory creation).
+3. **Dependency trapping**: Invokes `minc-trapper` on the target command to
+   capture successfully accessed files (skipping failed `-1` probes, avoiding
+   double-copying upperdir files, honoring `EXCLUDE_PATHS` / `--exclude`, and
+   resolving relative/absolute directory symlinks without `EEXIST`), `/proc/<PID>/fd`
+   files/pipes, `netstat` listening ports/Unix sockets, transitive `#!` shebang
+   interpreters (including `/usr/bin/env <cmd>`), architecture-independent ELF
+   `NEEDED` libraries (`readelf -d`), and `PT_INTERP` loaders into
+   `$MINC_TMPDIR/storage/`, cleaning OverlayFS whiteouts and transient sockets
+   before packing.
+4. **Packaging (`-f sh|squashfs|sfs|tgz`, `--comp <algo>`)**:
    - `tgz`: creates a gzipped tarball of the minimal rootfs.
-   - `squashfs`/`sfs`: packs with `mksquashfs`.
+   - `squashfs`/`sfs`: packs with `mksquashfs` (preferring `zstd` on `auto`
+     when supported by both `mksquashfs` and `unsquashfs`, else `gzip`).
    - `sh` (default): prepends a self-extracting POSIX shell stub to the
      SquashFS payload and marks the combined file executable.
 

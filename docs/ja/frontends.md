@@ -85,11 +85,11 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 
 ### ビルドパイプライン
 1. **作業環境とランタイム埋め込み（root・ルートレス両対応）**: 非 root 実行時は自動的にルートレス仮想 root モードへ切り替わり、ホスト側 OverlayFS マウントを行わず `$MINC_TMPDIR/storage/opt/libexec/` へ直接 `libexec/minc*` を配置します。`--arch`/`--cross` 指定時は `binfmt_misc` からクロス実行用インタプリタを解決します。
-2. **スクリプトによるインストール（`-s SCRIPT` 指定時）**: ビルドスクリプトを読み込んで `install_command` をコンテナ内で実行後、`minc-trapper` でテスト実行をトレースします。`test_command()` が定義されていれば非対話でサーバ試験、`netstat`＋`/proc/<PID>/fd` スナップショット取得、安全な停止までを自動実行し、`MKDIRS`/`RMDIRS` を適用します。
-3. **依存ファイル・ポート・FD 収集**: `-s` 未指定時は直接 `minc-trapper` を実行し、オープンされたファイル、`/proc/<PID>/fd` のファイル／パイプ、`netstat` による待受ポート／Unix ソケット、アーキテクチャ非依存の ELF `NEEDED` ライブラリ（`readelf -d`）、`PT_INTERP` ローダを `$MINC_TMPDIR/storage/` へ収集し、OverlayFS ホワイトアウトや一時ソケットを除去します。
-4. **パッケージング (`-f sh|squashfs|sfs|tgz`)**:
+2. **スクリプトによるインストール（`-s SCRIPT` 指定時）**: ビルドスクリプトを読み込んで `install_command` をコンテナ内で実行後、ホストのロケール／プロキシ環境変数を正規化（`LC_ALL=C`、`TRAP_ENV`/`-e` 反映、`--keep-env` で無効化可）して `minc-trapper` でトレースします。`test_command()` が定義されていれば独立した `sh -eu` プロセスで `set -e` を保ったまま自動試験・`netstat`＋`/proc/<PID>/fd` スナップショット取得・停止を実行し、`RMDIRS` → `MKDIRS` の順でクリーンな空ディレクトリを準備します。
+3. **依存ファイル・シェバング・ポート・FD 収集**: `minc-trapper` が失敗した `-1` 探索を除外しつつオープン済みファイル（相対／絶対ディレクトリシンボリックリンク解決、upperdir 二重コピー回避、`EXCLUDE_PATHS`/`--exclude` 除外対応）、`/proc/<PID>/fd` のファイル／パイプ、`netstat` による待受ポート／Unix ソケット、推移的 `#!` シェバングインタプリタ（`/usr/bin/env <cmd>` 含む）、アーキテクチャ非依存の ELF `NEEDED` ライブラリ（`readelf -d`）、`PT_INTERP` ローダを `$MINC_TMPDIR/storage/` へ収集し、OverlayFS ホワイトアウトや一時ソケットを除去します。
+4. **パッケージング (`-f sh|squashfs|sfs|tgz`, `--comp <algo>`)**:
    - `tgz`: 最小 rootfs を `.tar.gz` 化。
-   - `squashfs` / `sfs`: `mksquashfs` で SquashFS イメージ化。
+   - `squashfs` / `sfs`: `mksquashfs` で SquashFS イメージ化（`auto` 時は `zstd` 対応環境なら `zstd` 優先、非対応時は `gzip`）。
    - `sh`（デフォルト）: SquashFS ペイロードの先頭に自己展開 POSIX シェルスタブを連結して実行権限を付与。
 
 ### 自己実行スタブの動作

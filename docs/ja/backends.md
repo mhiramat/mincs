@@ -172,7 +172,7 @@ Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.1
 ### 実装詳細
 1. ホスト呼び出し元の既存 FD を除外リストとして記録し、バックグラウンド監視サンプラを起動したうえで `MINC_DEBUG_PREFIX="strace -f -q -e trace=file -o $TRACEOUT"` を付けて `minc-exec` 内でコマンドを実行します。
 2. コンテナのプロセスツリー稼働中（および `--inspect` 呼び出し時）に、`netstat -lntup`/`-lnxp`（`ss`・`/proc/<PID>/net/*` フォールバック付き）で待受 TCP/UDP ポートと Unix ドメインソケットを `$MINC_TMPDIR/trapped.ports` へ、`/proc/<PID>/fd/*` で開いているファイル・名前付き FIFO・パイプ・ソケットを `$MINC_TMPDIR/trapped.fds` へ記録します。
-3. ルートレス時は自動的に `unshare -m --map-root-user [--map-auto]` 内に入り、`minc-coat` で元 rootfs をマウントしてトレース／FD 検出済みファイルをステージングディレクトリへコピー後、アーキテクチャ非依存の `readelf -d`（`objdump -p` フォールバック）と `readelf -l`、`chroot "$MINC_TMPDIR/root" ldconfig -p` で推移的依存ライブラリを解決して `$MINC_TMPDIR/storage` へマージします。
+3. ルートレス時は自動的に `unshare -m --map-root-user [--map-auto]` 内に入り、`minc-coat` で元 rootfs をマウントして失敗した `-1` 探索・upperdir 既存ファイル・`MINC_EXCLUDE_PATHS` を除外しつつ相対／絶対ディレクトリシンボリックリンクを正規化保持してステージングディレクトリへコピーします。続いて推移的 `#!` シェバングインタプリタ（`/usr/bin/env <cmd>` 含む）を取り込み、アーキテクチャ非依存の `readelf -d`（`objdump -p` フォールバック）と `readelf -l`、`chroot "$MINC_TMPDIR/root" ldconfig -p` で推移的依存ライブラリを解決して `$MINC_TMPDIR/storage` へマージします。
 
 ---
 

@@ -77,16 +77,31 @@ directories (`MKDIRS`), cache cleanup (`RMDIRS`), or server traffic during
 trapping, write a POSIX build script defining:
 
 - `COMMAND`: Command to trace and embed (servers **must** run in the foreground,
-  e.g. `daemon off;` for nginx, so PID 1 stays attached).
-- `MKDIRS` / `RMDIRS`: Space-separated paths under the bundle rootfs to create
-  or remove after trapping (e.g. `MKDIRS="/var/run /var/log/app"` and
-  `RMDIRS="/var/cache"`).
+  e.g. `daemon off;` for nginx, so PID 1 stays attached). Shebang (`#!`)
+  entrypoint scripts (including `#!/usr/bin/env <cmd>`) are supported directly;
+  `minc-trapper` automatically bundles the script interpreter and its shared
+  libraries.
+- `RMDIRS` / `MKDIRS`: Space-separated paths under the bundle rootfs. `RMDIRS`
+  runs **first**, followed by `MKDIRS`, so listing the same path in both
+  (e.g. `RMDIRS="/var/lib/app"` and `MKDIRS="/var/lib/app"`) wipes test data
+  and leaves a clean empty directory.
+- `EXCLUDE_PATHS` *(optional)*: Space-separated container path globs excluded
+  from bundling (e.g. `EXCLUDE_PATHS="/home/* /usr/share/fonts/X11/*"`), also
+  available via repeatable `--exclude <PATTERN>` CLI flags.
+- `TRAP_ENV` *(optional)*: Extra `KEY=VAL` environment variables applied during
+  trapping and `test_command()` (in addition to default `LC_ALL=C`, `LANG=C`,
+  and scrubbed host proxy vars; pass `--keep-env` to opt out).
+- `SQUASHFS_COMP` *(optional)*: SquashFS compressor override (`auto` defaults
+  to `zstd` when supported by `mksquashfs`/`unsquashfs`, else `gzip`; also
+  configurable via `--comp <ALGO>`).
 - `install_command()`: Runs once inside the container overlay before trapping
   to install packages or configure the app.
-- `test_command()` *(recommended for agents & CI)*: Runs on the host while
-  `minc-trapper` traces `$COMMAND`. Exercise all code paths (HTTP requests,
-  Unix socket queries, dynamic module loads); once `test_command()` returns `0`,
-  `polecat` snapshots `netstat` + `/proc/<PID>/fd` and stops the server cleanly.
+- `test_command()` *(recommended for agents & CI)*: Runs on the host inside a
+  fresh `sh -eu` process (so any failing command immediately aborts the build)
+  while `minc-trapper` traces `$COMMAND`. Exercise all code paths (HTTP
+  requests, Unix socket queries, dynamic module loads); once `test_command()`
+  returns `0`, `polecat` snapshots `netstat` + `/proc/<PID>/fd` and stops the
+  server cleanly.
 
 ```sh
 cat > app.polecat << 'EOF'

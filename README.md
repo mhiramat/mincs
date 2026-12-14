@@ -279,10 +279,19 @@ d4fceeeb758e5103c39daf44c73404bf476ef6fd6b7a9a11e2260fcc1797c806
        Output to FILE instead of *polecat-out.sh*
 
 * -s or --script *FILE*  
-       Use FILE as build script (`COMMAND`, `MKDIRS`, `RMDIRS`, `install_command()`, and optional non-interactive `test_command()`)
+       Use FILE as build script (`COMMAND`, `RMDIRS`, `MKDIRS`, `EXCLUDE_PATHS`, `TRAP_ENV`, `SQUASHFS_COMP`, `install_command()`, and optional non-interactive `test_command()`)
 
 * -f or --format *FORMAT*  
        Output format: `sh` (default self-executable), `squashfs`/`sfs`, or `tgz`
+
+* --comp *ALGO*  
+       SquashFS compressor (`auto` prefers `zstd` when available, else `gzip`; supports `zstd`, `gzip`, `lz4`, `lzo`, `xz`, `lzma`, `none`)
+
+* --exclude *PATTERN*  
+       Exclude matching container path globs from the bundle (repeatable)
+
+* -e or --env *KEY=VAL* / --keep-env  
+       Inject env vars during trapping (`polecat` defaults to `LC_ALL=C`/`LANG=C` and scrubs host proxy vars unless `--keep-env` is given)
 
 * --arch / --cross *ARCH*  
        Build a cross-architecture bundle (uses `qemu-user-static` on foreign hosts, runs natively on matching hosts)
