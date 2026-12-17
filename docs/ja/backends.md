@@ -14,7 +14,8 @@ MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さ�
 | `libexec/minc-leash` | `minc-core` から `exec` | `pivot_root`/`chroot` ルート切替、`setpriv(1)` 権限削減、環境変数消去、最終 `exec` |
 | `libexec/minc-cage` | `minc-exec` が `--prepare` 実行＆source | Cgroups v1 / 統一 Cgroup v2 / ルートレス委譲 Cgroup v2 によるリソース制限 |
 | `libexec/minc-dens` | `minc-exec`, `ermine-ifup`, `install.sh` が source | ホストブリッジ (`mincbr0`)、veth、`flock` IP リース、`nftables`/`iptables` NAT & DNAT |
-| `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、再帰 `rmi -f` |
+| `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、再帰 `rmi -f` |
+| `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU チェックポイント／リストア、外部マウント対応表生成、コールド移行アーカイブ入出力 |
 | `libexec/minc-smuggler` | `marten pull` が実行 | Docker Registry HTTP API v2 / OCI Image Index マニフェスト・レイヤー blob ダウンローダ |
 | `libexec/minc-trapper` | `polecat` が実行 | 動的アクセスファイル・ELF 共有ライブラリ収集器（`strace`, `objdump`, `readelf`, `ldconfig`） |
 | `libexec/minc-hunt` | `minc-leash` が実行 | ホスト `tracefs`/`debugfs` への ftrace PID フィルタ設定 |
@@ -29,7 +30,8 @@ MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さ�
 Linux Namespace の境界を越える前に必要なホスト側リソースをすべて準備し、`unshare(1)` で新しい Namespace に入って `minc-core` を起動します。終了時にはコンテナの終了コードを保持したままホスト側リソースを確実に後始末します。
 
 ### 実装詳細
-- **設定の永続化**: 全 `MINC_*` 変数を `$MINC_TMPDIR/settings` へ書き出して検査可能にします。
+- **設定の永続化**: 永続的な `MINC_*` 変数を POSIX シングルクォート形式で `$MINC_TMPDIR/settings` へ保存し（`save_minc_settings`）、復元時の再読み込みに対応します。
+- **CRIU リストア分岐 (`MINC_CRIU_RESTORE`)**: `MINC_CRIU_RESTORE` 設定時は、`minc-exec` が netns・`minc-dens`・cgroups・後処理の枠組みをそのまま再利用し、`minc-core` の代わりに `unshare -m "$MINCPORTER" _restore-exec` を起動します。
 - **ネットワーク準備**:
   - **特権モード (`dens` / `raw`)**: `ip netns add "$MINC_NETNS"` で名前付き Network Namespace を作成し、`ip netns exec` 配下で `unshare` を起動します。`dens` では `minc-dens` を読み込んで `mincbr0`・veth ペア・IP リース（`$MINC_TMPDIR/ipv4`）・`-p` DNAT ルールを設定します。`raw,<IF>` では既存インターフェースを `ip link set "$IF" netns` で移動します。
   - **ルートレスモード (`pasta` / `slirp4netns` / `raw`)**: `unshare` に `-n` を渡し、`minc-core` が `$MINC_TMPDIR/pid` を書き出した直後に外側から `pasta --config-net -q -P "$MINC_TMPDIR/pasta.pid" $_pports "$_cpid"`（または `slirp4netns`）をアタッチします。PID アタッチ方式を採ることで二重 User Namespace（`--map-auto` 破壊）と `pasta` 用の追加 AppArmor プロファイル要件を回避しています。
@@ -202,3 +204,17 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
 - **VM ネットワーク**:
   - **特権時 (`MINC_IP` 設定時)**: `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用。`libexec/ermine-ifup` が TAP デバイスを promiscuous モードで起動し、`mincbr0` へ接続します。
   - **ルートレス時 (`MINC_ROOTLESS=1`)**: QEMU user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
+
+---
+
+## 12. `libexec/minc-porter` — CRIU チェックポイント／リストア・コールド移行
+
+### 役割と提供機能
+`marten checkpoint` および `marten restore` から呼び出され、CRIU によるプロセスツリーの一時停止（`dump`）、静止点でのスナップショット（`--leave-running`）、コンテナ復元（`_restore-exec`）、および可搬アーカイブによるコールド移行（`--export` / `--import`）を担当します。
+
+### 実装詳細
+- **セッションリーダーと `/dev/null` stdin の整合**: `minc-core`（`-B` モードで PID 1 に `setsid`）および `minc-leash`（`pivot_root` 後に `< /dev/null` リダイレクト）と連携し、外部セッション ID や `/.orig/dev/null` 参照による CRIU ダンプ失敗を解消しています。
+- **外部マウントの自動検出 (`build_ext_mounts`)**: `/proc/$PID/mountinfo` を解析し、MINCS 管理の外部マウント（`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, マスク済み `/proc/*`, ユーザー `--bind`, ホストデバイス/`/sys`）を論理キー（`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`）として `ext-mounts` に記録します（FUSE ルートと `chroot` フォールバックは明示拒否）。
+- **外部 NetNS の引き継ぎ**: 独立した Network Namespace 内のコンテナは `--external "net[<ino>]:minc_net"` でダンプし、復元時は `minc-exec` が準備した NetNS 内で `exec 3</proc/self/ns/net`＋`--inherit-fd "fd[3]:minc_net"` を渡して復元します。
+- **`--action-script` と同期ハンドシェイク**: `post-dump` で静止状態の `storage/`・`log` をスナップショットし、`post-resume` で `$MINC_TMPDIR/criu-restore.ok` を生成することで、`$MINC_TMPDIR/log` を切り詰めることなく復元成否と新 PID を同期通知します。
+- **可搬アーカイブ (`--export` / `--import`)**: CRIU イメージ、`ext-mounts`、`settings`、`log`、`storage/`（xattr 対応環境では OverlayFS xattr 保持）、および `--standalone` 指定時のベースイメージレイヤー群を `.tar.gz`（ファイルまたは `-` 標準入出力）として入出力します。

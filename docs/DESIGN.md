@@ -45,6 +45,7 @@ Unlike monolithic container engines written in Go or C++ that depend on long-run
 |  minc-cage     : Resource limits via Cgroups (v1, v2, and rootless)   |
 |  minc-dens     : Bridge networking, veth, flocked IP leases, nft/NAT  |
 |  minc-farm     : Layered image & container storage (/var/lib/mincs)   |
+|  minc-porter   : CRIU checkpoint/restart & cold migration backend      |
 |  minc-smuggler : Docker Registry v2 / OCI manifest & blob downloader  |
 |  minc-trapper  : Dynamic file & shared library tracer via strace      |
 |  minc-hunt     : ftrace / tracefs per-container PID event tracker     |
@@ -94,7 +95,8 @@ MINCS implements a lightweight, filesystem-transparent layered image store under
   - `storage/`: Read-write OverlayFS upper directory capturing container modifications.
   - `work/`: OverlayFS work directory.
   - `root/`: OverlayFS merged mount point.
-  - `utsname`, `pid`: Runtime metadata.
+  - `utsname`, `pid`, `settings`, `log`: Runtime metadata and console log.
+  - `checkpoints/<NAME>/`: CRIU checkpoint images, external mount mappings (`ext-mounts`), metadata (`meta`), and optional `storage/` / `log` snapshots managed by `minc-porter`.
 
 When launching a container from a multi-layer image, `minc-farm imagestack <ID>` recursively traverses `baseid` links to construct a colon-separated `lowerdir` stack (`layerN:layerN-1:...:layer0`) for Linux OverlayFS. Committing a container (`marten commit`) simply imports the container's `storage/` directory as a new image layer referencing the container's `baseid`.
 

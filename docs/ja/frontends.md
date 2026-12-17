@@ -71,6 +71,8 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 | `stop UUID` | `kill -TERM` → `do_kill KILL` | コンテナを安全に停止（最大 5 秒待機後に SIGKILL） |
 | `kill UUID [SIG]` | `cgroup.kill` または `kill` | シグナル送信（SIGKILL 時は Cgroup v2 `cgroup.kill` を優先して全プロセスを一括終了） |
 | `logs [-f] [--debug] UUID` | `cat` / `tail -f` | バックグラウンドコンテナの `$DIR/log`（または `debug`）を表示・追跡 |
+| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | 稼働中の `-B` コンテナを CRIU でチェックポイント（`--leave-running`, `--export`, `--standalone`, `--list`, `--rm` 対応） |
+| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | チェックポイント済みコンテナを CRIU で復元（`--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net` 対応） |
 
 ### 実装のポイント
 - **非特権レイヤー展開 (`extract_layer_tar`)**: 非 root 実行時は `unshare --user --map-root-user --map-auto tar -x` 内で tar を展開して所有権を subuid 領域へマップします。非特権 User Namespace が制限されている環境では `tar --no-same-owner` へフォールバックします。

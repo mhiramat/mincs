@@ -45,6 +45,7 @@
 |  minc-cage     : Cgroups (v1 / v2 / ルートレス委譲) リソース制限      |
 |  minc-dens     : ブリッジ, veth, flock IPリース, nftables/iptables    |
 |  minc-farm     : 多層イメージ・コンテナストレージ (/var/lib/mincs)    |
+|  minc-porter   : CRIU チェックポイント/リストア・コールド移行エンジン    |
 |  minc-smuggler : Docker Registry v2 / OCI マニフェスト・blob 取得     |
 |  minc-trapper  : strace + ELF 解析による動的依存ファイル収集          |
 |  minc-hunt     : ftrace / tracefs のコンテナ PID トレース設定         |
@@ -94,7 +95,8 @@ MINCS は `$MINCS_DIR`（root 時は `/var/lib/mincs`、非 root 時は `~/.loca
   - `storage/`: コンテナ内の変更を記録する OverlayFS の upperdir。
   - `work/`: OverlayFS の workdir。
   - `root/`: OverlayFS のマージ済みマウントポイント。
-  - `utsname`, `pid`, `cgroup`, `log` 等: ランタイムメタデータ。
+  - `utsname`, `pid`, `cgroup`, `settings`, `log` 等: ランタイムメタデータ。
+  - `checkpoints/<NAME>/`: `minc-porter` が管理する CRIU ダンプイメージ、外部マウント対応表（`ext-mounts`）、`meta`、および任意のスナップショット（`storage/`, `log`）。
 
 多層イメージからコンテナを起動すると、`minc-farm imagestack <ID>` が `baseid` を再帰的に辿り、OverlayFS 用のコロン区切り `lowerdir` スタック（`layerN:...:layer0`）を生成します。`marten commit` はコンテナの `storage/` ディレクトリを `baseid` 付きの新規イメージレイヤーとして取り込むだけで実現されています。
 

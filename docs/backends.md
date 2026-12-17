@@ -17,7 +17,8 @@ for how Linux containers work under the hood.
 | `libexec/minc-leash` | `exec`'d by `minc-core` | `pivot_root`/`chroot` root switch, `setpriv(1)` privilege drop, env scrubbing, final `exec` |
 | `libexec/minc-cage` | Run (`--prepare`) and sourced by `minc-exec` | Resource limits via Cgroups v1, unified Cgroup v2, and rootless delegated Cgroup v2 |
 | `libexec/minc-dens` | Sourced by `minc-exec`, `ermine-ifup`, `install.sh` | Host bridge (`mincbr0`), veth pairs, `flock`-locked IP leases, `nftables`/`iptables` NAT & DNAT |
-| `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper` | Layered image & container directory store, `lowerdir` fabrication, live status, recursive `rmi -f` |
+| `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` | Layered image & container directory store, `lowerdir` fabrication, live status, recursive `rmi -f` |
+| `libexec/minc-porter` | Executed by `marten` and `minc-exec` | CRIU checkpoint/restore, external mount mapping, and cold-migration archive export/import |
 | `libexec/minc-smuggler` | Executed by `marten pull` | Docker Registry HTTP API v2 / OCI Image Index manifest and layer blob downloader |
 | `libexec/minc-trapper` | Executed by `polecat` | Dynamic file & ELF shared library tracer (`strace`, `objdump`, `readelf`, `ldconfig`) |
 | `libexec/minc-hunt` | Executed by `minc-leash` | Host `tracefs`/`debugfs` ftrace PID filter configuration |
@@ -34,8 +35,8 @@ boundaries, enters the container namespaces via `unshare(1)`, and cleans up
 host resources on exit while preserving the container's exit status.
 
 ### Implementation Details
-- **Parameter persistence**: Dumps all `MINC_*` variables to
-  `$MINC_TMPDIR/settings` for inspection and debugging.
+- **Parameter persistence**: Saves persistent `MINC_*` variables in safely single-quoted POSIX form (`save_minc_settings`) to `$MINC_TMPDIR/settings` for inspection and CRIU restore.
+- **CRIU restore handoff (`MINC_CRIU_RESTORE`)**: When `MINC_CRIU_RESTORE` is set, reuses host-side netns/`minc-dens`/cgroups/cleanup setup and enters `unshare -m "$MINCPORTER" _restore-exec` instead of `minc-core`.
 - **Networking setup**:
   - **Root (`dens` / `raw`)**: Creates a named network namespace via
     `ip netns add "$MINC_NETNS"` and runs `unshare` under `ip netns exec`.
@@ -381,3 +382,17 @@ Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
   - **Rootless (`MINC_ROOTLESS=1`)**: Uses QEMU user-mode networking
     (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()`
     translating `MINC_PORT_MAP` entries into `hostfwd=tcp|udp::HOST-:CONT`.
+
+---
+
+## 12. `libexec/minc-porter` — CRIU Checkpoint, Restore & Cold Migration
+
+### Role & Features
+Manages CRIU process-tree checkpointing (`dump`), named filesystem/log snapshots (`--leave-running`), restoration (`_restore-exec`), and portable cold-migration archives (`--export` / `--import`) invoked via `marten checkpoint` and `marten restore`.
+
+### Implementation Details
+- **Session leader & `/dev/null` stdin compatibility**: Works with `minc-core` (`setsid` on PID 1 in `-B` mode) and `minc-leash` (`< /dev/null` inside `pivot_root`) so CRIU never sees an external session ID or unmounted host stdin descriptor.
+- **External mount discovery (`build_ext_mounts`)**: Parses `/proc/$PID/mountinfo` to map MINCS-managed external mounts (`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, masked `/proc/*` files, user `--bind` entries, and host devices/`/sys`) to logical keys (`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`) in `ext-mounts`, rejecting FUSE roots and `chroot` fallbacks.
+- **External NetNS inheritance**: When the container runs in an isolated network namespace, dumps with `--external "net[<ino>]:minc_net"` and restores via `exec 3</proc/self/ns/net` + `--inherit-fd "fd[3]:minc_net"` inside the NetNS prepared by `minc-exec` (`minc-dens`).
+- **Action-script hooks & synchronous restore**: Acts as CRIU's `--action-script` to snapshot `storage/` and `log` during `post-dump` freeze and write `$MINC_TMPDIR/criu-restore.ok` on `post-resume`, letting `marten restore` report success and the restored PID synchronously without truncating `$MINC_TMPDIR/log`.
+- **Portable archives (`--export` / `--import`)**: Packages CRIU images, `ext-mounts`, `settings`, `log`, `storage/` (preserving OverlayFS xattrs when supported), and optionally parent image layers (`--standalone`) into a `.tar.gz` stream (`FILE` or `-` stdio).

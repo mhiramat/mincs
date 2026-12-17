@@ -38,6 +38,7 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
 - **Networking (root)**: `iproute2`, `nftables` (preferred) or `iptables`, optional `bridge-utils`
 - **Rootless containers**: `uidmap` (`newuidmap`/`newgidmap` for multi-UID mapping), `passt` (`pasta`, preferred) or `slirp4netns` (for rootless `--net`/`-p`), `fuse-overlayfs` (fallback on kernels < 5.11)
 - **Image management (`marten`)**: `curl`, `jq`, `tar`, optional `debootstrap`
+- **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`)**: `criu` (root mode with kernel OverlayFS; live migration deferred)
 - **Self-executable bundler (`polecat`)**: `squashfs-tools` (`mksquashfs`, `unsquashfs`), `strace`, `binutils` (`objdump`, `readelf`), optional `squashfuse` (for rootless execution)
 - **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-static`, `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
 - **Signed packages (`sigpack`)**: `openssl`
@@ -200,6 +201,12 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 * commit *UUID*  
 	Commit specified container to image
 
+* checkpoint *[OPTIONS] UUID [NAME]*  
+	Checkpoint a running background container via CRIU (supports `--leave-running`, `--export FILE|-`, `--standalone`, `--list`, `--rm`)
+
+* restore *[OPTIONS] [UUID [NAME]]*  
+	Restore a checkpointed container via CRIU (supports `--import FILE|-`, `--no-start`, `--name`, `--bind`, `--port`, `--net`)
+
 * rename *UUID* *NAME*  
 	Rename given UUID container to NAME
 
@@ -263,6 +270,29 @@ d4fceeeb758e5103c39daf44c73404bf476ef6fd6b7a9a11e2260fcc1797c806
 5c9125a401ae0cf5a5b4128633e7a4e84230d3eb4c541c661618a70e5d29aeff
 0062f774e9942f61d13928855ab8111adc27def6f41bd6f7902c329ec836882b
 6b33fd031facf4d7dd97afeea8a93260c2f15c3e795eeccd8969198a3d52678d
+```
+
+### Checkpoint, Restore & Cold Migration (CRIU)
+
+`marten` integrates with [CRIU](https://criu.org/) via `libexec/minc-porter` to suspend, snapshot, restore, and cold-migrate running background (`-B`) containers (requires root privileges and kernel OverlayFS):
+
+```sh
+# Start a background container
+sudo minc -r ubuntu -B --name myweb -n dens -p 8080:80 /usr/sbin/nginx -g 'daemon off;'
+
+# Suspend (checkpoint) and resume (restore) locally
+sudo marten checkpoint myweb
+sudo marten lc                 # STATUS: CHECKPOINTED
+sudo marten restore myweb
+
+# Snapshot without stopping and list/remove checkpoints
+sudo marten checkpoint --leave-running myweb snap1
+sudo marten checkpoint --list myweb
+sudo marten checkpoint --rm myweb snap1
+
+# Cold-migrate to another host over SSH (including base image layers)
+sudo marten checkpoint --standalone --export - myweb | \
+  ssh hostB "sudo marten restore --import - --port 8080:80"
 ```
 
 

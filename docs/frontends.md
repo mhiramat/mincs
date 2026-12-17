@@ -108,6 +108,8 @@ and running container lifecycles.
 | `stop UUID` | `kill -TERM` → `do_kill KILL` | Gracefully stop a container (waits up to 5s before falling back to SIGKILL) |
 | `kill UUID [SIG]` | `cgroup.kill` or `kill` | Terminate a container (prefers Cgroup v2 `cgroup.kill` on SIGKILL for whole-tree kill) |
 | `logs [-f] [--debug] UUID` | `cat` / `tail -f` | View or follow `$DIR/log` (or `$DIR/debug`) of a background container |
+| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | Checkpoint a running `-B` container via CRIU (supports `--leave-running`, `--export`, `--standalone`, `--list`, `--rm`) |
+| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | Restore a checkpointed container via CRIU (supports `--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net`) |
 
 ### Implementation Highlights
 - **Unprivileged layer extraction (`extract_layer_tar`)**: When invoked as
