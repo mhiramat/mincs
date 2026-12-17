@@ -1,0 +1,1138 @@
+#!/bin/sh
+# minc-porter : Checkpoint, restore, and migration backend for MINCS
+#
+# Copyright (C) 2026 Masami Hiramatsu <masami.hiramatsu@gmail.com>
+# This program is released under the MIT License, see LICENSE.
+
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
+
+# Ensure /usr/sbin and /sbin are in PATH for rootless/Debian-based systems
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
+
+LIBEXEC=$(dirname "$0")
+LIBEXEC_ABS=$(cd "$LIBEXEC" && pwd)
+MINCFARM=$LIBEXEC_ABS/minc-farm
+MINCCOAT=$LIBEXEC_ABS/minc-coat
+MINCEXEC=$LIBEXEC_ABS/minc-exec
+MINCPORTER=$LIBEXEC_ABS/minc-porter
+
+shell_quote() { # str
+  printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+}
+
+abspath() { # path
+  if [ -d "$1" ]; then
+    (cd "$1" && pwd)
+  elif [ -e "$1" ]; then
+    (cd "$(dirname "$1")" && printf "%s/%s\n" "$(pwd)" "$(basename "$1")")
+  else
+    return 1
+  fi
+}
+
+# Remove a directory safely, falling back to unshare --map-auto in rootless mode
+# when OverlayFS or tar --map-auto created files owned by subordinate UIDs.
+rm_rf_safe() { # dir
+  [ -e "$1" ] || return 0
+  rm -rf "$1" 2>/dev/null && return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
+  fi
+  rm -rf "$1"
+}
+
+# ---------------------------------------------------------------------------
+# CRIU --action-script callback entry
+# Invoked by CRIU during dump/restore phases when CRTOOLS_SCRIPT_ACTION is set.
+# ---------------------------------------------------------------------------
+if [ -n "${CRTOOLS_SCRIPT_ACTION:-}" ]; then
+  case "$CRTOOLS_SCRIPT_ACTION" in
+    post-dump)
+      # Processes are still frozen here under --leave-running (or pre-resume),
+      # making this the consistent point to snapshot the OverlayFS upperdir
+      # and console log for named snapshots or live-like copies.
+      if [ "${MINC_PORTER_SNAPSHOT_FS:-0}" -eq 1 ] && [ -n "${MINC_PORTER_CKPT_DIR:-}" ]; then
+        if [ -n "${MINC_TMPDIR:-}" ] && [ -d "$MINC_TMPDIR/storage" ]; then
+          rm_rf_safe "$MINC_PORTER_CKPT_DIR/storage"
+          cp -a "$MINC_TMPDIR/storage" "$MINC_PORTER_CKPT_DIR/storage"
+        fi
+        if [ -n "${MINC_TMPDIR:-}" ] && [ -f "$MINC_TMPDIR/log" ]; then
+          cp -p "$MINC_TMPDIR/log" "$MINC_PORTER_CKPT_DIR/log"
+        fi
+      fi
+      ;;
+    post-resume)
+      # Signal the waiting marten restore supervisor that CRIU completed
+      # process tree restoration and tasks have resumed.
+      if [ -n "${MINC_TMPDIR:-}" ] && [ -d "$MINC_TMPDIR" ]; then
+        : > "$MINC_TMPDIR/criu-restore.ok"
+      fi
+      ;;
+  esac
+  exit 0
+fi
+
+usage() { # [error message]
+  [ $# -ne 0 ] && printf "Error: %s\n" "$*" 1>&2
+  cat 1>&2 << EOF
+Usage:
+  marten checkpoint [options] CONTAINER [CKPT_NAME]
+    -l, --leave-running    Keep container running after checkpoint (snapshot)
+        --tcp-established  Checkpoint established TCP connections
+        --export FILE|-    Export checkpoint archive (.tar.gz or '-' for stdout)
+        --standalone       Include base image layers in exported archive
+        --list             List checkpoints saved for CONTAINER
+        --rm               Remove named checkpoint from CONTAINER
+
+  marten restore [options] [CONTAINER [CKPT_NAME]]
+        --import FILE|-    Import checkpoint archive (.tar.gz or '-' for stdin)
+        --no-start         Import container and checkpoint without starting it
+        --name NAME        Override container name/hostname on restore
+    -b, --bind HOST:CONT[:ro]  Override external bind mount host source
+    -p, --port HPORT:CPORT[:proto]  Override port mapping (dens mode)
+    -n, --net MODE         Override network mode (raw[,IF]|dens)
+    -r, --rootdir DIR      Override rootfs base directory
+        --tcp-established  Restore established TCP connections
+        --tcp-close        Restore established TCP connections as closed
+EOF
+  exit 1
+}
+
+resolve_criu() {
+  if [ -n "${MINC_CRIU_BIN:-}" ]; then
+    if [ -x "$MINC_CRIU_BIN" ]; then
+      printf "%s\n" "$MINC_CRIU_BIN"
+      return 0
+    fi
+    echo "Error: MINC_CRIU_BIN ($MINC_CRIU_BIN) is not executable." 1>&2
+    return 1
+  fi
+  if command -v criu > /dev/null 2>&1; then
+    command -v criu
+    return 0
+  fi
+  echo "Error: 'criu' command not found. Install CRIU or set MINC_CRIU_BIN." 1>&2
+  return 1
+}
+
+check_criu_privilege() {
+  if [ "$(id -u)" -ne 0 ] && [ -z "${MINC_CRIU_BIN:-}" ] && [ "${MINC_CRIU_UNPRIVILEGED:-0}" -ne 1 ]; then
+    echo "Error: CRIU checkpoint/restore requires root privileges (run with sudo)." 1>&2
+    return 1
+  fi
+  return 0
+}
+
+resolve_container_dir() { # target
+  _t=${1:-}
+  [ -n "$_t" ] || return 1
+  if _d=$("$MINCFARM" dir "$_t" 2>/dev/null); then
+    printf "%s\n" "$_d"
+    return 0
+  fi
+  case "$_t" in
+    */*)
+      if [ -d "$_t" ] && [ -f "$_t/settings" ]; then
+        (cd "$_t" && pwd)
+        return 0
+      fi
+      ;;
+  esac
+  echo "Error: container '$_t' not found." 1>&2
+  return 1
+}
+
+validate_ckpt_name() { # name
+  case "${1:-}" in
+    ""|.|..|*/*|*[!A-Za-z0-9._-]*)
+      echo "Error: invalid checkpoint name '${1:-}' (allowed: [A-Za-z0-9._-]+)." 1>&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+tar_has_xattrs() {
+  tar --help 2>&1 | grep -q -- "--xattrs"
+}
+
+tar_create_gz() { # archive_path_or_- src_dir
+  if tar_has_xattrs; then
+    tar --xattrs --xattrs-include='*' -czf "$1" -C "$2" .
+  else
+    tar -czf "$1" -C "$2" .
+  fi
+}
+
+tar_extract_gz() { # archive_path_or_- dst_dir
+  _in=$1
+  _dst=$2
+  if [ "$(id -u)" -eq 0 ]; then
+    if tar_has_xattrs; then
+      tar --xattrs --xattrs-include='*' -xzf "$_in" -C "$_dst"
+    else
+      tar -xzf "$_in" -C "$_dst"
+    fi
+  else
+    if tar_has_xattrs; then
+      tar --no-same-owner --xattrs --xattrs-include='*' -xzf "$_in" -C "$_dst"
+    else
+      tar --no-same-owner -xzf "$_in" -C "$_dst"
+    fi
+  fi
+}
+
+normalize_path() { # path
+  case "$1" in
+    /) printf "/\n" ;;
+    */) printf "%s\n" "${1%/}" ;;
+    *) printf "%s\n" "$1" ;;
+  esac
+}
+
+# Inspect /proc/<PID>/mountinfo and write external mount mappings to out_file:
+#   KEY<TAB>MNT_POINT<TAB>KIND<TAB>DEFAULT_SRC
+# Separating logical mount keys from host-specific paths allows portable
+# cold migration between hosts with different MINCS_DIR or bind-mount layouts.
+build_ext_mounts() { # pid cdir out_file
+  _pid=$1
+  _cdir=$2
+  _out=$3
+  _minfo="/proc/$_pid/mountinfo"
+  if [ ! -r "$_minfo" ]; then
+    echo "Error: cannot read $_minfo." 1>&2
+    return 1
+  fi
+
+  # Verify root filesystem compatibility and ensure pivot_root detached host root.
+  _root_fs=$(awk '
+    $5 == "/" {
+      for (i = 6; i <= NF; i++) {
+        if ($i == "-") { fs = $(i + 1); break }
+      }
+    }
+    END { print fs }
+  ' "$_minfo")
+  case "$_root_fs" in
+    fuse.*)
+      echo "Error: CRIU does not support FUSE root filesystems (detected $_root_fs). Run the container as root with kernel OverlayFS." 1>&2
+      return 1
+      ;;
+  esac
+  if awk -v rd="$_cdir/root" '$5 == rd { found=1 } END { exit !found }' "$_minfo"; then
+    echo "Error: container uses chroot fallback (host root still mounted); CRIU requires pivot_root." 1>&2
+    return 1
+  fi
+
+  # Build lookup table for user --bind mounts: CONT_PATH<TAB>HOST_PATH
+  _bind_tmp=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/minc-porter-binds-XXXXXX")
+  for _spec in ${MINC_RWBIND:-}; do
+    case "$_spec" in
+      *:ro) _spec=${_spec%:ro} ;;
+      *:rw) _spec=${_spec%:rw} ;;
+    esac
+    _hp=${_spec%%:*}
+    _cp=$(normalize_path "${_spec#*:}")
+    printf "%s\t%s\n" "$_cp" "$_hp" >> "$_bind_tmp"
+  done
+
+  : > "$_out"
+  _bind_idx=0
+  _host_idx=0
+  _tmp_seen=0
+  _parsed_tmp=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/minc-porter-minfo-XXXXXX")
+  awk '
+    {
+      mp = $5
+      fs = ""
+      for (i = 6; i <= NF; i++) {
+        if ($i == "-") { fs = $(i + 1); break }
+      }
+      print mp "\t" fs
+    }
+  ' "$_minfo" > "$_parsed_tmp"
+
+  while IFS="$(printf '\t')" read -r _mp _fs; do
+    _mp_norm=$(normalize_path "$_mp")
+    case "$_mp_norm" in
+      /)
+        continue
+        ;;
+      /proc)
+        [ "$_fs" = "proc" ] && continue
+        ;;
+      /proc/sys|/proc/sysrq-trigger|/proc/irq|/proc/bus)
+        [ "$_fs" = "proc" ] && continue
+        ;;
+      /dev)
+        if [ "$_fs" = "tmpfs" ] || [ "$_fs" = "devtmpfs" ]; then
+          continue
+        fi
+        ;;
+      /dev/pts)
+        [ "$_fs" = "devpts" ] && continue
+        ;;
+      /dev/shm)
+        [ "$_fs" = "tmpfs" ] && continue
+        ;;
+      /tmp)
+        # First tmpfs on /tmp is container-private; a second mount is a user --bind
+        if [ "$_tmp_seen" -eq 0 ] && [ "$_fs" = "tmpfs" ]; then
+          _tmp_seen=1
+          continue
+        fi
+        ;;
+    esac
+
+    # Check if this mountpoint corresponds to a user-specified --bind
+    _bind_hp=$(awk -F '\t' -v target="$_mp_norm" '$1 == target { hp = $2 } END { print hp }' "$_bind_tmp")
+    if [ -n "$_bind_hp" ]; then
+      _bind_idx=$((_bind_idx + 1))
+      printf "minc_bind_%d\t%s\tbind\t%s\n" "$_bind_idx" "$_mp_norm" "$_bind_hp" >> "$_out"
+      continue
+    fi
+
+    case "$_mp_norm" in
+      /etc/resolv.conf)
+        printf "minc_resolv\t%s\tresolv\t%s\n" "$_mp_norm" "$_cdir/resolv.conf" >> "$_out"
+        ;;
+      /etc/hosts)
+        printf "minc_hosts\t%s\thosts\t%s\n" "$_mp_norm" "$_cdir/hosts" >> "$_out"
+        ;;
+      /dev/console)
+        printf "minc_console\t%s\tconsole\t%s\n" "$_mp_norm" "$_cdir/log" >> "$_out"
+        ;;
+      /proc/kcore|/proc/keys|/proc/timer_list|/proc/sched_debug)
+        printf "minc_mask_%s\t%s\tmask\t/dev/null\n" "$(basename "$_mp_norm")" "$_mp_norm" >> "$_out"
+        ;;
+      *)
+        if [ -n "${MINC_CROSS_QEMU:-}" ] && [ "$_mp_norm" = "$(normalize_path "$MINC_CROSS_QEMU")" ]; then
+          printf "minc_cross_qemu\t%s\thost\t%s\n" "$_mp_norm" "$MINC_CROSS_QEMU" >> "$_out"
+        else
+          _host_idx=$((_host_idx + 1))
+          printf "minc_host_%d\t%s\thost\t%s\n" "$_host_idx" "$_mp_norm" "$_mp_norm" >> "$_out"
+        fi
+        ;;
+    esac
+  done < "$_parsed_tmp"
+
+  rm -f "$_bind_tmp" "$_parsed_tmp"
+}
+
+export_checkpoint_archive() { # cdir ckpt_name export_file standalone
+  _cdir=$1
+  _ckpt_name=$2
+  _export_file=$3
+  _standalone=$4
+  _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
+
+  if [ ! -d "$_ckpt_dir/criu" ]; then
+    echo "Error: checkpoint '$_ckpt_name' does not exist for $_cdir." 1>&2
+    return 1
+  fi
+
+  _stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-porter-export-XXXXXX")
+  chmod 755 "$_stage"
+  trap 'rm_rf_safe "$_stage"' EXIT
+
+  mkdir -p "$_stage/container" "$_stage/checkpoint"
+  cp -a "$_ckpt_dir/criu" "$_stage/checkpoint/criu"
+  [ -f "$_ckpt_dir/ext-mounts" ] && cp -p "$_ckpt_dir/ext-mounts" "$_stage/checkpoint/ext-mounts"
+  [ -f "$_ckpt_dir/meta" ] && cp -p "$_ckpt_dir/meta" "$_stage/checkpoint/meta"
+  [ -f "$_ckpt_dir/dump.log" ] && cp -p "$_ckpt_dir/dump.log" "$_stage/checkpoint/dump.log"
+
+  for _f in settings utsname baseid resolv.conf hosts; do
+    if [ -f "$_cdir/$_f" ]; then
+      cp -p "$_cdir/$_f" "$_stage/container/$_f"
+    fi
+  done
+  if [ -f "$_ckpt_dir/log" ]; then
+    cp -p "$_ckpt_dir/log" "$_stage/container/log"
+  elif [ -f "$_cdir/log" ]; then
+    cp -p "$_cdir/log" "$_stage/container/log"
+  fi
+  if [ -d "$_ckpt_dir/storage" ]; then
+    cp -a "$_ckpt_dir/storage" "$_stage/container/storage"
+  elif [ -d "$_cdir/storage" ]; then
+    cp -a "$_cdir/storage" "$_stage/container/storage"
+  fi
+
+  _uuid=$(basename "$_cdir")
+  _utsname=
+  [ -f "$_cdir/utsname" ] && _utsname=$(cat "$_cdir/utsname")
+  _baseid=
+  [ -f "$_cdir/baseid" ] && _baseid=$(cat "$_cdir/baseid")
+  _base_name=
+  _host_arch=$(uname -m)
+  _cont_arch=$_host_arch
+  if [ -f "$_cdir/settings" ]; then
+    _cont_arch=$( (
+      # shellcheck disable=SC1090,SC1091
+      . "$_cdir/settings"
+      printf "%s\n" "${MINC_ARCH:-$(uname -m)}"
+    ) )
+  fi
+
+  if [ "$_standalone" -eq 1 ] && [ -n "$_baseid" ]; then
+    mkdir -p "$_stage/images"
+    _rev_layers=""
+    _cur=$_baseid
+    while [ -n "$_cur" ]; do
+      _idir=$("$MINCFARM" idir "$_cur") || {
+        echo "Error: cannot locate base image layer '$_cur' for --standalone export." 1>&2
+        return 1
+      }
+      if [ "$_cur" = "$_baseid" ] && [ -f "$_idir/name" ]; then
+        _base_name=$(cat "$_idir/name")
+      fi
+      mkdir -p "$_stage/images/$_cur"
+      cp -a "$_idir/root" "$_stage/images/$_cur/root"
+      [ -f "$_idir/baseid" ] && cp -p "$_idir/baseid" "$_stage/images/$_cur/baseid"
+      [ -f "$_idir/name" ] && cp -p "$_idir/name" "$_stage/images/$_cur/name"
+      _rev_layers="$_cur
+$_rev_layers"
+      if [ -f "$_idir/baseid" ]; then
+        _cur=$(cat "$_idir/baseid")
+      else
+        _cur=
+      fi
+    done
+    # Write bottom-to-top layer order so import registers parent layers first.
+    printf "%s" "$_rev_layers" | awk 'NF > 0' > "$_stage/images/layer-order"
+  elif [ -n "$_baseid" ]; then
+    if _idir=$("$MINCFARM" idir "$_baseid" 2>/dev/null) && [ -f "$_idir/name" ]; then
+      _base_name=$(cat "$_idir/name")
+    fi
+  fi
+
+  {
+    printf "format_version=%s\n" "$(shell_quote "1")"
+    printf "uuid=%s\n" "$(shell_quote "$_uuid")"
+    printf "utsname=%s\n" "$(shell_quote "$_utsname")"
+    printf "baseid=%s\n" "$(shell_quote "$_baseid")"
+    printf "base_name=%s\n" "$(shell_quote "$_base_name")"
+    printf "host_arch=%s\n" "$(shell_quote "$_host_arch")"
+    printf "container_arch=%s\n" "$(shell_quote "$_cont_arch")"
+    printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
+    printf "ckpt_name=%s\n" "$(shell_quote "$_ckpt_name")"
+    printf "standalone=%s\n" "$(shell_quote "$_standalone")"
+  } > "$_stage/mincs-checkpoint.meta"
+
+  if [ "$_export_file" != "-" ]; then
+    mkdir -p "$(dirname "$_export_file")"
+  fi
+  tar_create_gz "$_export_file" "$_stage"
+  rm_rf_safe "$_stage"
+  trap - EXIT
+}
+
+list_checkpoints() { # cdir
+  _cdir=$1
+  printf "NAME\tCREATED\tMODE\tFS_SNAPSHOT\n"
+  if [ ! -d "$_cdir/checkpoints" ]; then
+    return 0
+  fi
+  for _d in "$_cdir"/checkpoints/*; do
+    [ -d "$_d/criu" ] || continue
+    _n=$(basename "$_d")
+    _ts="-"
+    _mode="stopped"
+    _snap="no"
+    if [ -f "$_d/meta" ]; then
+      _info=$(
+        timestamp=""
+        leave_running="0"
+        has_storage_snapshot="0"
+        # shellcheck disable=SC1090,SC1091
+        . "$_d/meta"
+        printf "%s\t%s\t%s\n" "${timestamp:-'-'}" "${leave_running:-0}" "${has_storage_snapshot:-0}"
+      )
+      _ts=$(printf "%s" "$_info" | cut -f1)
+      _lr=$(printf "%s" "$_info" | cut -f2)
+      _hs=$(printf "%s" "$_info" | cut -f3)
+      [ "$_lr" = "1" ] && _mode="running"
+      [ "$_hs" = "1" ] && _snap="yes"
+    fi
+    printf "%s\t%s\t%s\t%s\n" "$_n" "$_ts" "$_mode" "$_snap"
+  done
+}
+
+cmd_checkpoint() {
+  _leave_running=0
+  _tcp_est=0
+  _export_file=
+  _standalone=0
+  _do_list=0
+  _do_rm=0
+
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      -l|--leave-running)
+        _leave_running=1
+        shift 1
+        ;;
+      --tcp-established)
+        _tcp_est=1
+        shift 1
+        ;;
+      --export)
+        [ $# -ge 2 ] || usage "--export requires a file path or '-'"
+        _export_file=$2
+        shift 2
+        ;;
+      --standalone)
+        _standalone=1
+        shift 1
+        ;;
+      --list)
+        _do_list=1
+        shift 1
+        ;;
+      --rm)
+        _do_rm=1
+        shift 1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        usage "unknown checkpoint option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [ $# -ge 1 ] || usage "checkpoint requires a container UUID or name"
+  _target=$1
+  shift 1
+  _ckpt_name=${1:-default}
+
+  _cdir=$(resolve_container_dir "$_target") || exit 1
+
+  if [ "$_do_list" -eq 1 ]; then
+    list_checkpoints "$_cdir"
+    return 0
+  fi
+
+  validate_ckpt_name "$_ckpt_name" || exit 1
+  _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
+
+  if [ "$_do_rm" -eq 1 ]; then
+    if [ ! -d "$_ckpt_dir" ]; then
+      echo "Error: checkpoint '$_ckpt_name' not found for $_target." 1>&2
+      exit 1
+    fi
+    rm_rf_safe "$_ckpt_dir"
+    echo "Removed checkpoint '$_ckpt_name' from $_target."
+    return 0
+  fi
+
+  _msg_fd=1
+  if [ "$_export_file" = "-" ]; then
+    _msg_fd=2
+  fi
+
+  # If exporting an already-checkpointed (stopped) container, package directly
+  # without requiring a live process.
+  _is_running=0
+  if [ -s "$_cdir/pid" ]; then
+    _pid=$(cat "$_cdir/pid")
+    if kill -0 "$_pid" 2>/dev/null; then
+      _is_running=1
+    fi
+  fi
+
+  if [ -n "$_export_file" ] && [ "$_is_running" -eq 0 ] && [ -d "$_ckpt_dir/criu" ]; then
+    export_checkpoint_archive "$_cdir" "$_ckpt_name" "$_export_file" "$_standalone"
+    printf "Exported checkpoint '%s' to %s\n" "$_ckpt_name" "$_export_file" >&"$_msg_fd"
+    return 0
+  fi
+
+  if [ "$_is_running" -eq 0 ]; then
+    echo "Error: container '$_target' is not running." 1>&2
+    exit 1
+  fi
+
+  if [ ! -f "$_cdir/settings" ]; then
+    echo "Error: $_cdir/settings not found." 1>&2
+    exit 1
+  fi
+
+  # Load saved MINC_* configuration in a clean check
+  # shellcheck disable=SC1090,SC1091
+  . "$_cdir/settings"
+
+  if [ -n "${MINC_QEMU:-}" ]; then
+    echo "Error: QEMU/UML containers are not supported for CRIU checkpoint." 1>&2
+    exit 1
+  fi
+  if [ -z "${MINC_BACKGROUND:-}" ]; then
+    echo "Error: only background (-B) containers can be checkpointed." 1>&2
+    exit 1
+  fi
+  if [ "${MINC_KEEPDIR:-0}" -eq 0 ] && [ ! -f "$_cdir/baseid" ]; then
+    echo "Error: ephemeral containers without -k/-t cannot be checkpointed (working dir would be deleted on stop)." 1>&2
+    exit 1
+  fi
+
+  check_criu_privilege || exit 1
+  _criu=$(resolve_criu) || exit 1
+
+  mkdir -p "$_ckpt_dir"
+  rm_rf_safe "$_ckpt_dir/criu"
+  mkdir -p "$_ckpt_dir/criu"
+
+  build_ext_mounts "$_pid" "$_cdir" "$_ckpt_dir/ext-mounts"
+
+  # Determine whether container runs in a separate network namespace from host
+  _ext_net=0
+  _net_ino=
+  _self_net_ino=$(stat -L -c %i /proc/self/ns/net 2>/dev/null ||:)
+  _cont_net_ino=$(stat -L -c %i "/proc/$_pid/ns/net" 2>/dev/null ||:)
+  if [ -n "$_cont_net_ino" ] && [ "$_cont_net_ino" != "$_self_net_ino" ]; then
+    _ext_net=1
+    _net_ino=$_cont_net_ino
+  fi
+
+  # Named snapshots or --leave-running checkpoints preserve an independent copy
+  # of the OverlayFS upperdir (storage/) taken during CRIU post-dump freeze.
+  _snapshot_fs=0
+  if [ "$_leave_running" -eq 1 ] || [ "$_ckpt_name" != "default" ]; then
+    _snapshot_fs=1
+  fi
+
+  set -- dump -t "$_pid" -D "$_ckpt_dir/criu" \
+    --manage-cgroups=ignore \
+    --action-script "$MINCPORTER" \
+    -o "$_ckpt_dir/dump.log" -v4
+
+  while IFS="$(printf '\t')" read -r _key _mp _kind _src; do
+    [ -n "$_key" ] || continue
+    set -- "$@" --external "mnt[$_mp]:$_key"
+  done < "$_ckpt_dir/ext-mounts"
+
+  if [ "$_ext_net" -eq 1 ]; then
+    set -- "$@" --external "net[${_net_ino}]:minc_net"
+  fi
+  if [ "$_leave_running" -eq 1 ]; then
+    set -- "$@" --leave-running
+  fi
+  if [ "$_tcp_est" -eq 1 ]; then
+    set -- "$@" --tcp-established
+  fi
+
+  export MINC_TMPDIR="$_cdir"
+  export MINC_PORTER_CKPT_DIR="$_ckpt_dir"
+  export MINC_PORTER_SNAPSHOT_FS="$_snapshot_fs"
+
+  :;: 'Execute CRIU dump on container process tree';:
+  if ! "$_criu" "$@"; then
+    echo "Error: CRIU dump failed. See $_ckpt_dir/dump.log" 1>&2
+    if [ -f "$_ckpt_dir/dump.log" ]; then
+      tail -n 20 "$_ckpt_dir/dump.log" 1>&2 ||:
+    fi
+    exit 1
+  fi
+
+  if [ "$_snapshot_fs" -eq 0 ] && [ -f "$_cdir/log" ]; then
+    cp -p "$_cdir/log" "$_ckpt_dir/log"
+  fi
+
+  if [ "$_leave_running" -eq 0 ]; then
+    # Wait briefly for the minc-exec supervisor to observe child exit and clean
+    # up $CDIR/pid, netns, dens IP leases, and cgroups.
+    _wait_i=0
+    while [ "$_wait_i" -lt 30 ]; do
+      if [ ! -f "$_cdir/pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1 2>/dev/null || sleep 1
+      _wait_i=$((_wait_i + 1))
+    done
+    if ! kill -0 "$_pid" 2>/dev/null; then
+      rm -f "$_cdir/pid"
+    fi
+  fi
+
+  _ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)
+  _baseid=
+  [ -f "$_cdir/baseid" ] && _baseid=$(cat "$_cdir/baseid")
+  _utsname=
+  [ -f "$_cdir/utsname" ] && _utsname=$(cat "$_cdir/utsname")
+  {
+    printf "format_version=%s\n" "$(shell_quote "1")"
+    printf "name=%s\n" "$(shell_quote "$_ckpt_name")"
+    printf "timestamp=%s\n" "$(shell_quote "$_ts")"
+    printf "uuid=%s\n" "$(shell_quote "$(basename "$_cdir")")"
+    printf "utsname=%s\n" "$(shell_quote "$_utsname")"
+    printf "baseid=%s\n" "$(shell_quote "$_baseid")"
+    printf "arch=%s\n" "$(shell_quote "$(uname -m)")"
+    printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
+    printf "ext_net=%s\n" "$(shell_quote "$_ext_net")"
+    printf "leave_running=%s\n" "$(shell_quote "$_leave_running")"
+    printf "has_storage_snapshot=%s\n" "$(shell_quote "$_snapshot_fs")"
+  } > "$_ckpt_dir/meta"
+
+  if [ -n "$_export_file" ]; then
+    export_checkpoint_archive "$_cdir" "$_ckpt_name" "$_export_file" "$_standalone"
+    printf "Checkpointed %s (%s) and exported to %s\n" "$_target" "$_ckpt_name" "$_export_file" >&"$_msg_fd"
+  else
+    printf "Checkpointed %s (%s)\n" "$_target" "$_ckpt_name" >&"$_msg_fd"
+  fi
+}
+
+import_checkpoint_archive() { # import_file override_name
+  _import_file=$1
+  _ov_name=$2
+
+  if [ "$_import_file" != "-" ] && [ ! -f "$_import_file" ]; then
+    echo "Error: checkpoint archive '$_import_file' not found." 1>&2
+    return 1
+  fi
+
+  _stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-porter-import-XXXXXX")
+  trap 'rm_rf_safe "$_stage"' EXIT
+
+  tar_extract_gz "$_import_file" "$_stage"
+
+  if [ ! -f "$_stage/mincs-checkpoint.meta" ] || [ ! -d "$_stage/checkpoint/criu" ]; then
+    echo "Error: invalid MINCS checkpoint archive." 1>&2
+    return 1
+  fi
+
+  format_version=""
+  uuid=""
+  utsname=""
+  baseid=""
+  host_arch=""
+  ckpt_name="default"
+  standalone="0"
+  # shellcheck disable=SC1090,SC1091
+  . "$_stage/mincs-checkpoint.meta"
+
+  if [ "$format_version" != "1" ]; then
+    echo "Error: unsupported checkpoint archive format version '$format_version'." 1>&2
+    return 1
+  fi
+
+  _cur_arch=$(uname -m)
+  if [ -n "$host_arch" ] && [ "$host_arch" != "$_cur_arch" ]; then
+    echo "Error: checkpoint host architecture ($host_arch) does not match current host ($_cur_arch)." 1>&2
+    return 1
+  fi
+
+  if [ "${standalone:-0}" = "1" ] && [ -f "$_stage/images/layer-order" ]; then
+    while IFS= read -r _lid; do
+      [ -n "$_lid" ] || continue
+      if ! "$MINCFARM" idir "$_lid" > /dev/null 2>&1; then
+        _lbase=
+        _lname=
+        [ -f "$_stage/images/$_lid/baseid" ] && _lbase=$(cat "$_stage/images/$_lid/baseid")
+        [ -f "$_stage/images/$_lid/name" ] && _lname=$(cat "$_stage/images/$_lid/name")
+        MINC_IMPORT_UUID="$_lid" \
+        MINC_BASE_UUID="$_lbase" \
+        MINC_IMPORT_NAME="$_lname" \
+          "$MINCFARM" import "$_stage/images/$_lid/root" > /dev/null
+      fi
+    done < "$_stage/images/layer-order"
+  fi
+
+  if [ -n "$baseid" ]; then
+    if ! "$MINCFARM" pull "$baseid" > /dev/null 2>&1; then
+      echo "Error: base image '$baseid' not found locally. Re-export with --standalone." 1>&2
+      return 1
+    fi
+  fi
+
+  _final_utsname=$utsname
+  if [ -n "$_ov_name" ]; then
+    if "$MINCFARM" dir "$_ov_name" > /dev/null 2>&1; then
+      echo "Error: container name '$_ov_name' is already in use." 1>&2
+      return 1
+    fi
+    _final_utsname=$_ov_name
+  elif [ -n "$_final_utsname" ]; then
+    if "$MINCFARM" dir "$_final_utsname" > /dev/null 2>&1; then
+      echo "Warning: container name '$_final_utsname' already exists; importing without name." 1>&2
+      _final_utsname=""
+    fi
+  fi
+
+  _new_uuid=$("$MINCFARM" deliver-id "${baseid:--}" "$uuid")
+  _cdir=$("$MINCFARM" dir "$_new_uuid")
+
+  for _f in settings baseid resolv.conf hosts log; do
+    if [ -f "$_stage/container/$_f" ]; then
+      cp -p "$_stage/container/$_f" "$_cdir/$_f"
+    fi
+  done
+  if [ -n "$_final_utsname" ]; then
+    printf "%s\n" "$_final_utsname" > "$_cdir/utsname"
+  else
+    rm -f "$_cdir/utsname"
+  fi
+  if [ -d "$_stage/container/storage" ]; then
+    rm_rf_safe "$_cdir/storage"
+    cp -a "$_stage/container/storage" "$_cdir/storage"
+  else
+    mkdir -p "$_cdir/storage"
+  fi
+
+  validate_ckpt_name "${ckpt_name:-default}" || return 1
+  mkdir -p "$_cdir/checkpoints/$ckpt_name"
+  cp -a "$_stage/checkpoint/criu" "$_cdir/checkpoints/$ckpt_name/criu"
+  [ -f "$_stage/checkpoint/ext-mounts" ] && cp -p "$_stage/checkpoint/ext-mounts" "$_cdir/checkpoints/$ckpt_name/ext-mounts"
+  [ -f "$_stage/checkpoint/meta" ] && cp -p "$_stage/checkpoint/meta" "$_cdir/checkpoints/$ckpt_name/meta"
+  [ -f "$_stage/container/log" ] && cp -p "$_stage/container/log" "$_cdir/checkpoints/$ckpt_name/log"
+
+  rm_rf_safe "$_stage"
+  trap - EXIT
+  printf "%s\t%s\n" "$_new_uuid" "$ckpt_name"
+}
+
+cmd_restore() {
+  _import_file=
+  _no_start=0
+  _ov_name=
+  _ov_binds=
+  _ov_ports=
+  _ov_netmode=
+  _ov_rootdir=
+  _tcp_opts=
+
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      --import)
+        [ $# -ge 2 ] || usage "--import requires a file path or '-'"
+        _import_file=$2
+        shift 2
+        ;;
+      --no-start)
+        _no_start=1
+        shift 1
+        ;;
+      --name)
+        [ $# -ge 2 ] || usage "--name requires a container name"
+        _ov_name=$2
+        shift 2
+        ;;
+      -b|--bind)
+        [ $# -ge 2 ] || usage "$1 requires HOST:CONT[:ro]"
+        _b_arg=$2
+        case "$_b_arg" in
+          *:ro) _b_arg=${_b_arg%:ro} ;;
+          *:rw) _b_arg=${_b_arg%:rw} ;;
+        esac
+        _hp=${_b_arg%%:*}
+        _cp=${_b_arg#*:}
+        if [ "$_hp" = "$_b_arg" ] || [ -z "$_cp" ]; then
+          usage "invalid --bind specification '$2' (expected HOST:CONT)"
+        fi
+        _hp=$(abspath "$_hp") || { echo "Error: bind source '$_hp' does not exist." 1>&2; exit 1; }
+        _cp=$(normalize_path "$_cp")
+        if [ -n "$_ov_binds" ]; then
+          _ov_binds="$_ov_binds
+$_cp	$_hp"
+        else
+          _ov_binds="$_cp	$_hp"
+        fi
+        shift 2
+        ;;
+      -p|--port)
+        [ $# -ge 2 ] || usage "$1 requires HPORT:CPORT[:proto]"
+        _ov_ports="$2 $_ov_ports"
+        shift 2
+        ;;
+      -n|--net)
+        [ $# -ge 2 ] || usage "$1 requires a network mode"
+        _ov_netmode=$2
+        shift 2
+        ;;
+      -r|--rootdir)
+        [ $# -ge 2 ] || usage "$1 requires a directory"
+        _ov_rootdir=$(abspath "$2") || { echo "Error: rootdir '$2' not found." 1>&2; exit 1; }
+        shift 2
+        ;;
+      --tcp-established)
+        _tcp_opts="${_tcp_opts:+$_tcp_opts }--tcp-established"
+        shift 1
+        ;;
+      --tcp-close)
+        _tcp_opts="${_tcp_opts:+$_tcp_opts }--tcp-close"
+        shift 1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        usage "unknown restore option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if [ -n "$_import_file" ]; then
+    _imp_info=$(import_checkpoint_archive "$_import_file" "$_ov_name") || exit 1
+    _target=$(printf "%s" "$_imp_info" | cut -f1)
+    _ckpt_name=$(printf "%s" "$_imp_info" | cut -f2)
+    if [ "$_no_start" -eq 1 ]; then
+      printf "%s\n" "$_target"
+      return 0
+    fi
+  else
+    [ $# -ge 1 ] || usage "restore requires a container UUID/name or --import"
+    _target=$1
+    shift 1
+    _ckpt_name=${1:-default}
+  fi
+
+  validate_ckpt_name "$_ckpt_name" || exit 1
+  _cdir=$(resolve_container_dir "$_target") || exit 1
+  _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
+
+  if [ ! -d "$_ckpt_dir/criu" ]; then
+    echo "Error: checkpoint '$_ckpt_name' not found for $_target." 1>&2
+    exit 1
+  fi
+  if [ ! -f "$_cdir/settings" ]; then
+    echo "Error: $_cdir/settings not found." 1>&2
+    exit 1
+  fi
+
+  if [ -s "$_cdir/pid" ]; then
+    _old_pid=$(cat "$_cdir/pid")
+    if kill -0 "$_old_pid" 2>/dev/null; then
+      echo "Error: container $_target (pid $_old_pid) is already running." 1>&2
+      exit 1
+    fi
+    rm -f "$_cdir/pid"
+  fi
+
+  check_criu_privilege || exit 1
+  _criu=$(resolve_criu) || exit 1
+
+  # Reset MINC_* state before sourcing saved container settings
+  export MINC_BASEDIR=
+  export MINC_UTSNAME=
+  export MINC_NETNS=
+  export MINC_NETMODE=
+  export MINC_PORT_MAP=
+  export MINC_DNS=
+  export MINC_RWBIND=
+  # shellcheck disable=SC1090,SC1091
+  . "$_cdir/settings"
+
+  if [ -n "$_ov_rootdir" ]; then
+    MINC_BASEDIR=$_ov_rootdir
+  elif [ -s "$_cdir/baseid" ]; then
+    MINC_BASEDIR=$("$MINCFARM" imagestack "$(cat "$_cdir/baseid")")
+  fi
+  if [ -z "${MINC_BASEDIR:-}" ]; then
+    echo "Error: unable to determine MINC_BASEDIR for restore." 1>&2
+    exit 1
+  fi
+  export MINC_BASEDIR
+
+  # Check network namespace compatibility with checkpoint metadata
+  _ext_net=0
+  if [ -f "$_ckpt_dir/meta" ]; then
+    _ext_net=$( (
+      ext_net="0"
+      # shellcheck disable=SC1090,SC1091
+      . "$_ckpt_dir/meta"
+      printf "%s\n" "${ext_net:-0}"
+    ) )
+  fi
+
+  if [ -n "$_ov_netmode" ] || [ -n "$_ov_ports" ]; then
+    if [ "$_ext_net" -ne 1 ]; then
+      echo "Error: cannot apply --net/--port on restore when checkpoint was created without an isolated network namespace." 1>&2
+      exit 1
+    fi
+  fi
+
+  if [ -n "${MINC_NETNS:-}" ]; then
+    MINC_NETNS="minc$$"
+    export MINC_NETNS
+  fi
+  if [ -n "$_ov_netmode" ]; then
+    export MINC_NETNS="minc$$"
+    export MINC_NETMODE="$_ov_netmode"
+  fi
+  if [ -n "$_ov_ports" ]; then
+    export MINC_NETNS="minc$$"
+    export MINC_NETMODE="dens"
+    export MINC_PORT_MAP="$_ov_ports"
+  fi
+
+  if [ -n "$_ov_name" ]; then
+    if [ -z "$_import_file" ] && "$MINCFARM" dir "$_ov_name" > /dev/null 2>&1; then
+      _existing=$("$MINCFARM" dir "$_ov_name")
+      if [ "$_existing" != "$_cdir" ]; then
+        echo "Error: container name '$_ov_name' is already in use." 1>&2
+        exit 1
+      fi
+    fi
+    export MINC_UTSNAME="$_ov_name"
+    printf "%s\n" "$_ov_name" > "$_cdir/utsname"
+  fi
+
+  # Restore upperdir snapshot for named or --leave-running checkpoints
+  if [ -d "$_ckpt_dir/storage" ]; then
+    rm_rf_safe "$_cdir/storage"
+    cp -a "$_ckpt_dir/storage" "$_cdir/storage"
+  fi
+
+  # Restore exact /dev/console (log) snapshot when needed so CRIU's open file
+  # size verification passes without truncating previously recorded output.
+  if [ -f "$_ckpt_dir/log" ]; then
+    _need_log_restore=0
+    if [ -d "$_ckpt_dir/storage" ] || [ ! -f "$_cdir/log" ]; then
+      _need_log_restore=1
+    else
+      _sz_ckpt=$(wc -c < "$_ckpt_dir/log")
+      _sz_cur=$(wc -c < "$_cdir/log")
+      [ "$_sz_ckpt" -ne "$_sz_cur" ] && _need_log_restore=1
+    fi
+    if [ "$_need_log_restore" -eq 1 ]; then
+      cp -p "$_ckpt_dir/log" "$_cdir/log"
+    fi
+  elif [ ! -f "$_cdir/log" ]; then
+    : > "$_cdir/log"
+  fi
+
+  # OverlayFS requires a clean workdir matching the upperdir before mounting
+  rm_rf_safe "$_cdir/work"
+  mkdir -p "$_cdir/work" "$_cdir/root"
+  rm -f "$_cdir/pid" "$_cdir/criu-restore.ok" "$_cdir/criu-restore.log"
+
+  export MINC_TMPDIR="$_cdir"
+  export MINC_BACKGROUND=":;: 'Exit.';:"
+  export MINC_KEEPDIR=1
+  export MINC_CRIU_RESTORE="$_ckpt_dir"
+  export MINC_PORTER_TCP_OPTS="$_tcp_opts"
+  export MINC_PORTER_BIND_OVERRIDES="$_ov_binds"
+
+  :;: 'Launch minc-exec supervisor in background (preserving console log intact)';:
+  setsid "$MINCEXEC" 1>> "$_cdir/debug" 2>&1 < /dev/null &
+  _sup_pid=$!
+
+  # Wait synchronously for post-resume handshake or supervisor failure
+  _tries=0
+  while [ "$_tries" -lt 150 ]; do
+    if [ -f "$_cdir/criu-restore.ok" ]; then
+      rm -f "$_cdir/criu-restore.ok"
+      _new_pid=""
+      [ -s "$_cdir/pid" ] && _new_pid=$(cat "$_cdir/pid")
+      echo "Restored $_target ($_ckpt_name)${_new_pid:+ pid=$_new_pid}"
+      return 0
+    fi
+    if ! kill -0 "$_sup_pid" 2>/dev/null; then
+      echo "Error: CRIU restore failed for $_target ($_ckpt_name)." 1>&2
+      if [ -f "$_cdir/criu-restore.log" ]; then
+        tail -n 20 "$_cdir/criu-restore.log" 1>&2 ||:
+      elif [ -f "$_cdir/debug" ]; then
+        tail -n 20 "$_cdir/debug" 1>&2 ||:
+      fi
+      exit 1
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _tries=$((_tries + 1))
+  done
+
+  echo "Error: timed out waiting for CRIU restore of $_target. See $_cdir/criu-restore.log" 1>&2
+  exit 1
+}
+
+# Internal entrypoint executed by minc-exec inside "unshare -m" (and ip netns if active)
+cmd_restore_exec() {
+  [ -n "${MINC_TMPDIR:-}" ] && [ -d "$MINC_TMPDIR" ]
+  [ -n "${MINC_BASEDIR:-}" ]
+  [ -n "${MINC_CRIU_RESTORE:-}" ] && [ -d "$MINC_CRIU_RESTORE/criu" ]
+
+  _criu=$(resolve_criu) || exit 1
+
+  :;: 'Isolate mount namespace and mount OverlayFS rootfs for CRIU restore';:
+  mount --make-rprivate /
+  export LIBMOUNT_MTAB=/proc/mounts
+  "$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
+
+  _ext_net=0
+  if [ -f "$MINC_CRIU_RESTORE/meta" ]; then
+    ext_net="0"
+    # shellcheck disable=SC1090,SC1091
+    . "$MINC_CRIU_RESTORE/meta"
+    _ext_net=${ext_net:-0}
+  fi
+
+  set -- restore \
+    -D "$MINC_CRIU_RESTORE/criu" \
+    --root "$MINC_TMPDIR/root" \
+    --pidfile "$MINC_TMPDIR/pid" \
+    --manage-cgroups=ignore \
+    --action-script "$MINCPORTER" \
+    -o "$MINC_TMPDIR/criu-restore.log" -v4
+
+  if [ -n "${MINC_PORTER_TCP_OPTS:-}" ]; then
+    # shellcheck disable=SC2086
+    set -- "$@" $MINC_PORTER_TCP_OPTS
+  fi
+
+  if [ -f "$MINC_CRIU_RESTORE/ext-mounts" ]; then
+    while IFS="$(printf '\t')" read -r _key _mp _kind _def_src; do
+      [ -n "$_key" ] || continue
+      _host_src=$_def_src
+      case "$_kind" in
+        resolv)  _host_src="$MINC_TMPDIR/resolv.conf" ;;
+        hosts)   _host_src="$MINC_TMPDIR/hosts" ;;
+        console) _host_src="$MINC_TMPDIR/log" ;;
+        mask)    _host_src="/dev/null" ;;
+        bind)
+          if [ -n "${MINC_PORTER_BIND_OVERRIDES:-}" ]; then
+            _ov_src=$(printf "%s\n" "$MINC_PORTER_BIND_OVERRIDES" | \
+              awk -F '\t' -v target="$_mp" '$1 == target { hp = $2 } END { print hp }')
+            [ -n "$_ov_src" ] && _host_src=$_ov_src
+          fi
+          ;;
+      esac
+      set -- "$@" --external "mnt[${_key}]:${_host_src}"
+    done < "$MINC_CRIU_RESTORE/ext-mounts"
+  fi
+
+  if [ "$_ext_net" -eq 1 ]; then
+    ip link set lo up 2>/dev/null ||:
+    exec 3</proc/self/ns/net
+    set -- "$@" --inherit-fd "fd[3]:minc_net"
+  fi
+
+  :;: 'Execute CRIU restore (foreground in supervisor until restored container exits)';:
+  exec "$_criu" "$@"
+}
+
+[ $# -eq 0 ] && usage
+subcmd=$1
+shift 1
+case "$subcmd" in
+  checkpoint)
+    cmd_checkpoint "$@"
+    ;;
+  restore)
+    cmd_restore "$@"
+    ;;
+  _restore-exec)
+    cmd_restore_exec "$@"
+    ;;
+  -h|--help)
+    usage
+    ;;
+  *)
+    usage "unknown subcommand: $subcmd"
+    ;;
+esac

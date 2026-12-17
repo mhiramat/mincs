@@ -8,6 +8,7 @@ export PATH
 LIBEXEC=$(dirname "$0")/libexec
 MINCFARM=$LIBEXEC/minc-farm
 MINCSMGL=$LIBEXEC/minc-smuggler
+MINCPORTER=$LIBEXEC/minc-porter
 
 usage() { # [error messages]
   [ $# -ne 0 ] && echo "$*"
@@ -22,6 +23,8 @@ usage() { # [error messages]
   echo "    stop UUID           Gracefully stop a running container (SIGTERM -> SIGKILL)"
   echo "    kill UUID [SIG]     Send a signal to a running container (default: KILL)"
   echo "    logs [-f] [--debug] UUID  Show container stdout/stderr log (-f to follow)"
+  echo "    checkpoint [OPTS] UUID [NAME]  Checkpoint a running container (or --list/--rm/--export)"
+  echo "    restore [OPTS] [UUID [NAME]]   Restore a checkpointed container (or --import)"
   echo "    pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG] Import a docker image from Dockerhub"
   echo "    import DIR|IMAGE    Import DIR or Docker IMAGE as an image"
   echo "    commit UUID         Commit specified container to image"
@@ -392,6 +395,9 @@ case $cmd in
     ;;
   logs)
     do_logs "$@"
+    ;;
+  checkpoint|restore)
+    exec "$MINCPORTER" "$cmd" "$@"
     ;;
   rename|renamei|tag)
     [ $# -ge 2 ] || usage "No uuid/name was given."
