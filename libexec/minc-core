@@ -280,5 +280,9 @@ mount -t tmpfs tmpfs "$RD/tmp"
 
 user_bindmount
 
+if [ -n "${MINC_BACKGROUND:-}" ] && command -v setsid > /dev/null 2>&1; then
+  :;: 'Make container PID 1 a session leader in background mode (for CRIU)';:
+  exec setsid "$MINCLEASH" "$RD" "$@"
+fi
 :;: 'Exec leash (pivot_root/setpriv) to run command in new rootfs';:
 exec "$MINCLEASH" "$RD" "$@"

@@ -303,7 +303,7 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     apply_env_list "$ENV_LIST"
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
-      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@" >> /dev/console 2>&1
+      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@" < /dev/null >> /dev/console 2>&1
     else
       # shellcheck disable=SC2086
       exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@"
@@ -324,13 +324,13 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     if [ -n "$USERSPEC" ]; then
       command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
       if [ -n "$BG" ]; then
-        exec chroot --userspec="$USERSPEC" / "$CMD" "$@" >> /dev/console 2>&1
+        exec chroot --userspec="$USERSPEC" / "$CMD" "$@" < /dev/null >> /dev/console 2>&1
       else
         exec chroot --userspec="$USERSPEC" / "$CMD" "$@"
       fi
     else
       if [ -n "$BG" ]; then
-        exec "$CMD" "$@" >> /dev/console 2>&1
+        exec "$CMD" "$@" < /dev/null >> /dev/console 2>&1
       else
         exec "$CMD" "$@"
       fi
@@ -383,7 +383,7 @@ else
     _trace_rc=0
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
-      $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1 &
+      $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" < "$RD/dev/null" >> "$RD/dev/console" 2>&1 &
     else
       # shellcheck disable=SC2086
       $DEBUG_PREFIX $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" &
@@ -395,7 +395,7 @@ else
     exit "$_trace_rc"
   elif [ -n "$BG" ]; then
     # shellcheck disable=SC2086
-    exec $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" >> "$RD/dev/console" 2>&1
+    exec $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@" < "$RD/dev/null" >> "$RD/dev/console" 2>&1
   else
     # shellcheck disable=SC2086
     exec $SP_PREFIX chroot $CHROOT_OPT "$RD" $INNER_SP_PREFIX "$CMD" "$@"

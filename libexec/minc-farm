@@ -40,7 +40,7 @@ error() {
 }
 
 usage() {
-  echo "Usage: $0 <lc|list|li|images|import|commit|fork|bind|unbind|rm|rmi|pull|dir|idir|imagestack|baseid> [args...]"
+  echo "Usage: $0 <lc|list|li|images|import|commit|fork|deliver-id|bind|unbind|rm|rmi|pull|dir|idir|imagestack|baseid> [args...]"
   exit 1
 }
 
@@ -93,6 +93,33 @@ deliver() { # base-uuid
   TMPDIR=$MINCS_CONTAINERS/$UUID
   mkdir -p "$TMPDIR/root"
   echo "$BASEID" > "$TMPDIR/baseid"
+  echo "$UUID"
+}
+
+# Allocate a container directory with an optional preferred UUID (used by import/restore).
+# If BASEID is "-" or empty, omit baseid (e.g. host-root container).
+deliver_id() { # base-uuid|- [preferred-uuid]
+  BASEID=${1:-}
+  PREF=${2:-}
+  UUID=
+  if [ -n "$PREF" ]; then
+    case "$PREF" in
+      */*|.|..|*[!A-Za-z0-9._-]*) ;;
+      *)
+        if [ ! -e "$MINCS_CONTAINERS/$PREF" ]; then
+          UUID=$PREF
+        fi
+        ;;
+    esac
+  fi
+  if [ -z "$UUID" ]; then
+    UUID=$(head -c 16K /dev/urandom | sha256sum | cut -f 1 -d " ")
+  fi
+  TMPDIR=$MINCS_CONTAINERS/$UUID
+  mkdir -p "$TMPDIR/root"
+  if [ -n "$BASEID" ] && [ "$BASEID" != "-" ]; then
+    echo "$BASEID" > "$TMPDIR/baseid"
+  fi
   echo "$UUID"
 }
 
@@ -196,6 +223,14 @@ list_containers() {
         STATUS="RUNNING"
       fi
     fi
+    if [ "$STATUS" = "STOPPED" ]; then
+      for _ckpt in "$i"/checkpoints/*/criu; do
+        if [ -d "$_ckpt" ]; then
+          STATUS="CHECKPOINTED"
+          break
+        fi
+      done
+    fi
     echo "$ID	$PID	$STATUS	$NAME"
   done
 }
@@ -273,6 +308,9 @@ case $cmd in
   fork) # IMID
     UUID=$(i2uuid "$1")
     deliver "$UUID"
+    ;;
+  deliver-id) # BASEID|- [PREFERRED_UUID]
+    deliver_id "${1:-}" "${2:-}"
     ;;
   bind) # COID
     UUID=$(c2uuid "$1")

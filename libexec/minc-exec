@@ -8,6 +8,7 @@ LIBEXEC=$(dirname "$0")
 MINCCAGE=$LIBEXEC/minc-cage
 MINCCORE=$LIBEXEC/minc-core
 MINCDENS=$LIBEXEC/minc-dens
+MINCPORTER=$LIBEXEC/minc-porter
 
 # Exit if any errors
 set -eu
@@ -25,8 +26,42 @@ trap '' INT QUIT
 [ -n "${MINC_BASEDIR:-}" ]
 [ -d "${MINC_TMPDIR:-}" ]
 
+shell_quote() { # str
+  printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Persist MINC_* configuration variables in safely quoted POSIX shell form so
+# minc-porter can reload them during checkpoint and restore without breaking on
+# spaces, quotes, or multiline values (e.g. MINC_ENV_LIST).
+save_minc_settings() { # target_file
+  _dst=$1
+  : > "$_dst"
+  for _var in \
+    MINC_UTSNAME MINC_NETNS MINC_NETMODE MINC_PORT_MAP MINC_DNS MINC_RWBIND \
+    MINC_USERSPEC MINC_DROPCAPS MINC_NO_NEW_PRIVS MINC_READONLY MINC_USE_DEV \
+    MINC_MNT_DEBUGFS MINC_PIVOT MINC_DIRECT MINC_X11 MINC_ARCH MINC_CROSS_QEMU \
+    MINC_CPUMASK MINC_MEM_LIMIT MINC_MEM_SWAP MINC_MEM_KMEM MINC_CPU_SHARES \
+    MINC_CPU_QUOTA MINC_PID_MAX MINC_BACKGROUND MINC_KEEPDIR MINC_WORKDIR \
+    MINC_ROOTLESS MINC_NOPRIV MINC_KEEP_ID MINC_QEMU MINC_BASEDIR MINC_ENV_LIST
+  do
+    eval "_isset=\${${_var}+set}"
+    [ -n "$_isset" ] || continue
+    eval "_val=\${${_var}}"
+    case "$_var" in
+      MINC_KEEPDIR|MINC_PIVOT|MINC_READONLY|MINC_NO_NEW_PRIVS|MINC_X11|MINC_KEEP_ID)
+        printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" >> "$_dst"
+        ;;
+      *)
+        if [ -n "$_val" ]; then
+          printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" >> "$_dst"
+        fi
+        ;;
+    esac
+  done
+}
+
 :;: "Save current setting parameters" ;:
-env | grep ^MINC_ > "$MINC_TMPDIR/settings"
+save_minc_settings "$MINC_TMPDIR/settings"
 
 TRAPCMD=${MINC_BACKGROUND:-}
 cleanup_exec() {
@@ -309,6 +344,17 @@ build_rootless_unshare_opts() { # [keep_id]
 }
 
 :;: 'Enter new namespace and execute command';:
+if [ -n "${MINC_CRIU_RESTORE:-}" ]; then
+  :;: 'Enter private mount namespace for CRIU container restore';:
+  _r_uopt="-m"
+  if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    _r_uopt="$_r_uopt $(build_rootless_unshare_opts "${MINC_KEEP_ID:-0}")"
+    [ -n "${ROOTLESS_NET:-}" ] && _r_uopt="$_r_uopt -n"
+  fi
+  # shellcheck disable=SC2086
+  $IP_NETNS unshare $_r_uopt "$MINCPORTER" _restore-exec
+  exit $?
+fi
 # Create isolated namespaces:
 #   -i (IPC), -u (UTS), -m (Mount), -p (PID), -f (fork child into new PID ns)
 #   -C (Cgroup namespace, when supported by unshare and the kernel) so the

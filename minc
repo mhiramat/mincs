@@ -514,6 +514,7 @@ else
   KEEPDIR=1
 fi
 
+export MINC_KEEPDIR="$KEEPDIR"
 if [ -n "$MINC_BACKGROUND" ]; then
   if [ "$KEEPDIR" -eq 0 ]; then
     MINC_BACKGROUND=$TRAPCMD
