@@ -157,7 +157,7 @@ sudo ufw allow from <移行元IP> to any port 22 proto tcp
    移行先ホストの `/home/minc-migrator/.ssh/authorized_keys` へ登録します：
 
    ```sh
-   sudo tee -a /home/minc-migrator/.ssh/authorized_keys << 'EOF'
+   cat << 'EOF' | sudo tee -a /home/minc-migrator/.ssh/authorized_keys
    ssh-ed25519 AAAA... mincs-migrate
    EOF
    sudo chmod 600 /home/minc-migrator/.ssh/authorized_keys
@@ -166,9 +166,10 @@ sudo ufw allow from <移行元IP> to any port 22 proto tcp
 
 3. **SSH 接続の硬化設定（推奨）**:
 
-   移行先ホストに `/etc/ssh/sshd_config.d/90-mincs-migrate.conf` を作成します：
+   移行先ホストに `/etc/ssh/sshd_config.d/90-mincs-migrate.conf` を作成し、構文検査のうえ `sshd` をリロードします：
 
-   ```text
+   ```sh
+   cat << 'EOF' | sudo tee /etc/ssh/sshd_config.d/90-mincs-migrate.conf
    Match User minc-migrator
        PasswordAuthentication no
        KbdInteractiveAuthentication no
@@ -176,26 +177,18 @@ sudo ufw allow from <移行元IP> to any port 22 proto tcp
        AllowTcpForwarding no
        X11Forwarding no
        AllowAgentForwarding no
-   ```
-
-   構文検査してリロードします：
-
-   ```sh
+   EOF
    sudo sshd -t && sudo systemctl reload ssh
    ```
 
 4. **最小権限 `sudoers` の設定**:
 
-   移行先ホストに `/etc/sudoers.d/mincs-migrate` を作成します（`/usr/bin/marten` に配置した場合はパスを合わせてください）：
-
-   ```text
-   Defaults:minc-migrator !requiretty
-   minc-migrator ALL=(root) NOPASSWD: /usr/local/bin/marten, /usr/bin/rsync
-   ```
-
-   権限を `0440` にし、必ず `visudo -cf` で構文検証します：
+   移行先ホストに `/etc/sudoers.d/mincs-migrate` を作成し（`/usr/bin/marten` に配置した場合はパスを合わせてください）、権限を `0440` に設定して `visudo -cf` で構文検証します：
 
    ```sh
+   cat << 'EOF' | sudo tee /etc/sudoers.d/mincs-migrate
+   minc-migrator ALL=(root) NOPASSWD: /usr/local/bin/marten, /usr/bin/rsync
+   EOF
    sudo chmod 440 /etc/sudoers.d/mincs-migrate
    sudo visudo -cf /etc/sudoers.d/mincs-migrate
    ```
@@ -206,12 +199,15 @@ sudo ufw allow from <移行元IP> to any port 22 proto tcp
 
 信頼された閉域環境では、移行先の `/etc/ssh/sshd_config.d/90-mincs-root.conf` で公開鍵認証のみの root ログインを使うこともできます：
 
-```text
+```sh
+cat << 'EOF' | sudo tee /etc/ssh/sshd_config.d/90-mincs-root.conf
 PermitRootLogin prohibit-password
 PasswordAuthentication no
+EOF
+sudo sshd -t && sudo systemctl reload ssh
 ```
 
-`sudo sshd -t && sudo systemctl reload ssh` 後、`/root/.ssh/authorized_keys`（`0600`）へ公開鍵を配置します。この場合 `--remote-sudo` は不要です。
+その後 `/root/.ssh/authorized_keys`（`0600`）へ公開鍵を配置します。この場合 `--remote-sudo` は不要です。
 
 ### 3.4 初回ホスト鍵の登録
 

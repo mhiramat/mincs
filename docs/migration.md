@@ -161,7 +161,7 @@ Using a dedicated non-root SSH account (`minc-migrator`) with a tightly scoped `
    Append that public key on the destination host:
 
    ```sh
-   sudo tee -a /home/minc-migrator/.ssh/authorized_keys << 'EOF'
+   cat << 'EOF' | sudo tee -a /home/minc-migrator/.ssh/authorized_keys
    ssh-ed25519 AAAA... mincs-migrate
    EOF
    sudo chmod 600 /home/minc-migrator/.ssh/authorized_keys
@@ -170,9 +170,10 @@ Using a dedicated non-root SSH account (`minc-migrator`) with a tightly scoped `
 
 3. **Harden SSH access for `minc-migrator` (optional, recommended)**:
 
-   Create `/etc/ssh/sshd_config.d/90-mincs-migrate.conf`:
+   Create `/etc/ssh/sshd_config.d/90-mincs-migrate.conf`, validate, and reload `sshd`:
 
-   ```text
+   ```sh
+   cat << 'EOF' | sudo tee /etc/ssh/sshd_config.d/90-mincs-migrate.conf
    Match User minc-migrator
        PasswordAuthentication no
        KbdInteractiveAuthentication no
@@ -180,26 +181,18 @@ Using a dedicated non-root SSH account (`minc-migrator`) with a tightly scoped `
        AllowTcpForwarding no
        X11Forwarding no
        AllowAgentForwarding no
-   ```
-
-   Validate and reload `sshd`:
-
-   ```sh
+   EOF
    sudo sshd -t && sudo systemctl reload ssh
    ```
 
 4. **Configure passwordless least-privilege `sudoers`**:
 
-   Create `/etc/sudoers.d/mincs-migrate` (adjust paths if installed under `/usr/bin` instead of `/usr/local/bin`):
-
-   ```text
-   Defaults:minc-migrator !requiretty
-   minc-migrator ALL=(root) NOPASSWD: /usr/local/bin/marten, /usr/bin/rsync
-   ```
-
-   Verify permissions and syntax (`visudo -cf` must succeed before leaving):
+   Create `/etc/sudoers.d/mincs-migrate` (adjust paths if installed under `/usr/bin` instead of `/usr/local/bin`), set permissions to `0440`, and validate with `visudo -cf`:
 
    ```sh
+   cat << 'EOF' | sudo tee /etc/sudoers.d/mincs-migrate
+   minc-migrator ALL=(root) NOPASSWD: /usr/local/bin/marten, /usr/bin/rsync
+   EOF
    sudo chmod 440 /etc/sudoers.d/mincs-migrate
    sudo visudo -cf /etc/sudoers.d/mincs-migrate
    ```
@@ -210,12 +203,15 @@ Using a dedicated non-root SSH account (`minc-migrator`) with a tightly scoped `
 
 In trusted lab environments, you can SSH directly as `root` with key-only authentication in `/etc/ssh/sshd_config.d/90-mincs-root.conf`:
 
-```text
+```sh
+cat << 'EOF' | sudo tee /etc/ssh/sshd_config.d/90-mincs-root.conf
 PermitRootLogin prohibit-password
 PasswordAuthentication no
+EOF
+sudo sshd -t && sudo systemctl reload ssh
 ```
 
-Then run `sudo sshd -t && sudo systemctl reload ssh` and place the operator's public key in `/root/.ssh/authorized_keys` (`0600`). In this mode `--remote-sudo` is not required.
+Then place the operator's public key in `/root/.ssh/authorized_keys` (`0600`). In this mode `--remote-sudo` is not required.
 
 ### 3.4 First-Time Host Key Verification
 
