@@ -14,7 +14,8 @@ MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さ�
 | `libexec/minc-leash` | `minc-core` から `exec` | `pivot_root`/`chroot` ルート切替、`setpriv(1)` 権限削減、環境変数消去、最終 `exec` |
 | `libexec/minc-cage` | `minc-exec` が `--prepare` 実行＆source | Cgroups v1 / 統一 Cgroup v2 / ルートレス委譲 Cgroup v2 によるリソース制限 |
 | `libexec/minc-dens` | `minc-exec`, `ermine-ifup`, `install.sh` が source | ホストブリッジ (`mincbr0`)、veth、`flock` IP リース、`nftables`/`iptables` NAT & DNAT |
-| `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、再帰 `rmi -f` |
+| `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter`, `minc-appraiser` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、`lc -v/--wide`、再帰 `rmi -f` |
+| `libexec/minc-appraiser` | `marten inspect` が実行 | コンテナ詳細メタデータ・稼働 `/proc` 状態検査（人間向け整形 / `jq` 非依存 `--json`） |
 | `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU チェックポイント／リストア、`--pre-dump`、外部マウント対応表、SSH コールド／ライブ移行 (`migrate`/`_migrate`) |
 | `libexec/minc-smuggler` | `marten pull` が実行 | Docker Registry HTTP API v2 / OCI Image Index マニフェスト・レイヤー blob ダウンローダ |
 | `libexec/minc-trapper` | `polecat` が実行 | 動的アクセスファイル・ELF 共有ライブラリ収集器（`strace`, `objdump`, `readelf`, `ldconfig`） |
@@ -150,7 +151,7 @@ Docker 風のブリッジネットワーク（`mincbr0`、デフォルト `192.1
   - `containers/<SHA256>/`: `baseid`, `storage/`（upperdir）, `work/`, `root/`, ランタイムメタデータ（`utsname`, `pid`, `log`, `cgroup` 等）
 - **レイヤー合成 (`imagestack` / `_fabricate`)**: `baseid` を再帰的に辿って OverlayFS の `lowerdir` 用コロン区切り文字列（`top:...:base`）を生成します。
 - **ID 解決 (`c2uuid` / `i2uuid`)**: 名前完全一致を優先し、次に UUID 前方一致で解決します。
-- **運用性と安全性**: `lc` では `kill -0 "$PID"` で正確な `RUNNING`/`STOPPED` を表示し、`rmi -f` はサブシェル再帰で依存コンテナ・子イメージを一括削除し、`rm_rf_safe()` で subuid 所有ファイルも確実に除去します。
+- **運用性と安全性**: `lc` では `kill -0 "$PID"` で正確な `RUNNING`/`CHECKPOINTED`/`STOPPED` を表示し（`MINC_WIDE=1` で `IMAGE`, 稼働時 `IPV4`, `PORTS`, `CKPTS` を追加）、`rmi -f` はサブシェル再帰で依存コンテナ・子イメージを一括削除し、`rm_rf_safe()` で subuid 所有ファイルも確実に除去します。
 
 ---
 
@@ -220,3 +221,16 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
 - **単一 SSH 多重化マイグレーション (`migrate` / `_migrate`)**: SSH `ControlMaster` 上で `marten _migrate`（`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`）を呼び出し、`sudo` の `env_reset` に影響されない CLI 引数（`--mincs-dir`/`--criu`）で制御します。停止前に不足ベースレイヤーと `storage/`（`rsync` 優先、`tar` 自動フォールバック）を事前同期し、`--rollback`・`--remove-source` にも対応します。
 - **`--action-script` と同期ハンドシェイク**: `post-dump` で静止状態の `storage/`・`log` をスナップショットし、`post-resume` で `$MINC_TMPDIR/criu-restore.ok` を生成することで、`$MINC_TMPDIR/log` を切り詰めることなく復元成否と新 PID を同期通知します。
 - **可搬アーカイブ (`--export` / `--import`)**: CRIU イメージ（`pre-*` 連鎖含む）、`ext-mounts`、`settings`、`log`、`storage/`（xattr 対応環境では OverlayFS xattr 保持）、および `--standalone` 指定時のベースイメージレイヤー群を `.tar.gz`（ファイルまたは `-` 標準入出力）として入出力します。
+
+---
+
+## 13. `libexec/minc-appraiser` — コンテナ検査モジュール
+
+### 役割と提供機能
+`marten inspect [--json] UUID [UUID...]` を担う読み取り専用の POSIX モジュールです。`jq` に依存せず、`minc-farm` を多層ストレージ管理に専念させます。
+
+### 実装詳細
+- **ストレージ参照のカプセル化 (`resolve_inspect_target`)**: `settings` を含むディレクトリパスは直接受理し、ID／名前解決・ベースイメージ確認 (`idir`)・`lowerdir` 取得 (`imagestack`) は `minc-farm` へ委譲することで `$MINCS_DIR` や `/etc/mincs.conf` の定義を一元化します。
+- **安全な設定読込 (`load_settings_vars`)**: `$DIR/settings` を独立した `sh -s` サブシェルで読み込んでシングルクォート済みの `s_*` 変数群として返すため、旧形式や未クォートの設定ファイルで自身の `MINC_*` 環境が汚染されません。
+- **稼働状態と静的設定の切り分け**: `kill -0 "$PID"` で生存確認し、`/proc/<PID>/cmdline`・`/proc/<PID>/status`（`VmRSS`）・`/proc/<PID>/stat`（`starttime` → 稼働時間）・`$DIR/ipv4` は `STATUS = RUNNING` のときのみ出力します（停止／チェックポイント時は `-` / `null`）。
+- **純粋 POSIX JSON 出力**: `awk` による文字列エスケープ（`json_escape`）で単一オブジェクトおよび複数ターゲット配列の JSON 出力に対応します。

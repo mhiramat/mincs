@@ -17,7 +17,8 @@ for how Linux containers work under the hood.
 | `libexec/minc-leash` | `exec`'d by `minc-core` | `pivot_root`/`chroot` root switch, `setpriv(1)` privilege drop, env scrubbing, final `exec` |
 | `libexec/minc-cage` | Run (`--prepare`) and sourced by `minc-exec` | Resource limits via Cgroups v1, unified Cgroup v2, and rootless delegated Cgroup v2 |
 | `libexec/minc-dens` | Sourced by `minc-exec`, `ermine-ifup`, `install.sh` | Host bridge (`mincbr0`), veth pairs, `flock`-locked IP leases, `nftables`/`iptables` NAT & DNAT |
-| `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` | Layered image & container directory store, `lowerdir` fabrication, live status, recursive `rmi -f` |
+| `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter`, `minc-appraiser` | Layered image & container directory store, `lowerdir` fabrication, live status, `lc -v/--wide`, recursive `rmi -f` |
+| `libexec/minc-appraiser` | Executed by `marten inspect` | Container metadata & live `/proc` state inspector (human-readable or pure POSIX `--json`) |
 | `libexec/minc-porter` | Executed by `marten` and `minc-exec` | CRIU checkpoint/restore, `--pre-dump`, external mount mapping, and cold/live SSH migration (`migrate` / `_migrate`) |
 | `libexec/minc-smuggler` | Executed by `marten pull` | Docker Registry HTTP API v2 / OCI Image Index manifest and layer blob downloader |
 | `libexec/minc-trapper` | Executed by `polecat` | Dynamic file & ELF shared library tracer (`strace`, `objdump`, `readelf`, `ldconfig`) |
@@ -271,7 +272,8 @@ Implements MINCS's filesystem-transparent layered store under `$MINCS_DIR`
   matches first, then unique UUID prefix matches.
 - **Lifecycle & safety**:
   - `lc` verifies process liveness with `kill -0 "$PID"` to report accurate
-    `RUNNING` vs `STOPPED` status.
+    `RUNNING`, `CHECKPOINTED`, or `STOPPED` status (`MINC_WIDE=1` adds `IMAGE`,
+    live `IPV4`, `PORTS`, and `CKPTS`).
   - `rmi -f` recursively removes dependent containers and child images in
     subshells (protecting POSIX function-scoped variables during recursion).
   - `rm_rf_safe()` removes subuid-owned layers cleanly in rootless mode.
@@ -398,3 +400,16 @@ Manages CRIU process-tree checkpointing (`dump`), iterative memory pre-dumping (
 - **Single-SSH migration (`migrate` / `_migrate`)**: Uses SSH `ControlMaster` multiplexing and a scoped `marten _migrate` receiver (`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`) passing `--mincs-dir`/`--criu` as CLI flags (compatible with `sudo` `env_reset`). Pre-syncs missing image layers and `storage/` (via `rsync` with automatic `tar` fallback) before stop-and-copy, supporting `--rollback` and `--remove-source`.
 - **Action-script hooks & synchronous restore**: Acts as CRIU's `--action-script` to snapshot `storage/` and `log` during `post-dump` freeze and write `$MINC_TMPDIR/criu-restore.ok` on `post-resume`, letting `marten restore` report success and the restored PID synchronously without truncating `$MINC_TMPDIR/log`.
 - **Portable archives (`--export` / `--import`)**: Packages CRIU images (including `pre-*` chains), `ext-mounts`, `settings`, `log`, `storage/` (preserving OverlayFS xattrs when supported), and optionally parent image layers (`--standalone`) into a `.tar.gz` stream (`FILE` or `-` stdio).
+
+---
+
+## 13. `libexec/minc-appraiser` — Container Inspector
+
+### Role & Features
+Implements `marten inspect [--json] UUID [UUID...]` as a dedicated, read-only POSIX module without requiring `jq`, keeping `minc-farm` focused on layered storage management.
+
+### Implementation Details
+- **Encapsulated storage lookup (`resolve_inspect_target`)**: Accepts standalone container directories containing a `settings` file directly, and delegates ID/name resolution, image layer lookup (`idir`), and `lowerdir` resolution (`imagestack`) to `minc-farm` so `$MINCS_DIR` and `/etc/mincs.conf` remain single-sourced.
+- **Safe settings parsing (`load_settings_vars`)**: Sources `$DIR/settings` inside an isolated `sh -s` subshell and emits single-quoted `s_*` assignments so legacy or unquoted files cannot mutate the inspector's own `MINC_*` environment.
+- **Runtime vs. static state**: Verifies liveness with `kill -0 "$PID"` and reads `/proc/<PID>/cmdline`, `/proc/<PID>/status` (`VmRSS`), `/proc/<PID>/stat` (`starttime` → uptime), and `$DIR/ipv4` only when `STATUS = RUNNING` (emitting `-` / `null` otherwise).
+- **Pure POSIX JSON formatter**: Escapes strings via `awk` (`json_escape`) and supports single-object and multi-target array JSON output alongside structured human-readable output.

@@ -45,8 +45,9 @@ Unlike monolithic container engines written in Go or C++ that depend on long-run
 |  minc-leash    : pivot_root/chroot and setpriv(1) capability/UID drop |
 |  minc-cage     : Resource limits via Cgroups (v1, v2, and rootless)   |
 |  minc-dens     : Bridge networking, veth, flocked IP leases, nft/NAT  |
-|  minc-farm     : Layered image & container storage (/var/lib/mincs)   |
-|  minc-porter   : CRIU checkpoint/restart & cold migration backend      |
+|  minc-farm      : Layered image & container storage (/var/lib/mincs)  |
+|  minc-appraiser : Container metadata & live state inspector (--json)  |
+|  minc-porter    : CRIU checkpoint/restart & cold migration backend    |
 |  minc-smuggler : Docker Registry v2 / OCI manifest & blob downloader  |
 |  minc-trapper  : Dynamic file & shared library tracer via strace      |
 |  minc-hunt     : ftrace / tracefs per-container PID event tracker     |

@@ -45,8 +45,9 @@
 |  minc-leash    : pivot_root/chroot と setpriv(1) による権限削減       |
 |  minc-cage     : Cgroups (v1 / v2 / ルートレス委譲) リソース制限      |
 |  minc-dens     : ブリッジ, veth, flock IPリース, nftables/iptables    |
-|  minc-farm     : 多層イメージ・コンテナストレージ (/var/lib/mincs)    |
-|  minc-porter   : CRIU チェックポイント/リストア・コールド移行エンジン    |
+|  minc-farm      : 多層イメージ・コンテナストレージ (/var/lib/mincs)   |
+|  minc-appraiser : コンテナ詳細・稼働状態検査 (--json)                 |
+|  minc-porter    : CRIU チェックポイント/リストア・コールド移行エンジン   |
 |  minc-smuggler : Docker Registry v2 / OCI マニフェスト・blob 取得     |
 |  minc-trapper  : strace + ELF 解析による動的依存ファイル収集          |
 |  minc-hunt     : ftrace / tracefs のコンテナ PID トレース設定         |

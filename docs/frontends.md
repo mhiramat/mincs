@@ -96,8 +96,9 @@ and running container lifecycles.
 
 | Command | Backend / Mechanism | Description |
 | :--- | :--- | :--- |
-| `lc` / `list` | `minc-farm lc` | List containers with ID, PID, live `STATUS` (`RUNNING`/`STOPPED`), and name |
+| `lc [-l\|--long] [-v\|--wide]` / `list` | `minc-farm lc` | List containers (`RUNNING`/`CHECKPOINTED`/`STOPPED`; `-v`/`--wide` adds `IMAGE`, `IPV4`, `PORTS`, `CKPTS`) |
 | `li` / `images` | `minc-farm li` | List images with ID, disk usage, and name/tag |
+| `inspect [--json] UUID [UUID...]` | `minc-appraiser` | Show detailed container metadata and live runtime status (human-readable or `--json`) |
 | `pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Pull native or cross-arch OCI / Docker v2 image from Docker Hub and import each layer |
 | `import DIR\|ARCHIVE` | `minc-farm import` | Import a directory or `docker save` archive (`manifest.json` or legacy `repositories`) |
 | `commit UUID` | `minc-farm commit` | Commit a container's OverlayFS `storage/` upper layer as a new image layer |

@@ -59,8 +59,9 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 
 | コマンド | バックエンド / 仕組み | 概要 |
 | :--- | :--- | :--- |
-| `lc` / `list` | `minc-farm lc` | コンテナ一覧（ID、PID、`kill -0` による `RUNNING`/`STOPPED`、名前）を表示 |
+| `lc [-l\|--long] [-v\|--wide]` / `list` | `minc-farm lc` | コンテナ一覧を表示（`RUNNING`/`CHECKPOINTED`/`STOPPED`、`-v`/`--wide` で `IMAGE`, `IPV4`, `PORTS`, `CKPTS` 追加） |
 | `li` / `images` | `minc-farm li` | イメージ一覧（ID、ディスク使用量、名前／タグ）を表示 |
+| `inspect [--json] UUID [UUID...]` | `minc-appraiser` | コンテナの詳細メタデータと稼働状態を表示（人間向け整形または `--json`） |
 | `pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG]` | `minc-smuggler` + `minc-farm import` | Docker Hub からネイティブ／異アーキテクチャの OCI / Docker v2 イメージを取得し各レイヤーを登録 |
 | `import DIR\|ARCHIVE` | `minc-farm import` | ディレクトリまたは `docker save` アーカイブ（`manifest.json` / 旧 `repositories`）を取り込み |
 | `commit UUID` | `minc-farm commit` | コンテナの OverlayFS `storage/` 差分を新規イメージレイヤーとして確定 |

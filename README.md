@@ -186,11 +186,14 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 
 ### Command
 
-* lc or list  
-	List containers
+* lc or list *[-l|--long] [-v|--wide]*  
+	List containers (`-v`/`--wide` adds image, IPv4, ports, and checkpoint count)
 
 * li or images  
 	List images
+
+* inspect *[--json] UUID [UUID...]*  
+	Show detailed metadata and runtime status for one or more containers
 
 * rm *UUID*  
 	Remove specified container
@@ -226,6 +229,12 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 
 * -h or --help  
        Show help message
+
+* --long  
+       Show full 64-character IDs with `li`/`lc`
+
+* -v or --wide  
+       Show extra columns (`IMAGE`, `IPV4`, `PORTS`, `CKPTS`) with `lc`
 
 ### Mixed example of minc and marten
 
