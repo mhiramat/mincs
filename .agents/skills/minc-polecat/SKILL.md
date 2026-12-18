@@ -29,7 +29,7 @@ portable, self-executable container (`polecat-out.sh`) or archive (`sfs`/`tgz`).
   application rootfs tarball for `marten import` or embedded SquashFS deployment.
 - **Cross-architecture bundling (`--arch`)**: Build a bundle from a foreign-arch
   rootfs that runs natively on the target CPU and transparently via
-  `qemu-user-static` on foreign hosts.
+  `qemu-user-binfmt` / `qemu-user-static` on foreign hosts.
 
 For one-shot host sandboxing without packaging, use `minc-sandbox`. For running
 full persistent/multi-process services managed by `marten`, use `minc-service`.

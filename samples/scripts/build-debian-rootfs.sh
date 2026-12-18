@@ -91,13 +91,13 @@ else
   BINFMT=/proc/sys/fs/binfmt_misc/qemu-$QEMUARCH
   if [ ! -f "$BINFMT" ]; then
     echo "Error: $BINFMT is not found."
-    echo "Please try to install/setup qemu-user-static"
+    echo "Please try to install/setup qemu-user-binfmt (or qemu-user-static)"
     exit 0
   fi
   QEMU_BIN=$(grep interpreter "$BINFMT" | cut -f 2 -d " ")
   if ldd "$QEMU_BIN" > /dev/null 2>&1 ; then
     echo "Error: $QEMU_BIN is not a static-linked binary."
-    echo "Please try to install/setup qemu-user-static"
+    echo "Please try to install/setup qemu-user-binfmt (or qemu-user-static)"
     exit 0
   fi
   # shellcheck disable=SC2086

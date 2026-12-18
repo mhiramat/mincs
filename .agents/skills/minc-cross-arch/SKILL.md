@@ -3,7 +3,7 @@ name: minc-cross-arch
 description: >-
   Create and run cross-architecture Linux container environments using MINCS
   (`marten pull --arch`, `samples/scripts/build-debian-rootfs.sh --arch`,
-  `minc --arch/--cross` with `qemu-user-static`/`binfmt_misc`, and full-kernel
+  `minc --arch/--cross` with `qemu-user-binfmt`/`qemu-user-static` (`binfmt_misc`), and full-kernel
   cross-arch micro-VMs via `ermine-breeder --arch` + `minc --qemu --arch`).
   Use when building, testing, or running foreign-architecture binaries, toolchains,
   or server containers (including listening ports and Unix domain sockets) on
@@ -60,7 +60,7 @@ marten li
 
 ### Option B: Build a Cross-Arch Debian Rootfs (`build-debian-rootfs.sh`)
 
-Requires `debootstrap` and host `qemu-user-static` registered in `binfmt_misc`:
+Requires `debootstrap` and host `qemu-user-binfmt` (or `qemu-user-static`) registered in `binfmt_misc`:
 
 ```sh
 mkdir -p ./rootfs/arm64
@@ -95,8 +95,8 @@ cat /proc/sys/fs/binfmt_misc/qemu-aarch64
   (`qemu-*-static`), and `minc --arch` bind-mounts it into the container
   automatically.
 - If `/proc/sys/fs/binfmt_misc/qemu-<arch>` is missing, ask the user to install
-  `qemu-user-static` (Debian/Ubuntu) or `qemu-user-binfmt` (or switch to
-  `--qemu` mode below).
+  `qemu-user-binfmt` (or `qemu-user-static` on older Debian/Ubuntu), or switch to
+  `--qemu` mode below.
 
 ### Run One-Shot Cross-Arch Commands or Builds
 

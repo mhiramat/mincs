@@ -42,7 +42,7 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
 - **Image management (`marten`)**: `curl`, `jq`, `tar`, optional `debootstrap`
 - **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`/`migrate`)**: `criu` (root mode with kernel OverlayFS), `openssh-client` / `openssh-server`, optional `rsync` (see [Container Migration & SSH Setup Guide](docs/migration.md) / [日本語](docs/ja/migration.md))
 - **Self-executable bundler (`polecat`)**: `squashfs-tools` (`mksquashfs`, `unsquashfs`), `strace`, `binutils` (`objdump`, `readelf`), optional `squashfuse` (for rootless execution)
-- **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-static`, `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
+- **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-binfmt` (or `qemu-user-static` on older Debian/Ubuntu), `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
 - **Signed packages (`sigpack`)**: `openssl`
 
 ## Install MINCS
@@ -59,7 +59,8 @@ sudo apt install util-linux iproute2 nftables curl jq
 sudo apt install uidmap passt fuse-overlayfs squashfuse
 
 # Optional: polecat, micro-VM (QEMU + virtiofs), and cross-arch
-sudo apt install squashfs-tools strace binutils qemu-system-x86 virtiofsd qemu-user-static
+# (Use qemu-user-static instead of qemu-user-binfmt on older Debian/Ubuntu)
+sudo apt install squashfs-tools strace binutils qemu-system-x86 virtiofsd qemu-user-binfmt
 ```
 
 On Fedora / RHEL-based distributions:
@@ -334,7 +335,7 @@ sudo marten checkpoint --standalone --export - myweb | \
        Inject env vars during trapping (`polecat` defaults to `LC_ALL=C`/`LANG=C` and scrubs host proxy vars unless `--keep-env` is given)
 
 * --arch / --cross *ARCH*  
-       Build a cross-architecture bundle (uses `qemu-user-static` on foreign hosts, runs natively on matching hosts)
+       Build a cross-architecture bundle (uses `qemu-user-binfmt` / `qemu-user-static` on foreign hosts, runs natively on matching hosts)
 
 * --ignore-state  
        Ignore non-zero exit status during dependency trapping (useful for servers stopped by signal)
