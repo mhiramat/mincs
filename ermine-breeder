@@ -671,7 +671,7 @@ enable_network() {
   . "$LIBEXEC/minc-dens"
   mkmincbr
   :;: 'Setup ip addr for ermine kernel';:
-  export MINC_NETNSIF="tap-minc$$"
+  export MINC_NETNSIF="tap-$$"
   TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
   setmincip "$MINC_NETNSIF"
   MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::eth0::8.8.8.8:"

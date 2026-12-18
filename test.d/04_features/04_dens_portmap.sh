@@ -37,4 +37,16 @@ wait
 UNIQ_IPS=$(awk '{print $1}' "$MINC_LEASE" | sort -u | wc -l)
 [ "$UNIQ_IPS" -eq 6 ]
 
+# Verify make_ifname keeps interface names within Linux IFNAMSIZ - 1 (15 chars)
+eval "$(awk '/^make_ifname\(\)/,/^}/' libexec/minc-exec)"
+for _id in minc12345 minc4194304 minc1234567890123456; do
+  _if0=$(make_ifname "v0-" "$_id")
+  _if1=$(make_ifname "v1-" "$_id")
+  _ift=$(make_ifname "tap-" "$_id")
+  [ "${#_if0}" -le 15 ]
+  [ "${#_if1}" -le 15 ]
+  [ "${#_ift}" -le 15 ]
+  [ "$_if0" != "$_if1" ]
+done
+
 rm -f "$MINC_LEASE" "${MINC_LEASE}.lock"

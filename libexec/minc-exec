@@ -90,13 +90,27 @@ port_mapping() {
   fi
 }
 
+# Build a Linux network interface name guaranteed to fit within IFNAMSIZ - 1
+# (15 characters): strips a redundant "minc" prefix and hashes overly long IDs.
+make_ifname() { # prefix id
+  _pfx=$1
+  _id=${2#minc}
+  _cand="${_pfx}${_id}"
+  if [ "${#_cand}" -gt 15 ]; then
+    _crc=$(printf "%s" "$_id" | cksum | awk '{print $1}')
+    _cand=$(printf "%s%08x" "$_pfx" "$_crc" | cut -b 1-15)
+  fi
+  printf "%s\n" "$_cand"
+}
+
 if [ -n "${MINC_QEMU:-}" ]; then
   if [ -z "${MINC_NOPRIV:-}" ]; then
     # shellcheck disable=SC1090
     . "$MINCDENS"
     mkmincbr
     :;: 'Setup ip addr for ermine kernel';:
-    export MINC_NETNSIF="tap-minc$$"
+    MINC_NETNSIF=$(make_ifname "tap-" "minc$$")
+    export MINC_NETNSIF
     TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
     setmincip "$MINC_NETNSIF"
     export MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::eth0::8.8.8.8:"
@@ -188,9 +202,11 @@ if [ -n "${MINC_NETNS:-}" ]; then
       . "$MINCDENS"
       mkmincbr
       :;: 'Make an vether pair';:
-      export MINC_NETNSIF="veth0-$MINC_NETNS"
-      ip link add name "$MINC_NETNSIF" type veth peer name "veth1-$MINC_NETNS"
-      addmincif "veth1-$MINC_NETNS"
+      MINC_NETNSIF=$(make_ifname "v0-" "$MINC_NETNS")
+      MINC_HOSTIF=$(make_ifname "v1-" "$MINC_NETNS")
+      export MINC_NETNSIF
+      ip link add name "$MINC_NETNSIF" type veth peer name "$MINC_HOSTIF"
+      addmincif "$MINC_HOSTIF"
 
       :;: 'Setup container internal interface';:
       TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
