@@ -101,5 +101,32 @@ while [ "$_tries" -lt 50 ]; do
 done
 [ "${MIG_AFTER:-0}" -gt "${MIG_BEFORE:-0}" ]
 
+# Optional Phase 2: iterative CRIU pre-dump -> final dump -> restore (when mem_dirty_track is enabled)
+if run_root "$CRIU_BIN" check --feature mem_dirty_track > /dev/null 2>&1; then
+  run_root env MINCS_DIR="$DST_MINCS" MINC_CRIU_BIN="$CRIU_BIN" \
+    ./marten checkpoint --pre-dump counter-migrated
+  run_root env MINCS_DIR="$DST_MINCS" MINC_CRIU_BIN="$CRIU_BIN" \
+    ./marten checkpoint --pre-dump counter-migrated
+  run_root env MINCS_DIR="$DST_MINCS" MINC_CRIU_BIN="$CRIU_BIN" \
+    ./marten checkpoint counter-migrated
+  run_root env MINCS_DIR="$DST_MINCS" ./marten lc | grep "counter-migrated" | grep -q "CHECKPOINTED"
+
+  PRE_BEFORE=$MIG_AFTER
+  run_root env MINCS_DIR="$DST_MINCS" MINC_CRIU_BIN="$CRIU_BIN" \
+    ./marten restore counter-migrated
+  run_root env MINCS_DIR="$DST_MINCS" ./marten lc | grep "counter-migrated" | grep -q "RUNNING"
+  _tries=0
+  PRE_AFTER=$PRE_BEFORE
+  while [ "$_tries" -lt 50 ]; do
+    PRE_AFTER=$(run_root env MINCS_DIR="$DST_MINCS" ./marten logs counter-migrated | sed -n 's/^count=//p' | tail -n 1)
+    if [ "${PRE_AFTER:-0}" -gt "${PRE_BEFORE:-0}" ]; then
+      break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    _tries=$((_tries + 1))
+  done
+  [ "${PRE_AFTER:-0}" -gt "${PRE_BEFORE:-0}" ]
+fi
+
 run_root env MINCS_DIR="$DST_MINCS" ./marten stop counter-migrated
 run_root rm -rf "$TEST_BASE"
