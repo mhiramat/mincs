@@ -15,7 +15,7 @@ MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さ�
 | `libexec/minc-cage` | `minc-exec` が `--prepare` 実行＆source | Cgroups v1 / 統一 Cgroup v2 / ルートレス委譲 Cgroup v2 によるリソース制限 |
 | `libexec/minc-dens` | `minc-exec`, `ermine-ifup`, `install.sh` が source | ホストブリッジ (`mincbr0`)、veth、`flock` IP リース、`nftables`/`iptables` NAT & DNAT |
 | `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、再帰 `rmi -f` |
-| `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU チェックポイント／リストア、外部マウント対応表生成、コールド移行アーカイブ入出力 |
+| `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU チェックポイント／リストア、`--pre-dump`、外部マウント対応表、SSH コールド／ライブ移行 (`migrate`/`_migrate`) |
 | `libexec/minc-smuggler` | `marten pull` が実行 | Docker Registry HTTP API v2 / OCI Image Index マニフェスト・レイヤー blob ダウンローダ |
 | `libexec/minc-trapper` | `polecat` が実行 | 動的アクセスファイル・ELF 共有ライブラリ収集器（`strace`, `objdump`, `readelf`, `ldconfig`） |
 | `libexec/minc-hunt` | `minc-leash` が実行 | ホスト `tracefs`/`debugfs` への ftrace PID フィルタ設定 |
@@ -207,14 +207,16 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
 
 ---
 
-## 12. `libexec/minc-porter` — CRIU チェックポイント／リストア・コールド移行
+## 12. `libexec/minc-porter` — CRIU チェックポイント／リストア・ライブマイグレーション
 
 ### 役割と提供機能
-`marten checkpoint` および `marten restore` から呼び出され、CRIU によるプロセスツリーの一時停止（`dump`）、静止点でのスナップショット（`--leave-running`）、コンテナ復元（`_restore-exec`）、および可搬アーカイブによるコールド移行（`--export` / `--import`）を担当します。
+`marten checkpoint`・`marten restore`・`marten migrate` から呼び出され、CRIU によるプロセスツリーの一時停止（`dump`）、段階的メモリ事前ダンプ（`--pre-dump`）、静止点でのスナップショット（`--leave-running`）、コンテナ復元（`_restore-exec`）、可搬アーカイブ入出力（`--export` / `--import`）、および単一 SSH 多重接続によるコールド／ライブ移行（`migrate` / `_migrate`、詳細は [migration.md](./migration.md)）を担当します。
 
 ### 実装詳細
 - **セッションリーダーと `/dev/null` stdin の整合**: `minc-core`（`-B` モードで PID 1 に `setsid`）および `minc-leash`（`pivot_root` 後に `< /dev/null` リダイレクト）と連携し、外部セッション ID や `/.orig/dev/null` 参照による CRIU ダンプ失敗を解消しています。
 - **外部マウントの自動検出 (`build_ext_mounts`)**: `/proc/$PID/mountinfo` を解析し、MINCS 管理の外部マウント（`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, マスク済み `/proc/*`, ユーザー `--bind`, ホストデバイス/`/sys`）を論理キー（`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`）として `ext-mounts` に記録します（FUSE ルートと `chroot` フォールバックは明示拒否）。
 - **外部 NetNS の引き継ぎ**: 独立した Network Namespace 内のコンテナは `--external "net[<ino>]:minc_net"` でダンプし、復元時は `minc-exec` が準備した NetNS 内で `exec 3</proc/self/ns/net`＋`--inherit-fd "fd[3]:minc_net"` を渡して復元します。
+- **反復 `pre-dump` (`--pre-dump` / `--live`)**: `criu pre-dump --track-mem` を `checkpoints/<NAME>/pre-<N>/` に出力し、`--prev-images-dir ../pre-<N-1>` で連鎖させたうえで最終 `dump` を `../pre-<N>` へ接続します（ダーティページ収束時は自動打ち切り）。
+- **単一 SSH 多重化マイグレーション (`migrate` / `_migrate`)**: SSH `ControlMaster` 上で `marten _migrate`（`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`）を呼び出し、`sudo` の `env_reset` に影響されない CLI 引数（`--mincs-dir`/`--criu`）で制御します。停止前に不足ベースレイヤーと `storage/`（`rsync` 優先、`tar` 自動フォールバック）を事前同期し、`--rollback`・`--remove-source` にも対応します。
 - **`--action-script` と同期ハンドシェイク**: `post-dump` で静止状態の `storage/`・`log` をスナップショットし、`post-resume` で `$MINC_TMPDIR/criu-restore.ok` を生成することで、`$MINC_TMPDIR/log` を切り詰めることなく復元成否と新 PID を同期通知します。
-- **可搬アーカイブ (`--export` / `--import`)**: CRIU イメージ、`ext-mounts`、`settings`、`log`、`storage/`（xattr 対応環境では OverlayFS xattr 保持）、および `--standalone` 指定時のベースイメージレイヤー群を `.tar.gz`（ファイルまたは `-` 標準入出力）として入出力します。
+- **可搬アーカイブ (`--export` / `--import`)**: CRIU イメージ（`pre-*` 連鎖含む）、`ext-mounts`、`settings`、`log`、`storage/`（xattr 対応環境では OverlayFS xattr 保持）、および `--standalone` 指定時のベースイメージレイヤー群を `.tar.gz`（ファイルまたは `-` 標準入出力）として入出力します。

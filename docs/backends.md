@@ -18,7 +18,7 @@ for how Linux containers work under the hood.
 | `libexec/minc-cage` | Run (`--prepare`) and sourced by `minc-exec` | Resource limits via Cgroups v1, unified Cgroup v2, and rootless delegated Cgroup v2 |
 | `libexec/minc-dens` | Sourced by `minc-exec`, `ermine-ifup`, `install.sh` | Host bridge (`mincbr0`), veth pairs, `flock`-locked IP leases, `nftables`/`iptables` NAT & DNAT |
 | `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter` | Layered image & container directory store, `lowerdir` fabrication, live status, recursive `rmi -f` |
-| `libexec/minc-porter` | Executed by `marten` and `minc-exec` | CRIU checkpoint/restore, external mount mapping, and cold-migration archive export/import |
+| `libexec/minc-porter` | Executed by `marten` and `minc-exec` | CRIU checkpoint/restore, `--pre-dump`, external mount mapping, and cold/live SSH migration (`migrate` / `_migrate`) |
 | `libexec/minc-smuggler` | Executed by `marten pull` | Docker Registry HTTP API v2 / OCI Image Index manifest and layer blob downloader |
 | `libexec/minc-trapper` | Executed by `polecat` | Dynamic file & ELF shared library tracer (`strace`, `objdump`, `readelf`, `ldconfig`) |
 | `libexec/minc-hunt` | Executed by `minc-leash` | Host `tracefs`/`debugfs` ftrace PID filter configuration |
@@ -385,14 +385,16 @@ Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
 
 ---
 
-## 12. `libexec/minc-porter` — CRIU Checkpoint, Restore & Cold Migration
+## 12. `libexec/minc-porter` — CRIU Checkpoint, Restore & Live Migration
 
 ### Role & Features
-Manages CRIU process-tree checkpointing (`dump`), named filesystem/log snapshots (`--leave-running`), restoration (`_restore-exec`), and portable cold-migration archives (`--export` / `--import`) invoked via `marten checkpoint` and `marten restore`.
+Manages CRIU process-tree checkpointing (`dump`), iterative memory pre-dumping (`--pre-dump`), named filesystem/log snapshots (`--leave-running`), restoration (`_restore-exec`), portable archive export/import (`--export` / `--import`), and SSH-based cold/live migration (`migrate` / `_migrate`; see [migration.md](./migration.md)).
 
 ### Implementation Details
 - **Session leader & `/dev/null` stdin compatibility**: Works with `minc-core` (`setsid` on PID 1 in `-B` mode) and `minc-leash` (`< /dev/null` inside `pivot_root`) so CRIU never sees an external session ID or unmounted host stdin descriptor.
 - **External mount discovery (`build_ext_mounts`)**: Parses `/proc/$PID/mountinfo` to map MINCS-managed external mounts (`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, masked `/proc/*` files, user `--bind` entries, and host devices/`/sys`) to logical keys (`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`) in `ext-mounts`, rejecting FUSE roots and `chroot` fallbacks.
 - **External NetNS inheritance**: When the container runs in an isolated network namespace, dumps with `--external "net[<ino>]:minc_net"` and restores via `exec 3</proc/self/ns/net` + `--inherit-fd "fd[3]:minc_net"` inside the NetNS prepared by `minc-exec` (`minc-dens`).
+- **Iterative pre-dump (`--pre-dump`, `--live`)**: Runs `criu pre-dump --track-mem` into `checkpoints/<NAME>/pre-<N>/` chaining `--prev-images-dir ../pre-<N-1>`, then links the final `dump` to `../pre-<N>` with early convergence termination.
+- **Single-SSH migration (`migrate` / `_migrate`)**: Uses SSH `ControlMaster` multiplexing and a scoped `marten _migrate` receiver (`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`) passing `--mincs-dir`/`--criu` as CLI flags (compatible with `sudo` `env_reset`). Pre-syncs missing image layers and `storage/` (via `rsync` with automatic `tar` fallback) before stop-and-copy, supporting `--rollback` and `--remove-source`.
 - **Action-script hooks & synchronous restore**: Acts as CRIU's `--action-script` to snapshot `storage/` and `log` during `post-dump` freeze and write `$MINC_TMPDIR/criu-restore.ok` on `post-resume`, letting `marten restore` report success and the restored PID synchronously without truncating `$MINC_TMPDIR/log`.
-- **Portable archives (`--export` / `--import`)**: Packages CRIU images, `ext-mounts`, `settings`, `log`, `storage/` (preserving OverlayFS xattrs when supported), and optionally parent image layers (`--standalone`) into a `.tar.gz` stream (`FILE` or `-` stdio).
+- **Portable archives (`--export` / `--import`)**: Packages CRIU images (including `pre-*` chains), `ext-mounts`, `settings`, `log`, `storage/` (preserving OverlayFS xattrs when supported), and optionally parent image layers (`--standalone`) into a `.tar.gz` stream (`FILE` or `-` stdio).

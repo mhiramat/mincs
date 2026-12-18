@@ -4,6 +4,7 @@
 > - **アーキテクチャ概要**: `docs/ja/DESIGN.md`（本ドキュメント）
 > - **フロントエンド CLI（`minc`, `marten`, `polecat`, `ermine-breeder`）**: [frontends.md](./frontends.md)
 > - **バックエンドモジュール（`libexec/minc-*`, `libexec/ermine-ifup`）**: [backends.md](./backends.md)
+> - **マイグレーション・SSH 設定ガイド**: [migration.md](./migration.md)
 > - **English Version**: [../DESIGN.md](../DESIGN.md)
 
 ## 1. 概要と基本哲学

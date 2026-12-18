@@ -20,10 +20,12 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
   - [Architecture & Design Philosophy](docs/DESIGN.md)
   - [Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/frontends.md)
   - [Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/backends.md)
+  - [Container Migration & SSH Setup Guide](docs/migration.md)
 - **日本語**:
   - [設計思想とアーキテクチャ](docs/ja/DESIGN.md)
   - [フロントエンド CLI (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/ja/frontends.md)
   - [バックエンドモジュール (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/ja/backends.md)
+  - [コンテナマイグレーション・SSH 設定ガイド](docs/ja/migration.md)
 
 ## Pre-requisites
 
@@ -38,7 +40,7 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
 - **Networking (root)**: `iproute2`, `nftables` (preferred) or `iptables`, optional `bridge-utils`
 - **Rootless containers**: `uidmap` (`newuidmap`/`newgidmap` for multi-UID mapping), `passt` (`pasta`, preferred) or `slirp4netns` (for rootless `--net`/`-p`), `fuse-overlayfs` (fallback on kernels < 5.11)
 - **Image management (`marten`)**: `curl`, `jq`, `tar`, optional `debootstrap`
-- **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`)**: `criu` (root mode with kernel OverlayFS; live migration deferred)
+- **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`/`migrate`)**: `criu` (root mode with kernel OverlayFS), `openssh-client` / `openssh-server`, optional `rsync` (see [Container Migration & SSH Setup Guide](docs/migration.md) / [日本語](docs/ja/migration.md))
 - **Self-executable bundler (`polecat`)**: `squashfs-tools` (`mksquashfs`, `unsquashfs`), `strace`, `binutils` (`objdump`, `readelf`), optional `squashfuse` (for rootless execution)
 - **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-static`, `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
 - **Signed packages (`sigpack`)**: `openssl`
@@ -202,10 +204,13 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 	Commit specified container to image
 
 * checkpoint *[OPTIONS] UUID [NAME]*  
-	Checkpoint a running background container via CRIU (supports `--leave-running`, `--export FILE|-`, `--standalone`, `--list`, `--rm`)
+	Checkpoint a running background container via CRIU (supports `--leave-running`, `--pre-dump`, `--export FILE|-`, `--standalone`, `--list`, `--rm`)
 
 * restore *[OPTIONS] [UUID [NAME]]*  
 	Restore a checkpointed container via CRIU (supports `--import FILE|-`, `--no-start`, `--name`, `--bind`, `--port`, `--net`)
+
+* migrate *[OPTIONS] UUID [USER@]HOST [NAME]*  
+	Migrate a running container over SSH (`--live` default with `--cold` fallback; see [Migration Guide](docs/migration.md))
 
 * rename *UUID* *NAME*  
 	Rename given UUID container to NAME
@@ -272,9 +277,9 @@ d4fceeeb758e5103c39daf44c73404bf476ef6fd6b7a9a11e2260fcc1797c806
 6b33fd031facf4d7dd97afeea8a93260c2f15c3e795eeccd8969198a3d52678d
 ```
 
-### Checkpoint, Restore & Cold Migration (CRIU)
+### Checkpoint, Restore & Migration (CRIU)
 
-`marten` integrates with [CRIU](https://criu.org/) via `libexec/minc-porter` to suspend, snapshot, restore, and cold-migrate running background (`-B`) containers (requires root privileges and kernel OverlayFS):
+`marten` integrates with [CRIU](https://criu.org/) via `libexec/minc-porter` to suspend, snapshot, restore, and migrate running background (`-B`) containers between hosts (requires root privileges and kernel OverlayFS). For full host prerequisites, CRIU installation, and destination SSH / `sudoers` configuration, see the **[Container Migration & SSH Setup Guide](docs/migration.md)** ([日本語ガイド](docs/ja/migration.md)).
 
 ```sh
 # Start a background container
@@ -290,7 +295,12 @@ sudo marten checkpoint --leave-running myweb snap1
 sudo marten checkpoint --list myweb
 sudo marten checkpoint --rm myweb snap1
 
-# Cold-migrate to another host over SSH (including base image layers)
+# Live-migrate to another host over SSH (default) or use --cold to skip pre-dump
+sudo marten migrate --remote-sudo myweb minc-migrator@hostB
+sudo marten migrate --cold --remote-sudo myweb minc-migrator@hostB
+sudo marten migrate --iterations 3 --rollback --remote-sudo myweb minc-migrator@hostB
+
+# Or export/import manually over an SSH pipe
 sudo marten checkpoint --standalone --export - myweb | \
   ssh hostB "sudo marten restore --import - --port 8080:80"
 ```
