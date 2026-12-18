@@ -63,6 +63,7 @@ if [ "$(id -u)" -ne 0 ] && unshare --user --map-root-user true 2>/dev/null; then
   #     and clean exit status 0.
   OUT=$(PATH=/usr/bin:/bin ./minc echo HELLO)
   [ "$OUT" = "HELLO" ]
+  ./minc sh -c 'case ":$PATH:" in *:/usr/local/bin:*) ;; *) exit 1 ;; esac'
 
   # 3b. Verify subuid-owned files in temporary storage are cleaned up completely
   LEFT=$(find "$RT_DIR" -mindepth 1 -maxdepth 1 -name 'minc*' | wc -l)

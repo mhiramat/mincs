@@ -261,7 +261,7 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   cd "$RD"
   mkdir -p .orig
   pivot_root . .orig
-  PATH=/bin:/sbin:/usr/bin:/usr/sbin
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH
   :;: 'Make old root private and lazily unmount it to prevent root breakout';:
   # minc-core already marked "/" rprivate; in rootless user namespaces,
