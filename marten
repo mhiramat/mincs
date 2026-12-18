@@ -7,6 +7,7 @@ case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
 export PATH
 LIBEXEC=$(dirname "$0")/libexec
 MINCFARM=$LIBEXEC/minc-farm
+MINCAPPRAISER=$LIBEXEC/minc-appraiser
 MINCSMGL=$LIBEXEC/minc-smuggler
 MINCPORTER=$LIBEXEC/minc-porter
 
@@ -15,8 +16,9 @@ usage() { # [error messages]
   echo "$0 - Manager of image archives and temporary-containers"
   echo "Usage: $0 [action] <command> [argument...]"
   echo " commands:"
-  echo "    lc or list          List containers"
+  echo "    lc or list [-l|--long] [-v|--wide]  List containers"
   echo "    li or images        List images"
+  echo "    inspect [--json] UUID [UUID...]     Show detailed container information"
   echo "    rm UUID             Remove specified container"
   echo "    rmi [-f] UUID       Remove specified image (-f forces removal of dependents)"
   echo "    exec UUID [CMD...]  Execute a command inside a running container (via nsenter)"
@@ -35,6 +37,7 @@ usage() { # [error messages]
   echo " options:"
   echo "    -h or --help        Show this help"
   echo "    --long              Show long ID with li/lc commands"
+  echo "    -v or --wide        Show extra columns (image, IPv4, ports, checkpoints) with lc"
 
   exit $#
 }
@@ -43,11 +46,21 @@ do_list() { # command [opts..]
   cmd=$1
   shift 1
   export MINC_LONG_ID=
+  export MINC_WIDE=
   while [ $# -ne 0 ]; do
     case $1 in
       --long|-l)
-      export MINC_LONG_ID=1
-      ;;
+        export MINC_LONG_ID=1
+        ;;
+      --wide|-v)
+        export MINC_WIDE=1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        usage "Error: unknown option: $1"
+        ;;
     esac
     shift 1
   done
@@ -367,6 +380,10 @@ case $cmd in
     ;;
   lc|list|li|images)
     do_list "$cmd" "$@"
+    ;;
+  inspect)
+    [ $# -ge 1 ] || usage "Error: inspect requires a container UUID or name"
+    exec "$MINCAPPRAISER" "$@"
     ;;
   pull)
     [ $# -ge 1 ] || usage "Error: pull requires an image tag"

@@ -1,0 +1,588 @@
+#!/bin/sh
+#  minc-appraiser : MINC container inspection module
+#
+# Copyright (C) 2026 Masami Hiramatsu <masami.hiramatsu@gmail.com>
+# This program is released under the MIT License, see LICENSE.
+#
+# Aggregates static container metadata (settings, base image layers, binds,
+# resource limits, checkpoints, logs) and live runtime state (/proc/<PID>,
+# IPv4 lease) into human-readable or pure POSIX JSON output without jq.
+
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
+case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+export PATH
+
+# Keep this line literal so install.sh can rewrite LIBEXEC during install.
+LIBEXEC=$(dirname "$0")
+MINCFARM=$LIBEXEC/minc-farm
+
+usage() {
+  echo "Usage: $0 [--json] <UUID|NAME|DIR> [UUID|NAME|DIR...]" 1>&2
+  exit 1
+}
+
+# Safely read MINC_* values from a container settings file without mutating
+# this process's MINC_* environment variables or failing on legacy unquoted files.
+load_settings_vars() { # settings_file
+  sh -s "$1" << 'EOF'
+sq() { printf "%s\n" "$1" | sed "s/'/'\\\\''/g"; }
+if [ -r "$1" ]; then
+  # shellcheck disable=SC1090
+  . "$1" 2>/dev/null || :
+fi
+for _v in MINC_UTSNAME MINC_NETNS MINC_NETMODE MINC_PORT_MAP MINC_DNS \
+          MINC_RWBIND MINC_USERSPEC MINC_DROPCAPS MINC_NO_NEW_PRIVS \
+          MINC_READONLY MINC_ARCH MINC_CPUMASK MINC_MEM_LIMIT \
+          MINC_MEM_SWAP MINC_CPU_SHARES MINC_CPU_QUOTA MINC_PID_MAX \
+          MINC_ROOTLESS MINC_NOPRIV MINC_KEEP_ID MINC_QEMU MINC_BASEDIR
+do
+  eval "_val=\${${_v}:-}"
+  _k=$(printf "%s" "$_v" | tr "[:upper:]" "[:lower:]")
+  printf "s_%s='%s'\n" "${_k#minc_}" "$(sq "$_val")"
+done
+EOF
+}
+
+format_ports_csv() { # cdir [fallback_port_map]
+  _pm=
+  if [ -s "$1/portmap" ]; then
+    _pm=$(cat "$1/portmap")
+  elif [ -n "${2:-}" ]; then
+    _pm=$2
+  elif [ -r "$1/settings" ] && grep -q "MINC_PORT_MAP=" "$1/settings" 2>/dev/null; then
+    _pm=$(sh -c 'MINC_PORT_MAP=; . "$1" 2>/dev/null || :; printf "%s\n" "${MINC_PORT_MAP:-}"' _ "$1/settings")
+  fi
+  _out=$(printf "%s" "$_pm" | awk '{ for (i=1; i<=NF; i++) printf "%s%s", (c++ ? "," : ""), $i }')
+  printf "%s\n" "${_out:--}"
+}
+
+json_escape() { # str
+  printf "%s" "$1" | awk '
+    BEGIN { ORS = "" }
+    {
+      if (NR > 1) printf "\\n"
+      s = $0
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      gsub(/\t/, "\\t", s)
+      gsub(/\r/, "\\r", s)
+      printf "%s", s
+    }
+  '
+}
+
+json_str_or_null() { # val
+  if [ -n "${1:-}" ] && [ "$1" != "-" ]; then
+    printf "\"%s\"" "$(json_escape "$1")"
+  else
+    printf "null"
+  fi
+}
+
+json_str_array() { # space_or_newline_items
+  printf "["
+  _first=1
+  for _item in $1; do
+    [ -n "$_item" ] || continue
+    if [ "$_first" -eq 0 ]; then
+      printf ", "
+    fi
+    _first=0
+    printf "\"%s\"" "$(json_escape "$_item")"
+  done
+  printf "]"
+}
+
+json_lines_array() { # newline_delimited_items
+  printf "["
+  _first=1
+  while IFS= read -r _item; do
+    [ -n "$_item" ] || continue
+    if [ "$_first" -eq 0 ]; then
+      printf ", "
+    fi
+    _first=0
+    printf "\"%s\"" "$(json_escape "$_item")"
+  done << EOF
+$1
+EOF
+  printf "]"
+}
+
+# Compute process uptime in seconds from /proc/<PID>/stat starttime (field 22).
+# Strip up to the last ")" so comm names containing spaces or ")" do not shift columns.
+proc_uptime_sec() { # pid
+  _p=$1
+  [ -r "/proc/$_p/stat" ] && [ -r /proc/uptime ] || return 1
+  _hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  _up=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null || echo 0)
+  _st=$(sed 's/.*) //' "/proc/$_p/stat" 2>/dev/null | awk '{ print $20 }')
+  case "$_st" in
+    *[!0-9]*|"") return 1 ;;
+  esac
+  _sec=$((_up - _st / _hz))
+  [ "$_sec" -lt 0 ] && _sec=0
+  printf "%s\n" "$_sec"
+}
+
+format_duration() { # sec
+  _s=${1:-0}
+  _d=$((_s / 86400))
+  _r=$((_s % 86400))
+  _h=$((_r / 3600))
+  _r=$((_r % 3600))
+  _m=$((_r / 60))
+  _sec=$((_r % 60))
+  if [ "$_d" -gt 0 ]; then
+    printf "%dd %02dh %02dm\n" "$_d" "$_h" "$_m"
+  elif [ "$_h" -gt 0 ]; then
+    printf "%dh %02dm %02ds\n" "$_h" "$_m" "$_sec"
+  elif [ "$_m" -gt 0 ]; then
+    printf "%dm %02ds\n" "$_m" "$_sec"
+  else
+    printf "%ds\n" "$_sec"
+  fi
+}
+
+# Resolve a container directory via direct path check first (for standalone
+# directories containing a settings file), then delegate ID/name lookup to
+# minc-farm so $MINCS_DIR and /etc/mincs.conf stay single-sourced.
+resolve_inspect_target() { # target
+  _t=${1:-}
+  [ -n "$_t" ] || return 1
+  case "$_t" in
+    */*)
+      if [ -d "$_t" ] && [ -f "$_t/settings" ]; then
+        _abs=$(cd "$_t" && pwd)
+        printf "%s\t%s\n" "$(basename "$_abs")" "$_abs"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  if _dir=$("$MINCFARM" dir "$_t" 2>/dev/null) && [ -d "$_dir" ]; then
+    printf "%s\t%s\n" "$(basename "$_dir")" "$_dir"
+    return 0
+  fi
+  return 1
+}
+
+inspect_one() { # target json_mode
+  _target=$1
+  _json=$2
+  :;: 'Resolve target container directory' ;:
+  _resolved=$(resolve_inspect_target "$_target") || {
+    echo "Error: container '$_target' not found." 1>&2
+    return 1
+  }
+  _uuid=$(printf "%s" "$_resolved" | cut -f1)
+  _dir=$(printf "%s" "$_resolved" | cut -f2)
+
+  _name="<noname>"
+  [ -s "$_dir/utsname" ] && _name=$(cat "$_dir/utsname")
+
+  # Verify PID liveness with kill -0 so stale pid files from crashed containers
+  # are reported as STOPPED (or CHECKPOINTED) without showing dead process info.
+  :;: 'Check runtime liveness and checkpoint status' ;:
+  _pid=""
+  _status="STOPPED"
+  if [ -s "$_dir/pid" ]; then
+    _p=$(cat "$_dir/pid")
+    if kill -0 "$_p" 2>/dev/null; then
+      _pid=$_p
+      _status="RUNNING"
+    fi
+  fi
+  if [ "$_status" = "STOPPED" ]; then
+    for _ck in "$_dir"/checkpoints/*/criu; do
+      if [ -d "$_ck" ]; then
+        _status="CHECKPOINTED"
+        break
+      fi
+    done
+  fi
+
+  :;: 'Load persisted container settings' ;:
+  s_utsname=""; s_netns=""; s_netmode=""; s_port_map=""; s_dns=""
+  s_rwbind=""; s_userspec=""; s_dropcaps=""; s_no_new_privs="0"
+  s_readonly="0"; s_arch=""; s_cpumask=""; s_mem_limit=""
+  s_mem_swap=""; s_cpu_shares=""; s_cpu_quota=""; s_pid_max=""
+  s_rootless=""; s_nopriv=""; s_keep_id="0"; s_qemu=""; s_basedir=""
+  if [ -f "$_dir/settings" ]; then
+    _senv=$(load_settings_vars "$_dir/settings")
+    eval "$_senv"
+  fi
+  if [ "$_name" = "<noname>" ] && [ -n "$s_utsname" ]; then
+    _name=$s_utsname
+  fi
+
+  _arch=${s_arch:-$(uname -m)}
+  if [ -n "$s_qemu" ]; then
+    _mode="qemu"
+  elif [ -n "$s_rootless" ] || [ -n "$s_nopriv" ]; then
+    if [ "${s_keep_id:-0}" = "1" ]; then
+      _mode="rootless (keep-id)"
+    else
+      _mode="rootless (virtual-root)"
+    fi
+  else
+    _mode="root"
+  fi
+
+  if [ -n "$s_netmode" ]; then
+    _netmode=$s_netmode
+  elif [ -n "$s_netns" ]; then
+    _netmode="raw"
+  else
+    _netmode="host"
+  fi
+
+  _ipv4=""
+  if [ "$_status" = "RUNNING" ] && [ -s "$_dir/ipv4" ]; then
+    _ipv4=$(cat "$_dir/ipv4")
+  fi
+
+  _ports_raw=""
+  if [ -s "$_dir/portmap" ]; then
+    _ports_raw=$(cat "$_dir/portmap")
+  elif [ -n "$s_port_map" ]; then
+    _ports_raw=$s_port_map
+  fi
+
+  _dns_raw=$s_dns
+  if [ -z "$_dns_raw" ] && [ -r "$_dir/resolv.conf" ]; then
+    _dns_raw=$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { printf "%s%s", (c++ ? " " : ""), $2 }' "$_dir/resolv.conf")
+  fi
+
+  # Walk base image layers via minc-farm so storage paths remain encapsulated.
+  :;: 'Resolve base image metadata and layer count' ;:
+  _baseid=""
+  _base_name=""
+  _layer_count=0
+  if [ -s "$_dir/baseid" ]; then
+    _baseid=$(cat "$_dir/baseid")
+    if _bimg_dir=$("$MINCFARM" idir "$_baseid" 2>/dev/null) && [ -d "$_bimg_dir" ]; then
+      if [ -s "$_bimg_dir/name" ]; then
+        _base_name=$(cat "$_bimg_dir/name")
+      else
+        _base_name=$(printf "%s" "$_baseid" | cut -b 1-12)
+      fi
+      _cur=$_baseid
+      while [ -n "$_cur" ]; do
+        _cur_dir=$("$MINCFARM" idir "$_cur" 2>/dev/null || :)
+        if [ -z "$_cur_dir" ] || [ ! -d "$_cur_dir" ]; then
+          break
+        fi
+        _layer_count=$((_layer_count + 1))
+        if [ -f "$_cur_dir/baseid" ]; then
+          _cur=$(cat "$_cur_dir/baseid")
+        else
+          _cur=""
+        fi
+      done
+    else
+      _base_name=$(printf "%s" "$_baseid" | cut -b 1-12)
+    fi
+  fi
+  _basedir=$s_basedir
+  if [ -z "$_basedir" ] && [ -n "$_baseid" ]; then
+    _basedir=$("$MINCFARM" imagestack "$_baseid" 2>/dev/null || :)
+  fi
+
+  _storage_size=""
+  if [ -d "$_dir/storage" ]; then
+    _storage_size=$(du -sh "$_dir/storage" 2>/dev/null | (read -r sz _ && echo "$sz") || :)
+  fi
+
+  _binds_lines=""
+  if [ -n "$s_rwbind" ]; then
+    for _b in $s_rwbind; do
+      if [ -n "$_binds_lines" ]; then
+        _binds_lines="$_binds_lines
+$_b"
+      else
+        _binds_lines=$_b
+      fi
+    done
+  fi
+
+  :;: 'Collect live process metrics from /proc when RUNNING' ;:
+  _cmdline=""
+  _rss=""
+  _uptime_sec=""
+  _uptime_human=""
+  if [ "$_status" = "RUNNING" ] && [ -n "$_pid" ]; then
+    if [ -r "/proc/$_pid/cmdline" ]; then
+      _cmdline=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | sed 's/ *$//' || :)
+    fi
+    if [ -r "/proc/$_pid/status" ]; then
+      _rss=$(awk '/^VmRSS:/ { print $2 " " $3; exit }' "/proc/$_pid/status" 2>/dev/null || :)
+    fi
+    if _uptime_sec=$(proc_uptime_sec "$_pid"); then
+      _uptime_human=$(format_duration "$_uptime_sec")
+    fi
+  fi
+
+  _cgroup=""
+  [ -s "$_dir/cgroup" ] && _cgroup=$(cat "$_dir/cgroup")
+
+  _log_path=""
+  _log_bytes=0
+  if [ -f "$_dir/log" ]; then
+    _log_path="$_dir/log"
+    _log_bytes=$(wc -c < "$_dir/log")
+  fi
+  _debug_path=""
+  _debug_bytes=0
+  if [ -f "$_dir/debug" ]; then
+    _debug_path="$_dir/debug"
+    _debug_bytes=$(wc -c < "$_dir/debug")
+  fi
+
+  :;: 'Collect checkpoint metadata entries' ;:
+  _ckpts_tsv=""
+  for _ck in "$_dir"/checkpoints/*/criu; do
+    [ -d "$_ck" ] || continue
+    _ckd=${_ck%/criu}
+    _ckn=$(basename "$_ckd")
+    _cts=""
+    _clr=0
+    _chs=0
+    _cpds=0
+    if [ -f "$_ckd/meta" ]; then
+      _cinfo=$(sh -c '
+        timestamp=""; leave_running="0"; has_storage_snapshot="0"; pre_dumps="0"
+        . "$1" 2>/dev/null || :
+        printf "%s\t%s\t%s\t%s\n" "$timestamp" "$leave_running" "$has_storage_snapshot" "$pre_dumps"
+      ' _ "$_ckd/meta")
+      _cts=$(printf "%s" "$_cinfo" | cut -f1)
+      _clr=$(printf "%s" "$_cinfo" | cut -f2)
+      _chs=$(printf "%s" "$_cinfo" | cut -f3)
+      _cpds=$(printf "%s" "$_cinfo" | cut -f4)
+    fi
+    _line=$(printf "%s\t%s\t%s\t%s\t%s" "$_ckn" "$_cts" "$_clr" "$_chs" "$_cpds")
+    if [ -n "$_ckpts_tsv" ]; then
+      _ckpts_tsv="$_ckpts_tsv
+$_line"
+    else
+      _ckpts_tsv=$_line
+    fi
+  done
+
+  :;: 'Format inspection output' ;:
+  if [ "$_json" -eq 1 ]; then
+    _ro_bool="false"
+    [ "${s_readonly:-0}" = "1" ] && _ro_bool="true"
+    _nnp_bool="false"
+    [ "${s_no_new_privs:-0}" = "1" ] && _nnp_bool="true"
+    _name_json=""
+    if [ "$_name" != "<noname>" ]; then
+      _name_json=$_name
+    fi
+
+    printf "{\n"
+    printf "  \"id\": %s,\n" "$(json_str_or_null "$_uuid")"
+    printf "  \"name\": %s,\n" "$(json_str_or_null "$_name_json")"
+    printf "  \"status\": %s,\n" "$(json_str_or_null "$_status")"
+    printf "  \"dir\": %s,\n" "$(json_str_or_null "$_dir")"
+    printf "  \"arch\": %s,\n" "$(json_str_or_null "$_arch")"
+    printf "  \"mode\": %s,\n" "$(json_str_or_null "$_mode")"
+    printf "  \"network\": {\n"
+    printf "    \"mode\": %s,\n" "$(json_str_or_null "$_netmode")"
+    printf "    \"ipv4\": %s,\n" "$(json_str_or_null "$_ipv4")"
+    printf "    \"ports\": "; json_str_array "$_ports_raw"; printf ",\n"
+    printf "    \"dns\": "; json_str_array "$_dns_raw"; printf "\n"
+    printf "  },\n"
+    printf "  \"image\": {\n"
+    printf "    \"base_id\": %s,\n" "$(json_str_or_null "$_baseid")"
+    printf "    \"base_name\": %s,\n" "$(json_str_or_null "$_base_name")"
+    printf "    \"layer_count\": %d,\n" "$_layer_count"
+    printf "    \"basedir\": %s,\n" "$(json_str_or_null "$_basedir")"
+    printf "    \"storage_size\": %s,\n" "$(json_str_or_null "$_storage_size")"
+    printf "    \"readonly\": %s,\n" "$_ro_bool"
+    printf "    \"binds\": "; json_lines_array "$_binds_lines"; printf "\n"
+    printf "  },\n"
+    printf "  \"process\": {\n"
+    if [ -n "$_pid" ]; then
+      printf "    \"pid\": %s,\n" "$_pid"
+    else
+      printf "    \"pid\": null,\n"
+    fi
+    printf "    \"cmdline\": %s,\n" "$(json_str_or_null "$_cmdline")"
+    printf "    \"rss\": %s,\n" "$(json_str_or_null "$_rss")"
+    if [ -n "$_uptime_sec" ]; then
+      printf "    \"uptime_sec\": %s,\n" "$_uptime_sec"
+    else
+      printf "    \"uptime_sec\": null,\n"
+    fi
+    printf "    \"user\": %s,\n" "$(json_str_or_null "$s_userspec")"
+    printf "    \"drop_caps\": %s,\n" "$(json_str_or_null "$s_dropcaps")"
+    printf "    \"no_new_privs\": %s\n" "$_nnp_bool"
+    printf "  },\n"
+    printf "  \"resources\": {\n"
+    printf "    \"cgroup\": %s,\n" "$(json_str_or_null "$_cgroup")"
+    printf "    \"mem_limit\": %s,\n" "$(json_str_or_null "$s_mem_limit")"
+    printf "    \"mem_swap\": %s,\n" "$(json_str_or_null "$s_mem_swap")"
+    printf "    \"cpu_shares\": %s,\n" "$(json_str_or_null "$s_cpu_shares")"
+    printf "    \"cpu_quota\": %s,\n" "$(json_str_or_null "$s_cpu_quota")"
+    printf "    \"cpu_mask\": %s,\n" "$(json_str_or_null "$s_cpumask")"
+    printf "    \"pid_max\": %s\n" "$(json_str_or_null "$s_pid_max")"
+    printf "  },\n"
+    printf "  \"checkpoints\": ["
+    _cfirst=1
+    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds; do
+      [ -n "$_cn" ] || continue
+      if [ "$_cfirst" -eq 0 ]; then
+        printf ", "
+      else
+        printf "\n    "
+      fi
+      _cfirst=0
+      _cmode="stopped"
+      [ "$_clr" = "1" ] && _cmode="running"
+      _csnap="false"
+      [ "$_chs" = "1" ] && _csnap="true"
+      printf "{\"name\": %s, \"created\": %s, \"mode\": %s, \"fs_snapshot\": %s, \"pre_dumps\": %s}" \
+        "$(json_str_or_null "$_cn")" "$(json_str_or_null "$_cts")" "$(json_str_or_null "$_cmode")" "$_csnap" "${_cpds:-0}"
+    done << EOF
+$_ckpts_tsv
+EOF
+    if [ "$_cfirst" -eq 0 ]; then
+      printf "\n  "
+    fi
+    printf "],\n"
+    printf "  \"logs\": {\n"
+    printf "    \"log\": %s,\n" "$(json_str_or_null "$_log_path")"
+    printf "    \"log_bytes\": %s,\n" "$_log_bytes"
+    printf "    \"debug\": %s,\n" "$(json_str_or_null "$_debug_path")"
+    printf "    \"debug_bytes\": %s\n" "$_debug_bytes"
+    printf "  }\n"
+    printf "}"
+    return 0
+  fi
+
+  _ports_csv=$(format_ports_csv "$_dir" "$s_port_map")
+  _ports_disp=$(printf "%s" "$_ports_csv" | sed 's/,/, /g')
+  _dns_disp=$(printf "%s" "$_dns_raw" | awk '{ for (i=1; i<=NF; i++) printf "%s%s", (c++ ? ", " : ""), $i }')
+  _binds_disp=$(printf "%s\n" "$_binds_lines" | awk 'NF > 0 { printf "%s%s", (c++ ? ", " : ""), $0 }')
+  _ro_disp="no"
+  [ "${s_readonly:-0}" = "1" ] && _ro_disp="yes"
+  _nnp_disp="no"
+  [ "${s_no_new_privs:-0}" = "1" ] && _nnp_disp="yes"
+
+  printf "Container:\n"
+  printf "  ID:           %s\n" "$_uuid"
+  printf "  Name:         %s\n" "$_name"
+  printf "  Status:       %s\n" "$_status"
+  printf "  Directory:    %s\n" "$_dir"
+  printf "  Arch:         %s\n" "$_arch"
+  printf "  RuntimeMode:  %s\n" "$_mode"
+  printf "Network:\n"
+  printf "  NetMode:      %s\n" "$_netmode"
+  printf "  IPv4:         %s\n" "${_ipv4:--}"
+  printf "  Ports:        %s\n" "${_ports_disp:--}"
+  printf "  DNS:          %s\n" "${_dns_disp:--}"
+  printf "Image & Storage:\n"
+  printf "  BaseImage:    %s\n" "${_base_name:--}"
+  printf "  BaseID:       %s\n" "${_baseid:--}"
+  printf "  Layers:       %s\n" "$_layer_count"
+  printf "  StorageSize:  %s\n" "${_storage_size:--}"
+  printf "  ReadOnly:     %s\n" "$_ro_disp"
+  printf "  Binds:        %s\n" "${_binds_disp:--}"
+  printf "Process & Resources:\n"
+  printf "  PID:          %s\n" "${_pid:--}"
+  printf "  Cmdline:      %s\n" "${_cmdline:--}"
+  printf "  RSS:          %s\n" "${_rss:--}"
+  printf "  Uptime:       %s\n" "${_uptime_human:--}"
+  printf "  User:         %s\n" "${s_userspec:--}"
+  printf "  DropCaps:     %s\n" "${s_dropcaps:--}"
+  printf "  NoNewPrivs:   %s\n" "$_nnp_disp"
+  printf "  Cgroup:       %s\n" "${_cgroup:--}"
+  printf "  MemLimit:     %s\n" "${s_mem_limit:--}"
+  printf "  MemSwap:      %s\n" "${s_mem_swap:--}"
+  printf "  CPUShares:    %s\n" "${s_cpu_shares:--}"
+  printf "  CPUQuota:     %s\n" "${s_cpu_quota:--}"
+  printf "  CPUMask:      %s\n" "${s_cpumask:--}"
+  printf "  PIDMax:       %s\n" "${s_pid_max:--}"
+  printf "Checkpoints & Logs:\n"
+  if [ -z "$_ckpts_tsv" ]; then
+    printf "  Checkpoints:  -\n"
+  else
+    _ck_cnt=$(printf "%s\n" "$_ckpts_tsv" | wc -l)
+    printf "  Checkpoints:  %s\n" "$_ck_cnt"
+    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds; do
+      [ -n "$_cn" ] || continue
+      _cmode="stopped"
+      [ "$_clr" = "1" ] && _cmode="running"
+      _csnap="no"
+      [ "$_chs" = "1" ] && _csnap="yes"
+      printf "    - %s (created=%s, mode=%s, snapshot=%s, pre_dumps=%s)\n" \
+        "$_cn" "${_cts:--}" "$_cmode" "$_csnap" "${_cpds:-0}"
+    done << EOF
+$_ckpts_tsv
+EOF
+  fi
+  if [ -n "$_log_path" ]; then
+    printf "  Log:          %s (%s bytes)\n" "$_log_path" "$_log_bytes"
+  else
+    printf "  Log:          -\n"
+  fi
+  if [ -n "$_debug_path" ]; then
+    printf "  DebugLog:     %s (%s bytes)\n" "$_debug_path" "$_debug_bytes"
+  else
+    printf "  DebugLog:     -\n"
+  fi
+}
+
+do_inspect() { # [--json] TARGET [TARGET...]
+  _json=0
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      --json)
+        _json=1
+        shift 1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        echo "Error: unknown inspect option: $1" 1>&2
+        exit 1
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  [ $# -ge 1 ] || usage
+
+  if [ "$_json" -eq 1 ] && [ $# -gt 1 ]; then
+    printf "[\n"
+    _first=1
+    for _t in "$@"; do
+      if [ "$_first" -eq 0 ]; then
+        printf ",\n"
+      fi
+      _first=0
+      inspect_one "$_t" 1
+    done
+    printf "\n]\n"
+  elif [ "$_json" -eq 1 ]; then
+    inspect_one "$1" 1
+    printf "\n"
+  else
+    _first=1
+    for _t in "$@"; do
+      if [ "$_first" -eq 0 ]; then
+        printf -- "---\n"
+      fi
+      _first=0
+      inspect_one "$_t" 0
+    done
+  fi
+}
+
+[ $# -eq 0 ] && usage
+do_inspect "$@"

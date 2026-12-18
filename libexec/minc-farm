@@ -205,33 +205,86 @@ if [ -n "${MINC_LONG_ID:-}" ]; then
   WINDOW="1-64"
 fi
 
+count_checkpoints() { # cdir
+  _cnt=0
+  for _ck in "$1"/checkpoints/*/criu; do
+    [ -d "$_ck" ] || continue
+    _cnt=$((_cnt + 1))
+  done
+  printf "%s\n" "$_cnt"
+}
+
+resolve_base_image_name() { # baseid
+  _bid=${1:-}
+  [ -n "$_bid" ] || return 0
+  if [ -s "$MINCS_IMAGES/$_bid/name" ]; then
+    cat "$MINCS_IMAGES/$_bid/name"
+  else
+    printf "%s" "$_bid" | cut -b 1-12
+    printf "\n"
+  fi
+}
+
+format_ports_csv() { # cdir [fallback_port_map]
+  _pm=
+  if [ -s "$1/portmap" ]; then
+    _pm=$(cat "$1/portmap")
+  elif [ -n "${2:-}" ]; then
+    _pm=$2
+  elif [ -r "$1/settings" ] && grep -q "MINC_PORT_MAP=" "$1/settings" 2>/dev/null; then
+    _pm=$(sh -c 'MINC_PORT_MAP=; . "$1" 2>/dev/null ||:; printf "%s\n" "${MINC_PORT_MAP:-}"' _ "$1/settings")
+  fi
+  _out=$(printf "%s" "$_pm" | awk '{ for (i=1; i<=NF; i++) printf "%s%s", (c++ ? "," : ""), $i }')
+  printf "%s\n" "${_out:--}"
+}
+
 list_containers() {
-  echo "ID	$LONG	PID	STATUS	NAME"
+  if [ -n "${MINC_WIDE:-}" ]; then
+    echo "ID	$LONG	PID	STATUS	NAME	IMAGE	IPV4	PORTS	CKPTS"
+  else
+    echo "ID	$LONG	PID	STATUS	NAME"
+  fi
   cd "$MINCS_CONTAINERS"
   for i in */ ; do
     [ "$i" = '*/' ] && break
-    ID=$(printf "%s" "${i%/}" | cut -b "$WINDOW")
+    _cdir="${i%/}"
+    ID=$(printf "%s" "$_cdir" | cut -b "$WINDOW")
     NAME="<noname>"
     PID="-"
     STATUS="STOPPED"
-    [ -f "$i/utsname" ] && NAME=$(cat "$i/utsname")
-    if [ -s "$i/pid" ]; then
-      PID=$(cat "$i/pid")
+    [ -f "$_cdir/utsname" ] && NAME=$(cat "$_cdir/utsname")
+    if [ -s "$_cdir/pid" ]; then
+      _p=$(cat "$_cdir/pid")
       # Verify liveness with kill -0 so stale pid files from crashed containers
-      # are accurately reported as STOPPED.
-      if kill -0 "$PID" 2>/dev/null; then
+      # are accurately reported as STOPPED (and PID is reset to "-").
+      if kill -0 "$_p" 2>/dev/null; then
+        PID=$_p
         STATUS="RUNNING"
       fi
     fi
     if [ "$STATUS" = "STOPPED" ]; then
-      for _ckpt in "$i"/checkpoints/*/criu; do
+      for _ckpt in "$_cdir"/checkpoints/*/criu; do
         if [ -d "$_ckpt" ]; then
           STATUS="CHECKPOINTED"
           break
         fi
       done
     fi
-    echo "$ID	$PID	$STATUS	$NAME"
+    if [ -n "${MINC_WIDE:-}" ]; then
+      _img="-"
+      if [ -s "$_cdir/baseid" ]; then
+        _img=$(resolve_base_image_name "$(cat "$_cdir/baseid")")
+      fi
+      _ipv4="-"
+      if [ "$STATUS" = "RUNNING" ] && [ -s "$_cdir/ipv4" ]; then
+        _ipv4=$(cat "$_cdir/ipv4")
+      fi
+      _ports=$(format_ports_csv "$_cdir")
+      _ckpts=$(count_checkpoints "$_cdir")
+      echo "$ID	$PID	$STATUS	$NAME	$_img	$_ipv4	$_ports	$_ckpts"
+    else
+      echo "$ID	$PID	$STATUS	$NAME"
+    fi
   done
 }
 
