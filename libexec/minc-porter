@@ -81,6 +81,8 @@ usage() { # [error message]
 Usage:
   marten checkpoint [options] CONTAINER [CKPT_NAME]
     -l, --leave-running    Keep container running after checkpoint (snapshot)
+        --pre-dump         Perform iterative memory pre-dump (container keeps running)
+        --pre-dump-mode M  Pre-dump algorithm: splice (default) or read
         --tcp-established  Checkpoint established TCP connections
         --export FILE|-    Export checkpoint archive (.tar.gz or '-' for stdout)
         --standalone       Include base image layers in exported archive
@@ -97,6 +99,31 @@ Usage:
     -r, --rootdir DIR      Override rootfs base directory
         --tcp-established  Restore established TCP connections
         --tcp-close        Restore established TCP connections as closed
+
+  marten migrate [options] CONTAINER [USER@]HOST [CKPT_NAME]
+        --live             Pre-copy live migration using iterative CRIU pre-dump (default)
+        --cold             Stop, transfer, and restore without pre-dump
+        --iterations N     Number of pre-dump iterations with --live (default: 2)
+        --pre-dump-mode M  Pre-dump mode with --live: splice or read
+        --sync-tool TOOL   Storage sync tool: auto (default), rsync, or tar
+        --no-sync-image    Do not transfer missing base image layers automatically
+        --check            Verify SSH, permissions, CRIU, and arch without migrating
+        --rollback         Restore source container automatically if remote restore fails
+        --remove-source    Remove source container after successful migration
+        --name NAME        Override container name/hostname on destination
+    -b, --bind HOST:CONT[:ro]  Override external bind mount on destination
+    -p, --port HPORT:CPORT[:proto]  Override port mapping on destination
+    -n, --net MODE         Override network mode on destination
+    -r, --rootdir DIR      Override rootfs base directory on destination
+        --tcp-established  Migrate established TCP connections
+        --tcp-close        Restore established TCP connections as closed
+        --ssh-port PORT    SSH destination port
+    -i, --identity FILE    SSH identity (private key) file
+        --ssh-opt OPT      Additional SSH option (e.g. '-o StrictHostKeyChecking=no')
+        --remote-sudo      Execute remote marten/rsync via 'sudo -n'
+        --remote-marten P  Path to marten on destination (default: marten)
+        --remote-criu P    Path to criu binary on destination
+        --remote-mincs-dir D  Override MINCS_DIR on destination
 EOF
   exit 1
 }
@@ -340,6 +367,10 @@ export_checkpoint_archive() { # cdir ckpt_name export_file standalone
 
   mkdir -p "$_stage/container" "$_stage/checkpoint"
   cp -a "$_ckpt_dir/criu" "$_stage/checkpoint/criu"
+  for _pd in "$_ckpt_dir"/pre-[0-9]*; do
+    [ -d "$_pd" ] || continue
+    cp -a "$_pd" "$_stage/checkpoint/$(basename "$_pd")"
+  done
   [ -f "$_ckpt_dir/ext-mounts" ] && cp -p "$_ckpt_dir/ext-mounts" "$_stage/checkpoint/ext-mounts"
   [ -f "$_ckpt_dir/meta" ] && cp -p "$_ckpt_dir/meta" "$_stage/checkpoint/meta"
   [ -f "$_ckpt_dir/dump.log" ] && cp -p "$_ckpt_dir/dump.log" "$_stage/checkpoint/dump.log"
@@ -429,9 +460,34 @@ $_rev_layers"
   trap - EXIT
 }
 
+find_latest_predump() { # ckpt_dir
+  _max=0
+  for _pd in "$1"/pre-[0-9]*; do
+    [ -d "$_pd" ] || continue
+    _num=${_pd##*/pre-}
+    case "$_num" in
+      *[!0-9]*|"") continue ;;
+    esac
+    if [ "$_num" -gt "$_max" ]; then
+      _max=$_num
+    fi
+  done
+  printf "%s\n" "$_max"
+}
+
+predump_pages_bytes() { # pre_dir
+  _sum=0
+  for _pf in "$1"/pages-*.img; do
+    [ -f "$_pf" ] || continue
+    _sz=$(wc -c < "$_pf")
+    _sum=$((_sum + _sz))
+  done
+  printf "%s\n" "$_sum"
+}
+
 list_checkpoints() { # cdir
   _cdir=$1
-  printf "NAME\tCREATED\tMODE\tFS_SNAPSHOT\n"
+  printf "NAME\tCREATED\tMODE\tFS_SNAPSHOT\tPRE_DUMPS\n"
   if [ ! -d "$_cdir/checkpoints" ]; then
     return 0
   fi
@@ -441,27 +497,32 @@ list_checkpoints() { # cdir
     _ts="-"
     _mode="stopped"
     _snap="no"
+    _pds="0"
     if [ -f "$_d/meta" ]; then
       _info=$(
         timestamp=""
         leave_running="0"
         has_storage_snapshot="0"
+        pre_dumps="0"
         # shellcheck disable=SC1090,SC1091
         . "$_d/meta"
-        printf "%s\t%s\t%s\n" "${timestamp:-'-'}" "${leave_running:-0}" "${has_storage_snapshot:-0}"
+        printf "%s\t%s\t%s\t%s\n" "${timestamp:-'-'}" "${leave_running:-0}" "${has_storage_snapshot:-0}" "${pre_dumps:-0}"
       )
       _ts=$(printf "%s" "$_info" | cut -f1)
       _lr=$(printf "%s" "$_info" | cut -f2)
       _hs=$(printf "%s" "$_info" | cut -f3)
+      _pds=$(printf "%s" "$_info" | cut -f4)
       [ "$_lr" = "1" ] && _mode="running"
       [ "$_hs" = "1" ] && _snap="yes"
     fi
-    printf "%s\t%s\t%s\t%s\n" "$_n" "$_ts" "$_mode" "$_snap"
+    printf "%s\t%s\t%s\t%s\t%s\n" "$_n" "$_ts" "$_mode" "$_snap" "$_pds"
   done
 }
 
 cmd_checkpoint() {
   _leave_running=0
+  _pre_dump=0
+  _pre_dump_mode=
   _tcp_est=0
   _export_file=
   _standalone=0
@@ -473,6 +534,18 @@ cmd_checkpoint() {
       -l|--leave-running)
         _leave_running=1
         shift 1
+        ;;
+      --pre-dump)
+        _pre_dump=1
+        shift 1
+        ;;
+      --pre-dump-mode)
+        [ $# -ge 2 ] || usage "--pre-dump-mode requires 'splice' or 'read'"
+        case "$2" in
+          splice|read) _pre_dump_mode=$2 ;;
+          *) usage "invalid --pre-dump-mode '$2' (expected 'splice' or 'read')" ;;
+        esac
+        shift 2
         ;;
       --tcp-established)
         _tcp_est=1
@@ -515,6 +588,7 @@ cmd_checkpoint() {
   _cdir=$(resolve_container_dir "$_target") || exit 1
 
   if [ "$_do_list" -eq 1 ]; then
+    [ "$_pre_dump" -eq 0 ] || usage "--pre-dump cannot be combined with --list"
     list_checkpoints "$_cdir"
     return 0
   fi
@@ -523,6 +597,7 @@ cmd_checkpoint() {
   _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
 
   if [ "$_do_rm" -eq 1 ]; then
+    [ "$_pre_dump" -eq 0 ] || usage "--pre-dump cannot be combined with --rm"
     if [ ! -d "$_ckpt_dir" ]; then
       echo "Error: checkpoint '$_ckpt_name' not found for $_target." 1>&2
       exit 1
@@ -530,6 +605,12 @@ cmd_checkpoint() {
     rm_rf_safe "$_ckpt_dir"
     echo "Removed checkpoint '$_ckpt_name' from $_target."
     return 0
+  fi
+
+  if [ "$_pre_dump" -eq 1 ]; then
+    if [ -n "$_export_file" ] || [ "$_leave_running" -eq 1 ]; then
+      usage "--pre-dump cannot be combined with --export or --leave-running"
+    fi
   fi
 
   _msg_fd=1
@@ -583,7 +664,59 @@ cmd_checkpoint() {
   check_criu_privilege || exit 1
   _criu=$(resolve_criu) || exit 1
 
+  if [ "$_pre_dump" -eq 1 ]; then
+    if ! "$_criu" check --feature mem_dirty_track > /dev/null 2>&1; then
+      echo "Error: CRIU/kernel does not support memory dirty-page tracking (mem_dirty_track / CONFIG_MEM_SOFT_DIRTY)." 1>&2
+      exit 1
+    fi
+    mkdir -p "$_ckpt_dir"
+    _prev_n=$(find_latest_predump "$_ckpt_dir")
+    if [ ! -f "$_ckpt_dir/.predump-active" ] && [ "$_prev_n" -gt 0 ]; then
+      for _old_pd in "$_ckpt_dir"/pre-[0-9]*; do
+        [ -e "$_old_pd" ] && rm_rf_safe "$_old_pd"
+      done
+      rm -f "$_ckpt_dir"/pre-[0-9]*.log
+      _prev_n=0
+    fi
+    _next_n=$((_prev_n + 1))
+    _pd_dir="$_ckpt_dir/pre-$_next_n"
+    rm_rf_safe "$_pd_dir"
+    mkdir -p "$_pd_dir"
+
+    set -- pre-dump -t "$_pid" -D "$_pd_dir" \
+      --track-mem \
+      -o "$_ckpt_dir/pre-$_next_n.log" -v4
+    if [ "$_prev_n" -gt 0 ]; then
+      set -- "$@" --prev-images-dir "../pre-$_prev_n"
+    fi
+    if [ -n "$_pre_dump_mode" ]; then
+      set -- "$@" --pre-dump-mode "$_pre_dump_mode"
+    fi
+
+    :;: 'Execute CRIU pre-dump on running container';:
+    if ! "$_criu" "$@"; then
+      echo "Error: CRIU pre-dump failed. See $_ckpt_dir/pre-$_next_n.log" 1>&2
+      if [ -f "$_ckpt_dir/pre-$_next_n.log" ]; then
+        tail -n 20 "$_ckpt_dir/pre-$_next_n.log" 1>&2 ||:
+      fi
+      exit 1
+    fi
+    : > "$_ckpt_dir/.predump-active"
+    _pbytes=$(predump_pages_bytes "$_pd_dir")
+    printf "Pre-dumped %s (%s, pre-%d, pages=%sB)\n" "$_target" "$_ckpt_name" "$_next_n" "$_pbytes"
+    return 0
+  fi
+
   mkdir -p "$_ckpt_dir"
+  _last_pre=0
+  if [ -f "$_ckpt_dir/.predump-active" ]; then
+    _last_pre=$(find_latest_predump "$_ckpt_dir")
+  else
+    for _old_pd in "$_ckpt_dir"/pre-[0-9]*; do
+      [ -e "$_old_pd" ] && rm_rf_safe "$_old_pd"
+    done
+    rm -f "$_ckpt_dir"/pre-[0-9]*.log
+  fi
   rm_rf_safe "$_ckpt_dir/criu"
   mkdir -p "$_ckpt_dir/criu"
 
@@ -610,6 +743,10 @@ cmd_checkpoint() {
     --manage-cgroups=ignore \
     --action-script "$MINCPORTER" \
     -o "$_ckpt_dir/dump.log" -v4
+
+  if [ "$_last_pre" -gt 0 ]; then
+    set -- "$@" --track-mem --prev-images-dir "../pre-$_last_pre"
+  fi
 
   while IFS="$(printf '\t')" read -r _key _mp _kind _src; do
     [ -n "$_key" ] || continue
@@ -638,6 +775,7 @@ cmd_checkpoint() {
     fi
     exit 1
   fi
+  rm -f "$_ckpt_dir/.predump-active"
 
   if [ "$_snapshot_fs" -eq 0 ] && [ -f "$_cdir/log" ]; then
     cp -p "$_cdir/log" "$_ckpt_dir/log"
@@ -676,6 +814,7 @@ cmd_checkpoint() {
     printf "ext_net=%s\n" "$(shell_quote "$_ext_net")"
     printf "leave_running=%s\n" "$(shell_quote "$_leave_running")"
     printf "has_storage_snapshot=%s\n" "$(shell_quote "$_snapshot_fs")"
+    printf "pre_dumps=%s\n" "$(shell_quote "$_last_pre")"
   } > "$_ckpt_dir/meta"
 
   if [ -n "$_export_file" ]; then
@@ -786,6 +925,10 @@ import_checkpoint_archive() { # import_file override_name
   validate_ckpt_name "${ckpt_name:-default}" || return 1
   mkdir -p "$_cdir/checkpoints/$ckpt_name"
   cp -a "$_stage/checkpoint/criu" "$_cdir/checkpoints/$ckpt_name/criu"
+  for _pd in "$_stage"/checkpoint/pre-[0-9]*; do
+    [ -d "$_pd" ] || continue
+    cp -a "$_pd" "$_cdir/checkpoints/$ckpt_name/$(basename "$_pd")"
+  done
   [ -f "$_stage/checkpoint/ext-mounts" ] && cp -p "$_stage/checkpoint/ext-mounts" "$_cdir/checkpoints/$ckpt_name/ext-mounts"
   [ -f "$_stage/checkpoint/meta" ] && cp -p "$_stage/checkpoint/meta" "$_cdir/checkpoints/$ckpt_name/meta"
   [ -f "$_stage/container/log" ] && cp -p "$_stage/container/log" "$_cdir/checkpoints/$ckpt_name/log"
@@ -1116,6 +1259,824 @@ cmd_restore_exec() {
   exec "$_criu" "$@"
 }
 
+# ---------------------------------------------------------------------------
+# Remote migration receiver (_migrate) and SSH client orchestrator (migrate)
+# ---------------------------------------------------------------------------
+
+resolve_effective_mincs_dir() {
+  if [ -n "${MINCS_DIR:-}" ]; then
+    printf "%s\n" "$MINCS_DIR"
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    _d=${XDG_DATA_HOME:-$HOME/.local/share}/mincs
+  else
+    _d=/var/lib/mincs
+  fi
+  if [ -f /etc/mincs.conf ]; then
+    _cfg_dir=$(sh -c 'MINCS_DIR=; . /etc/mincs.conf; printf "%s\n" "${MINCS_DIR:-}"' 2>/dev/null ||:)
+    [ -n "$_cfg_dir" ] && _d=$_cfg_dir
+  fi
+  printf "%s\n" "$_d"
+}
+
+validate_uuid_token() { # token
+  case "${1:-}" in
+    ""|.|..|*/*|*[!A-Za-z0-9._-]*)
+      echo "Error: invalid identifier '${1:-}'." 1>&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+now_ms() {
+  _ts=$(date +%s%3N 2>/dev/null ||:)
+  case "$_ts" in
+    *[!0-9]*|"") printf "%s000\n" "$(date +%s)" ;;
+    *) printf "%s\n" "$_ts" ;;
+  esac
+}
+
+cmd_migrate_internal() {
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      --mincs-dir)
+        [ $# -ge 2 ] || usage "_migrate --mincs-dir requires a path"
+        export MINCS_DIR="$2"
+        shift 2
+        ;;
+      --criu)
+        [ $# -ge 2 ] || usage "_migrate --criu requires a path"
+        export MINC_CRIU_BIN="$2"
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [ $# -ge 1 ] || usage "_migrate requires a sub-action"
+  _mcmd=$1
+  shift 1
+
+  case "$_mcmd" in
+    probe)
+      _criu=$(resolve_criu 2>/dev/null ||:)
+      _criu_ok=0
+      _dirty=0
+      if [ -n "$_criu" ] && "$_criu" check > /dev/null 2>&1; then
+        _criu_ok=1
+        if "$_criu" check --feature mem_dirty_track > /dev/null 2>&1; then
+          _dirty=1
+        fi
+      fi
+      _has_rsync=0
+      command -v rsync > /dev/null 2>&1 && _has_rsync=1
+      _eff_dir=$(resolve_effective_mincs_dir)
+      printf "arch=%s\n" "$(shell_quote "$(uname -m)")"
+      printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
+      printf "uid=%s\n" "$(shell_quote "$(id -u)")"
+      printf "criu=%s\n" "$(shell_quote "$_criu")"
+      printf "criu_ok=%s\n" "$(shell_quote "$_criu_ok")"
+      printf "dirty_track=%s\n" "$(shell_quote "$_dirty")"
+      printf "rsync=%s\n" "$(shell_quote "$_has_rsync")"
+      printf "mincs_dir=%s\n" "$(shell_quote "$_eff_dir")"
+      ;;
+    has-layers)
+      while IFS= read -r _lid; do
+        [ -n "$_lid" ] || continue
+        validate_uuid_token "$_lid" || exit 1
+        if ! "$MINCFARM" idir "$_lid" > /dev/null 2>&1; then
+          printf "%s\n" "$_lid"
+        fi
+      done
+      ;;
+    recv-layer)
+      [ $# -ge 3 ] || usage "_migrate recv-layer requires UUID BASEID NAME"
+      _lid=$1
+      _lbase=$2
+      _lname=$3
+      validate_uuid_token "$_lid" || exit 1
+      if "$MINCFARM" idir "$_lid" > /dev/null 2>&1; then
+        cat > /dev/null
+        return 0
+      fi
+      _tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-migrate-layer-XXXXXX")
+      trap '_rc=$?; rm_rf_safe "$_tmp"; return "$_rc"' EXIT
+      tar_extract_gz - "$_tmp"
+      [ "$_lbase" = "-" ] && _lbase=
+      [ "$_lname" = "-" ] && _lname=
+      MINC_IMPORT_UUID="$_lid" \
+      MINC_BASE_UUID="$_lbase" \
+      MINC_IMPORT_NAME="$_lname" \
+        "$MINCFARM" import "$_tmp" > /dev/null
+      rm_rf_safe "$_tmp"
+      trap - EXIT
+      ;;
+    init)
+      _explicit_name=0
+      if [ "${1:-}" = "--explicit-name" ]; then
+        _explicit_name=1
+        shift 1
+      fi
+      [ $# -ge 4 ] || usage "_migrate init requires BASEID ORIG_UUID UTSNAME CKPT_NAME"
+      _baseid=$1
+      _orig_uuid=$2
+      _utsname=$3
+      _ckpt_name=$4
+      validate_ckpt_name "$_ckpt_name" || exit 1
+      if [ "$_baseid" != "-" ]; then
+        "$MINCFARM" pull "$_baseid" > /dev/null 2>&1 || {
+          echo "Error: base image '$_baseid' not found on destination." 1>&2
+          exit 1
+        }
+      fi
+      [ "$_utsname" = "-" ] && _utsname=
+      if [ -n "$_utsname" ] && "$MINCFARM" dir "$_utsname" > /dev/null 2>&1; then
+        if [ "$_explicit_name" -eq 1 ]; then
+          echo "Error: container name '$_utsname' is already in use on destination." 1>&2
+          exit 1
+        fi
+        echo "Warning: container name '$_utsname' already exists on destination; importing unnamed." 1>&2
+        _utsname=
+      fi
+      [ "$_orig_uuid" = "-" ] && _orig_uuid=
+      _new_uuid=$("$MINCFARM" deliver-id "$_baseid" "$_orig_uuid")
+      _cdir=$("$MINCFARM" dir "$_new_uuid")
+      mkdir -p "$_cdir/storage" "$_cdir/checkpoints/$_ckpt_name"
+      if [ -n "$_utsname" ]; then
+        printf "%s\n" "$_utsname" > "$_cdir/utsname"
+      fi
+      printf "uuid=%s\n" "$(shell_quote "$_new_uuid")"
+      printf "cdir=%s\n" "$(shell_quote "$_cdir")"
+      ;;
+    recv-subdir)
+      [ $# -ge 2 ] || usage "_migrate recv-subdir requires UUID KIND"
+      _uuid=$1
+      _kind=$2
+      shift 2
+      _cdir=$("$MINCFARM" dir "$_uuid") || { echo "Error: container '$_uuid' not found." 1>&2; exit 1; }
+      case "$_kind" in
+        storage)
+          if [ "${1:-}" = "--replace" ]; then
+            rm_rf_safe "$_cdir/storage"
+          fi
+          mkdir -p "$_cdir/storage"
+          tar_extract_gz - "$_cdir/storage"
+          ;;
+        container-meta)
+          tar_extract_gz - "$_cdir"
+          ;;
+        predump)
+          [ $# -ge 2 ] || usage "_migrate recv-subdir predump requires CKPT_NAME PRE_DIR"
+          _ckpt_name=$1
+          _pd_name=$2
+          validate_ckpt_name "$_ckpt_name" || exit 1
+          case "$_pd_name" in
+            pre-[0-9]*)
+              _pd_num=${_pd_name#pre-}
+              case "$_pd_num" in
+                *[!0-9]*|"") echo "Error: invalid pre-dump dir '$_pd_name'." 1>&2; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "Error: invalid pre-dump dir '$_pd_name'." 1>&2
+              exit 1
+              ;;
+          esac
+          rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/$_pd_name"
+          mkdir -p "$_cdir/checkpoints/$_ckpt_name/$_pd_name"
+          tar_extract_gz - "$_cdir/checkpoints/$_ckpt_name/$_pd_name"
+          ;;
+        checkpoint)
+          [ $# -ge 1 ] || usage "_migrate recv-subdir checkpoint requires CKPT_NAME"
+          _ckpt_name=$1
+          validate_ckpt_name "$_ckpt_name" || exit 1
+          mkdir -p "$_cdir/checkpoints/$_ckpt_name"
+          rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/criu"
+          tar_extract_gz - "$_cdir/checkpoints/$_ckpt_name"
+          ;;
+        *)
+          echo "Error: unsupported recv-subdir kind '$_kind'." 1>&2
+          exit 1
+          ;;
+      esac
+      ;;
+    finish)
+      [ $# -ge 2 ] || usage "_migrate finish requires UUID CKPT_NAME"
+      _uuid=$1
+      _ckpt_name=$2
+      shift 2
+      cmd_restore "$@" "$_uuid" "$_ckpt_name"
+      ;;
+    abort)
+      [ $# -ge 1 ] || return 0
+      "$MINCFARM" rm "$1" > /dev/null 2>&1 ||:
+      ;;
+    *)
+      usage "unknown _migrate action: $_mcmd"
+      ;;
+  esac
+}
+
+cmd_migrate() {
+  _live=1
+  _iterations=2
+  _pre_dump_mode=
+  _sync_tool="auto"
+  _sync_image=1
+  _do_check=0
+  _rollback=0
+  _remove_source=0
+  _remote_sudo=0
+  _remote_marten="marten"
+  _remote_criu=
+  _remote_mincs_dir=
+  _ssh_port=
+  _ssh_id=
+  _ssh_opts=
+  _ov_name=
+  _ov_binds=
+  _ov_ports=
+  _ov_netmode=
+  _ov_rootdir=
+  _tcp_est=0
+  _tcp_close=0
+
+  while [ $# -ne 0 ]; do
+    case "$1" in
+      --cold)
+        _live=0
+        shift 1
+        ;;
+      --live)
+        _live=1
+        shift 1
+        ;;
+      --iterations)
+        [ $# -ge 2 ] || usage "--iterations requires an integer"
+        case "$2" in
+          *[!0-9]*|"") usage "invalid --iterations value '$2'" ;;
+        esac
+        _iterations=$2
+        if [ "$_iterations" -gt 0 ]; then
+          _live=1
+        else
+          _live=0
+        fi
+        shift 2
+        ;;
+      --pre-dump-mode)
+        [ $# -ge 2 ] || usage "--pre-dump-mode requires 'splice' or 'read'"
+        case "$2" in
+          splice|read) _pre_dump_mode=$2 ;;
+          *) usage "invalid --pre-dump-mode '$2'" ;;
+        esac
+        shift 2
+        ;;
+      --sync-tool)
+        [ $# -ge 2 ] || usage "--sync-tool requires auto, rsync, or tar"
+        case "$2" in
+          auto|rsync|tar) _sync_tool=$2 ;;
+          *) usage "invalid --sync-tool '$2'" ;;
+        esac
+        shift 2
+        ;;
+      --no-sync-image)
+        _sync_image=0
+        shift 1
+        ;;
+      --standalone)
+        _sync_image=1
+        shift 1
+        ;;
+      --check)
+        _do_check=1
+        shift 1
+        ;;
+      --rollback)
+        _rollback=1
+        shift 1
+        ;;
+      --remove-source)
+        _remove_source=1
+        shift 1
+        ;;
+      --remote-sudo)
+        _remote_sudo=1
+        shift 1
+        ;;
+      --remote-marten)
+        [ $# -ge 2 ] || usage "--remote-marten requires a path"
+        _remote_marten=$2
+        shift 2
+        ;;
+      --remote-criu)
+        [ $# -ge 2 ] || usage "--remote-criu requires a path"
+        _remote_criu=$2
+        shift 2
+        ;;
+      --remote-mincs-dir)
+        [ $# -ge 2 ] || usage "--remote-mincs-dir requires a path"
+        _remote_mincs_dir=$2
+        shift 2
+        ;;
+      --ssh-port)
+        [ $# -ge 2 ] || usage "--ssh-port requires a port number"
+        _ssh_port=$2
+        shift 2
+        ;;
+      -i|--identity)
+        [ $# -ge 2 ] || usage "$1 requires a key file path"
+        _ssh_id=$2
+        shift 2
+        ;;
+      --ssh-opt)
+        [ $# -ge 2 ] || usage "--ssh-opt requires an SSH option string"
+        _ssh_opts="${_ssh_opts:+$_ssh_opts }$2"
+        shift 2
+        ;;
+      --name)
+        [ $# -ge 2 ] || usage "--name requires a container name"
+        _ov_name=$2
+        shift 2
+        ;;
+      -b|--bind)
+        [ $# -ge 2 ] || usage "$1 requires HOST:CONT[:ro]"
+        _b_arg=$2
+        case "$_b_arg" in
+          *:ro) _b_arg=${_b_arg%:ro} ;;
+          *:rw) _b_arg=${_b_arg%:rw} ;;
+        esac
+        _hp=${_b_arg%%:*}
+        _cp=${_b_arg#*:}
+        if [ "$_hp" = "$_b_arg" ] || [ -z "$_cp" ]; then
+          usage "invalid --bind specification '$2' (expected HOST:CONT)"
+        fi
+        _cp=$(normalize_path "$_cp")
+        if [ -n "$_ov_binds" ]; then
+          _ov_binds="$_ov_binds
+$_cp	$_hp"
+        else
+          _ov_binds="$_cp	$_hp"
+        fi
+        shift 2
+        ;;
+      -p|--port)
+        [ $# -ge 2 ] || usage "$1 requires HPORT:CPORT[:proto]"
+        _ov_ports="${_ov_ports:+$_ov_ports }$2"
+        shift 2
+        ;;
+      -n|--net)
+        [ $# -ge 2 ] || usage "$1 requires a network mode"
+        _ov_netmode=$2
+        shift 2
+        ;;
+      -r|--rootdir)
+        [ $# -ge 2 ] || usage "$1 requires a directory"
+        _ov_rootdir=$2
+        shift 2
+        ;;
+      --tcp-established)
+        _tcp_est=1
+        shift 1
+        ;;
+      --tcp-close)
+        _tcp_close=1
+        shift 1
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        usage "unknown migrate option: $1"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [ $# -ge 2 ] || usage "migrate requires CONTAINER and [USER@]HOST"
+  _target=$1
+  _host=$2
+  _ckpt_name=${3:-default}
+  validate_ckpt_name "$_ckpt_name" || exit 1
+
+  _cdir=$(resolve_container_dir "$_target") || exit 1
+  if [ ! -s "$_cdir/pid" ]; then
+    echo "Error: container '$_target' is not running." 1>&2
+    exit 1
+  fi
+  _pid=$(cat "$_cdir/pid")
+  if ! kill -0 "$_pid" 2>/dev/null; then
+    echo "Error: container '$_target' (pid $_pid) is not running." 1>&2
+    exit 1
+  fi
+  if [ ! -f "$_cdir/settings" ]; then
+    echo "Error: $_cdir/settings not found." 1>&2
+    exit 1
+  fi
+
+  # Verify container config is eligible for CRIU migration
+  (
+    # shellcheck disable=SC1090,SC1091
+    . "$_cdir/settings"
+    if [ -n "${MINC_QEMU:-}" ]; then
+      echo "Error: QEMU/UML containers are not supported for CRIU migration." 1>&2
+      exit 1
+    fi
+    if [ -z "${MINC_BACKGROUND:-}" ]; then
+      echo "Error: only background (-B) containers can be migrated." 1>&2
+      exit 1
+    fi
+    if [ "${MINC_KEEPDIR:-0}" -eq 0 ] && [ ! -f "$_cdir/baseid" ]; then
+      echo "Error: ephemeral containers without -k/-t cannot be migrated." 1>&2
+      exit 1
+    fi
+  ) || exit 1
+
+  check_criu_privilege || exit 1
+  _criu=$(resolve_criu) || exit 1
+
+  _ssh_bin=${MINC_SSH_BIN:-ssh}
+  if [ -z "${MINC_SSH_BIN:-}" ]; then
+    command -v "$_ssh_bin" > /dev/null 2>&1 || { echo "Error: ssh command not found." 1>&2; exit 1; }
+  fi
+
+  _mig_tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-migrate-XXXXXX")
+  _ssh_ctl="$_mig_tmp/ssh.ctl"
+  _use_mux=1
+  if [ -n "${MINC_SSH_BIN:-}" ] || [ "${MINC_SSH_NOMUX:-0}" = "1" ]; then
+    _use_mux=0
+  fi
+
+  _mig_rsh="$_mig_tmp/rsh.sh"
+  {
+    printf "#!/bin/sh\n"
+    printf "exec %s -o BatchMode=yes" "$(shell_quote "$_ssh_bin")"
+    [ -n "$_ssh_port" ] && printf " -p %s" "$(shell_quote "$_ssh_port")"
+    [ -n "$_ssh_id" ] && printf " -i %s" "$(shell_quote "$_ssh_id")"
+    if [ "$_use_mux" -eq 1 ]; then
+      printf " -o ControlMaster=auto -o ControlPath=%s -o ControlPersist=30" "$(shell_quote "$_ssh_ctl")"
+    fi
+    [ -n "$_ssh_opts" ] && printf " %s" "$_ssh_opts"
+    printf " \"\$@\"\n"
+  } > "$_mig_rsh"
+  chmod 755 "$_mig_rsh"
+
+  cleanup_migrate() {
+    _rc=$?
+    if [ "$_use_mux" -eq 1 ] && [ -S "$_ssh_ctl" ]; then
+      "$_ssh_bin" -S "$_ssh_ctl" -O exit "$_host" > /dev/null 2>&1 ||:
+    fi
+    rm_rf_safe "$_mig_tmp"
+    return "$_rc"
+  }
+  trap cleanup_migrate EXIT
+
+  ssh_exec() { # remote_cmd_str
+    _scmd=$1
+    set -- -o BatchMode=yes
+    [ -n "$_ssh_port" ] && set -- "$@" -p "$_ssh_port"
+    [ -n "$_ssh_id" ] && set -- "$@" -i "$_ssh_id"
+    if [ "$_use_mux" -eq 1 ]; then
+      set -- "$@" -o ControlMaster=auto -o "ControlPath=$_ssh_ctl" -o ControlPersist=30
+    fi
+    if [ -n "$_ssh_opts" ]; then
+      # shellcheck disable=SC2086
+      set -- "$@" $_ssh_opts
+    fi
+    "$_ssh_bin" "$@" "$_host" "$_scmd"
+  }
+
+  remote_marten() { # _migrate subcmd args...
+    _rcmd=
+    [ "$_remote_sudo" -eq 1 ] && _rcmd="sudo -n "
+    _rcmd="${_rcmd}$(shell_quote "$_remote_marten") _migrate"
+    [ -n "$_remote_mincs_dir" ] && _rcmd="$_rcmd --mincs-dir $(shell_quote "$_remote_mincs_dir")"
+    [ -n "$_remote_criu" ] && _rcmd="$_rcmd --criu $(shell_quote "$_remote_criu")"
+    for _ra in "$@"; do
+      _rcmd="$_rcmd $(shell_quote "$_ra")"
+    done
+    ssh_exec "$_rcmd"
+  }
+
+  # 1. Probe destination host capabilities
+  _probe_file="$_mig_tmp/probe.env"
+  if ! remote_marten probe > "$_probe_file"; then
+    echo "Error: failed to probe destination '$_host' via SSH (see docs/migration.md)." 1>&2
+    exit 1
+  fi
+
+  _r_arch=""
+  _r_kernel=""
+  _r_uid=""
+  _r_criu=""
+  _r_criu_ok=0
+  _r_dirty=0
+  _r_rsync=0
+  _r_mincs_dir=""
+  _probe_vals=$( (
+    arch=""; kernel=""; uid=""; criu=""; criu_ok="0"; dirty_track="0"; rsync="0"; mincs_dir=""
+    # shellcheck disable=SC1090,SC1091
+    . "$_probe_file"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+      "$arch" "$kernel" "$uid" "$criu" "$criu_ok" "$dirty_track" "$rsync" "$mincs_dir"
+  ) )
+  _r_arch=$(printf "%s" "$_probe_vals" | cut -f1)
+  _r_kernel=$(printf "%s" "$_probe_vals" | cut -f2)
+  _r_uid=$(printf "%s" "$_probe_vals" | cut -f3)
+  _r_criu=$(printf "%s" "$_probe_vals" | cut -f4)
+  _r_criu_ok=$(printf "%s" "$_probe_vals" | cut -f5)
+  _r_dirty=$(printf "%s" "$_probe_vals" | cut -f6)
+  _r_rsync=$(printf "%s" "$_probe_vals" | cut -f7)
+  _r_mincs_dir=$(printf "%s" "$_probe_vals" | cut -f8)
+
+  _l_arch=$(uname -m)
+  if [ "$_r_arch" != "$_l_arch" ]; then
+    echo "Error: architecture mismatch: source=$_l_arch destination=$_r_arch." 1>&2
+    exit 1
+  fi
+  if [ "${_r_criu_ok:-0}" -ne 1 ]; then
+    echo "Error: CRIU is missing or failed 'criu check' on destination '$_host' (see docs/migration.md)." 1>&2
+    exit 1
+  fi
+  if [ "${_r_uid:-1}" -ne 0 ] && [ -z "$_remote_criu" ] && [ -z "${MINC_CRIU_BIN:-}" ]; then
+    echo "Error: destination user on '$_host' has uid=$_r_uid (requires root or --remote-sudo; see docs/migration.md)." 1>&2
+    exit 1
+  fi
+
+  _l_dirty=0
+  if "$_criu" check --feature mem_dirty_track > /dev/null 2>&1; then
+    _l_dirty=1
+  fi
+
+  _eff_live=$_live
+  if [ "$_eff_live" -eq 1 ]; then
+    if [ "$_l_dirty" -ne 1 ] || [ "${_r_dirty:-0}" -ne 1 ]; then
+      echo "Warning: mem_dirty_track unsupported (local=$_l_dirty remote=$_r_dirty); falling back to --cold." 1>&2
+      _eff_live=0
+    fi
+  fi
+
+  _eff_sync=$_sync_tool
+  if [ "$_eff_sync" = "auto" ]; then
+    if [ "${_r_rsync:-0}" -eq 1 ] && command -v rsync > /dev/null 2>&1 && [ -z "${MINC_SSH_BIN:-}" ]; then
+      _eff_sync="rsync"
+    else
+      _eff_sync="tar"
+    fi
+  elif [ "$_eff_sync" = "rsync" ]; then
+    if ! command -v rsync > /dev/null 2>&1 || [ "${_r_rsync:-0}" -ne 1 ]; then
+      echo "Error: --sync-tool rsync requested, but rsync is missing on source or destination." 1>&2
+      exit 1
+    fi
+  fi
+
+  # 2. Resolve base image layer stack (bottom-to-top) and query missing layers
+  _baseid=
+  [ -f "$_cdir/baseid" ] && _baseid=$(cat "$_cdir/baseid")
+  _rev_layers=""
+  _cur=$_baseid
+  while [ -n "$_cur" ]; do
+    _idir=$("$MINCFARM" idir "$_cur") || {
+      echo "Error: cannot locate local base image layer '$_cur'." 1>&2
+      exit 1
+    }
+    _rev_layers="$_cur
+$_rev_layers"
+    if [ -f "$_idir/baseid" ]; then
+      _cur=$(cat "$_idir/baseid")
+    else
+      _cur=
+    fi
+  done
+  _all_layers=$(printf "%s" "$_rev_layers" | awk 'NF > 0')
+  _missing_layers=""
+  if [ -n "$_all_layers" ]; then
+    _missing_layers=$(printf "%s\n" "$_all_layers" | remote_marten has-layers)
+  fi
+
+  if [ "$_do_check" -eq 1 ]; then
+    _mode_str="cold"
+    [ "$_eff_live" -eq 1 ] && _mode_str="live (iterations=$_iterations)"
+    _miss_cnt=0
+    [ -n "$_missing_layers" ] && _miss_cnt=$(printf "%s\n" "$_missing_layers" | wc -l)
+    printf "Migration preflight OK:\n"
+    printf "  source: %s (%s, arch=%s, dirty_track=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch" "$_l_dirty"
+    printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, criu=%s, dirty_track=%s, mincs_dir=%s)\n" \
+      "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_criu" "$_r_dirty" "$_r_mincs_dir"
+    printf "  mode:   %s, sync=%s, missing_layers=%s\n" "$_mode_str" "$_eff_sync" "$_miss_cnt"
+    return 0
+  fi
+
+  # 3. Transfer any missing base image layers before touching container execution
+  if [ -n "$_missing_layers" ]; then
+    if [ "$_sync_image" -eq 0 ]; then
+      echo "Error: destination '$_host' is missing base image layers (omit --no-sync-image):" 1>&2
+      printf "%s\n" "$_missing_layers" 1>&2
+      exit 1
+    fi
+    for _lid in $_missing_layers; do
+      _idir=$("$MINCFARM" idir "$_lid")
+      _lbase="-"
+      _lname="-"
+      [ -f "$_idir/baseid" ] && _lbase=$(cat "$_idir/baseid")
+      [ -f "$_idir/name" ] && _lname=$(cat "$_idir/name")
+      tar_create_gz - "$_idir/root" | remote_marten recv-layer "$_lid" "$_lbase" "$_lname"
+    done
+  fi
+
+  # 4. Initialize destination container directory
+  _orig_uuid=$(basename "$_cdir")
+  _orig_uts="-"
+  [ -f "$_cdir/utsname" ] && _orig_uts=$(cat "$_cdir/utsname")
+  _init_uts=$_orig_uts
+  _init_args=""
+  if [ -n "$_ov_name" ]; then
+    _init_uts=$_ov_name
+    _init_args="--explicit-name"
+  fi
+  _init_out="$_mig_tmp/init.env"
+  # shellcheck disable=SC2086
+  remote_marten init $_init_args "${_baseid:--}" "$_orig_uuid" "${_init_uts:--}" "$_ckpt_name" > "$_init_out"
+  _dst_vals=$( (
+    uuid=""; cdir=""
+    # shellcheck disable=SC1090,SC1091
+    . "$_init_out"
+    printf "%s\t%s\n" "$uuid" "$cdir"
+  ) )
+  _dst_uuid=$(printf "%s" "$_dst_vals" | cut -f1)
+  _dst_cdir=$(printf "%s" "$_dst_vals" | cut -f2)
+
+  # Helper to sync storage/ to destination (with automatic tar fallback if rsync fails)
+  sync_storage_to_dest() {
+    [ -d "$_cdir/storage" ] || return 0
+    if [ "$_eff_sync" = "rsync" ]; then
+      if [ "$_remote_sudo" -eq 1 ]; then
+        if rsync -aHAX --delete -e "$_mig_rsh" --rsync-path="sudo -n rsync" \
+             "$_cdir/storage/" "${_host}:${_dst_cdir}/storage/" 2>/dev/null; then
+          return 0
+        fi
+      else
+        if rsync -aHAX --delete -e "$_mig_rsh" \
+             "$_cdir/storage/" "${_host}:${_dst_cdir}/storage/" 2>/dev/null; then
+          return 0
+        fi
+      fi
+      _eff_sync="tar"
+    fi
+    tar_create_gz - "$_cdir/storage" | remote_marten recv-subdir "$_dst_uuid" storage --replace
+  }
+
+  # Helper to abort remote container cleanly on failure
+  abort_remote() {
+    remote_marten abort "$_dst_uuid" > /dev/null 2>&1 ||:
+  }
+
+  # 5. Pre-sync storage/ while container is still running
+  if ! sync_storage_to_dest; then
+    abort_remote
+    exit 1
+  fi
+
+  _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
+  _pre_done=0
+
+  # 6. Iterative memory pre-dump (when --live)
+  if [ "$_eff_live" -eq 1 ] && [ "$_iterations" -ge 1 ]; then
+    rm -f "$_ckpt_dir/.predump-active"
+    for _old_pd in "$_ckpt_dir"/pre-[0-9]*; do
+      [ -e "$_old_pd" ] && rm_rf_safe "$_old_pd"
+    done
+    rm -f "$_ckpt_dir"/pre-[0-9]*.log
+
+    _prev_pages=0
+    _i=1
+    while [ "$_i" -le "$_iterations" ]; do
+      if ! (
+        if [ -n "$_pre_dump_mode" ]; then
+          cmd_checkpoint --pre-dump --pre-dump-mode "$_pre_dump_mode" "$_cdir" "$_ckpt_name"
+        else
+          cmd_checkpoint --pre-dump "$_cdir" "$_ckpt_name"
+        fi
+      ); then
+        rm_rf_safe "$_ckpt_dir/pre-$_i"
+        rm -f "$_ckpt_dir/pre-${_i}.log"
+        if [ "$_pre_done" -eq 0 ]; then
+          echo "Warning: CRIU pre-dump failed; falling back to --cold migration." 1>&2
+          rm -f "$_ckpt_dir/.predump-active"
+          for _old_pd in "$_ckpt_dir"/pre-[0-9]*; do
+            [ -e "$_old_pd" ] && rm_rf_safe "$_old_pd"
+          done
+          rm -f "$_ckpt_dir"/pre-[0-9]*.log
+          _eff_live=0
+        else
+          echo "Warning: CRIU pre-dump iteration $_i failed; proceeding to final dump using pre-$_pre_done." 1>&2
+        fi
+        break
+      fi
+      if ! tar_create_gz - "$_ckpt_dir/pre-$_i" | \
+           remote_marten recv-subdir "$_dst_uuid" predump "$_ckpt_name" "pre-$_i"; then
+        abort_remote
+        exit 1
+      fi
+      _pre_done=$_i
+      _cur_pages=$(predump_pages_bytes "$_ckpt_dir/pre-$_i")
+      if [ "$_i" -gt 1 ]; then
+        if [ "$_cur_pages" -le 65536 ] || [ $((_cur_pages * 10)) -ge $((_prev_pages * 9)) ]; then
+          break
+        fi
+      fi
+      _prev_pages=$_cur_pages
+      _i=$((_i + 1))
+    done
+  fi
+
+  # 7. Stop-and-copy final checkpoint window
+  _t0=$(now_ms)
+  if ! (
+    if [ "$_tcp_est" -eq 1 ]; then
+      cmd_checkpoint --tcp-established "$_cdir" "$_ckpt_name"
+    else
+      cmd_checkpoint "$_cdir" "$_ckpt_name"
+    fi
+  ); then
+    abort_remote
+    exit 1
+  fi
+
+  # Package final container metadata + final checkpoint images (excluding pre-* already sent)
+  _meta_stage="$_mig_tmp/meta_stage"
+  _ckpt_stage="$_mig_tmp/ckpt_stage"
+  mkdir -p "$_meta_stage" "$_ckpt_stage"
+  for _f in settings baseid resolv.conf hosts; do
+    [ -f "$_cdir/$_f" ] && cp -p "$_cdir/$_f" "$_meta_stage/$_f"
+  done
+  if [ -f "$_ckpt_dir/log" ]; then
+    cp -p "$_ckpt_dir/log" "$_meta_stage/log"
+    cp -p "$_ckpt_dir/log" "$_ckpt_stage/log"
+  elif [ -f "$_cdir/log" ]; then
+    cp -p "$_cdir/log" "$_meta_stage/log"
+  fi
+  cp -a "$_ckpt_dir/criu" "$_ckpt_stage/criu"
+  [ -f "$_ckpt_dir/ext-mounts" ] && cp -p "$_ckpt_dir/ext-mounts" "$_ckpt_stage/ext-mounts"
+  [ -f "$_ckpt_dir/meta" ] && cp -p "$_ckpt_dir/meta" "$_ckpt_stage/meta"
+
+  if ! sync_storage_to_dest || \
+     ! tar_create_gz - "$_meta_stage" | remote_marten recv-subdir "$_dst_uuid" container-meta || \
+     ! tar_create_gz - "$_ckpt_stage" | remote_marten recv-subdir "$_dst_uuid" checkpoint "$_ckpt_name"; then
+    abort_remote
+    if [ "$_rollback" -eq 1 ]; then
+      echo "Migration transfer failed; rolling back source container..." 1>&2
+      ( cmd_restore "$_cdir" "$_ckpt_name" ) ||:
+    fi
+    exit 1
+  fi
+
+  # Build forwarded restore arguments for remote _migrate finish
+  set -- finish "$_dst_uuid" "$_ckpt_name"
+  [ -n "$_ov_name" ] && set -- "$@" --name "$_ov_name"
+  [ -n "$_ov_rootdir" ] && set -- "$@" -r "$_ov_rootdir"
+  [ -n "$_ov_netmode" ] && set -- "$@" -n "$_ov_netmode"
+  for _p in $_ov_ports; do
+    set -- "$@" -p "$_p"
+  done
+  if [ -n "$_ov_binds" ]; then
+    while IFS="$(printf '\t')" read -r _b_cp _b_hp; do
+      [ -n "$_b_cp" ] || continue
+      set -- "$@" -b "${_b_hp}:${_b_cp}"
+    done << EOF
+$_ov_binds
+EOF
+  fi
+  [ "$_tcp_est" -eq 1 ] && set -- "$@" --tcp-established
+  [ "$_tcp_close" -eq 1 ] && set -- "$@" --tcp-close
+
+  if ! remote_marten "$@"; then
+    abort_remote
+    if [ "$_rollback" -eq 1 ]; then
+      echo "Destination restore failed; rolling back source container..." 1>&2
+      ( cmd_restore "$_cdir" "$_ckpt_name" ) ||:
+    fi
+    exit 1
+  fi
+  _t1=$(now_ms)
+  _downtime_ms=$((_t1 - _t0))
+
+  if [ "$_remove_source" -eq 1 ] && [ -f "$_cdir/baseid" ]; then
+    "$MINCFARM" rm "$_orig_uuid" > /dev/null 2>&1 ||:
+  fi
+
+  _mode_label="cold"
+  [ "$_eff_live" -eq 1 ] && _mode_label="live"
+  printf "Migrated %s -> %s:%s (mode=%s, pre_dumps=%d, stop_and_copy=%dms)\n" \
+    "$_target" "$_host" "$_dst_uuid" "$_mode_label" "$_pre_done" "$_downtime_ms"
+}
+
 [ $# -eq 0 ] && usage
 subcmd=$1
 shift 1
@@ -1125,6 +2086,12 @@ case "$subcmd" in
     ;;
   restore)
     cmd_restore "$@"
+    ;;
+  migrate)
+    cmd_migrate "$@"
+    ;;
+  _migrate)
+    cmd_migrate_internal "$@"
     ;;
   _restore-exec)
     cmd_restore_exec "$@"

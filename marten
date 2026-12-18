@@ -25,6 +25,7 @@ usage() { # [error messages]
   echo "    logs [-f] [--debug] UUID  Show container stdout/stderr log (-f to follow)"
   echo "    checkpoint [OPTS] UUID [NAME]  Checkpoint a running container (or --list/--rm/--export)"
   echo "    restore [OPTS] [UUID [NAME]]   Restore a checkpointed container (or --import)"
+  echo "    migrate [OPTS] UUID [USER@]HOST  Migrate a container over SSH (--live default, --cold to skip pre-dump)"
   echo "    pull [--arch ARCH] [--name NAME] [USER/]NAME[:TAG] Import a docker image from Dockerhub"
   echo "    import DIR|IMAGE    Import DIR or Docker IMAGE as an image"
   echo "    commit UUID         Commit specified container to image"
@@ -396,7 +397,7 @@ case $cmd in
   logs)
     do_logs "$@"
     ;;
-  checkpoint|restore)
+  checkpoint|restore|migrate|_migrate)
     exec "$MINCPORTER" "$cmd" "$@"
     ;;
   rename|renamei|tag)
