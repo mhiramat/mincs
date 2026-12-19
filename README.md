@@ -79,11 +79,18 @@ sudo dnf install squashfs-tools strace binutils qemu-system-x86 virtiofsd
 ### Installing MINCS scripts
 
 You can run commands in MINCS without installing, or install them using `install.sh`.
-By default, `install.sh` installs MINCS for the current user under `$HOME/.local/` (commands into `$HOME/.local/bin/`, helpers into `$HOME/.local/libexec/`), requiring no `sudo`:
+By default, `install.sh` installs MINCS for the current user under `$HOME/.local/` (commands into `$HOME/.local/bin/`, helpers into `$HOME/.local/libexec/`, and bash-completion scripts into `$HOME/.local/share/bash-completion/completions/`), requiring no `sudo`:
 
 ```sh
  $ cd mincs
  $ ./install.sh
+```
+
+Pass `--no-completion` to skip installing bash-completion scripts (override destination with `COMPLETION_DIR`).
+When running commands directly from a git checkout without installing, source the loader script in your shell:
+
+```sh
+ $ source ./samples/completion/mincs.bash
 ```
 
 To also install the MINCS Antigravity agent skills (`minc-sandbox`, `minc-polecat`, `minc-service`, `minc-cross-arch`) into `~/.gemini/config/skills/`:

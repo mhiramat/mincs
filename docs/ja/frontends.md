@@ -119,3 +119,12 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 - **クロスコンパイル自動検出と事前検証**: `resolve_cross_compile()` はホストとターゲットが一致すればネイティブビルドを選び、`arm` では `arm-linux-gnueabihf-` 優先（`gnueabi` フォールバック）、`loongarch` ではディストロ標準 `loongarch64-linux-gnu-` 優先（外部 tarball フォールバック）、異アーキテクチャホストからの `x86_64` クロスビルドにも対応します。`check_toolchain()` でダウンロード前にコンパイラの存在を検証します。
 - **BusyBox 必須アプレットの明示有効化**: `build_busybox()` で静的リンク BusyBox をビルドし、`minc` に必要なアプレット群（`PIVOT_ROOT`, `SWITCH_ROOT`, `CHROOT`, `UNSHARE`, `NSENTER`, `SETPRIV`＋Capability、`CHPST`, `MOUNT`/`UMOUNT` フラグ、`MOUNTPOINT`, `FLOCK`, `TASKSET`, `SETSID`, `CTTYHACK`, `RESIZE`, `POWEROFF`）を明示的に `kconfigs_y` します。
 - **`switch_root` による initramfs ブートストラップ**: `setup_rootfs()` が生成する `/init` が initramfs (`rootfs`) の中身を `tmpfs` へコピーして `/sbin/switch_root /newroot /sbin/init` を実行することで、ゲスト VM 内でも `pivot_root(2)` が正常動作します。その後 `mincshell.sh` がホスト共有（`hostfs` → `virtiofs` → `9p`）を `/mnt` にマウントして `/mnt/run.sh` を実行します。
+
+---
+
+## 6. bash 補完スクリプト
+
+4 つのフロントエンド CLI（`minc`, `marten`, `polecat`, `ermine-breeder`）向けの自己完結型 bash-completion v2 スクリプトを `completions/` 配下に配置しています。オプション・サブコマンド・アーキテクチャに加え、イメージ名／コンテナ名（サブコマンドに応じた `running` / `checkpointed` 絞り込み）、チェックポイント名、`marten migrate` の SSH ホスト（`~/.ssh/config`, `~/.ssh/known_hosts`）を動的に補完します。
+
+- `install.sh` はデフォルトで `$PREFIX/share/bash-completion/completions/` にこれらをインストールします（`--minimum` / `--no-completion` でスキップ可、`COMPLETION_DIR` で変更可）。
+- リポジトリから直接実行する場合は、`source ./samples/completion/mincs.bash` で 4 コマンド分を一括読み込みできます。

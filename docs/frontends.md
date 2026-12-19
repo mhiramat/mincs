@@ -221,3 +221,19 @@ and `minc --um`.
   `/sbin/switch_root /newroot /sbin/init`, allowing `pivot_root(2)` to work
   cleanly inside the guest VM. `mincshell.sh` then mounts the host share
   (`hostfs` → `virtiofs` → `9p`) at `/mnt` and executes `/mnt/run.sh`.
+
+---
+
+## 6. Bash Completion
+
+Self-contained bash-completion v2 scripts for all four frontend commands live
+under `completions/` (`minc`, `marten`, `polecat`, `ermine-breeder`). They
+complete options, subcommands, architectures, dynamic image/container names
+(filtering `running` or `checkpointed` containers per subcommand), checkpoint
+names, and SSH migration hosts from `~/.ssh/config` and `~/.ssh/known_hosts`.
+
+- `install.sh` installs them into `$PREFIX/share/bash-completion/completions/`
+  by default (skipped with `--minimum` or `--no-completion`; overridable via
+  `COMPLETION_DIR`).
+- When running directly from a checkout, source `samples/completion/mincs.bash`
+  to load all four completion scripts at once.
