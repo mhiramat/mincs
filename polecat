@@ -916,7 +916,7 @@ mkdir "$MINC_BASEDIR" "$MINC_TMPDIR"
 
 if [ "$(id -u)" -eq 0 ]; then
   mount -t squashfs -o ro,loop,offset=$OFFS "$SELF" "$MINC_BASEDIR"
-  TRAPCMD="umount \"$MINC_BASEDIR\"; $TRAPCMD"
+  TRAPCMD="(umount \"$MINC_BASEDIR\" 2>/dev/null || umount -l \"$MINC_BASEDIR\" 2>/dev/null ||:); $TRAPCMD"
 else
   # Rootless execution: mount SquashFS via squashfuse or extract via unsquashfs.
   # Minimal polecat bundles typically omit setpriv, so default to virtual-root
@@ -932,9 +932,9 @@ else
   if command -v squashfuse > /dev/null 2>&1; then
     squashfuse -o "offset=$OFFS" "$SELF" "$MINC_BASEDIR"
     if command -v fusermount3 > /dev/null 2>&1; then
-      TRAPCMD="fusermount3 -u \"$MINC_BASEDIR\"; $TRAPCMD"
+      TRAPCMD="(fusermount3 -u \"$MINC_BASEDIR\" 2>/dev/null || fusermount3 -uz \"$MINC_BASEDIR\" 2>/dev/null ||:); $TRAPCMD"
     else
-      TRAPCMD="fusermount -u \"$MINC_BASEDIR\"; $TRAPCMD"
+      TRAPCMD="(fusermount -u \"$MINC_BASEDIR\" 2>/dev/null || fusermount -uz \"$MINC_BASEDIR\" 2>/dev/null ||:); $TRAPCMD"
     fi
   elif command -v unsquashfs > /dev/null 2>&1; then
     tail -c +$((OFFS + 1)) "$SELF" > "$PLCDIR/rootfs.sfs"
@@ -947,9 +947,18 @@ else
 fi
 
 if [ -n "$MINC_BACKGROUND" ]; then
-  export MINC_BACKGROUND="$TRAPCMD"
+  # Run cleanup from an outer background wrapper *after* minc-exec exits:
+  # minc-exec is executed directly from $MINC_BASEDIR/opt/libexec/minc-exec,
+  # so unmounting $MINC_BASEDIR from inside minc-exec's own EXIT trap fails
+  # with EBUSY while the shell still holds the script file open.
+  _bg_trap=$TRAPCMD
   TRAPCMD=
-  setsid sh "$MINC_BASEDIR/opt/libexec/minc-exec" $POLECAT_CMD "$@" 1> "$PLCDIR/log" 2> "$PLCDIR/debug" < /dev/null &
+  (
+    trap '' HUP
+    export MINC_BACKGROUND=":;: 'Exit.';:"
+    setsid sh "$MINC_BASEDIR/opt/libexec/minc-exec" $POLECAT_CMD "$@" 1> "$PLCDIR/log" 2> "$PLCDIR/debug" < /dev/null ||:
+    eval "$_bg_trap"
+  ) >/dev/null 2>&1 </dev/null &
   echo "Run polecat container in background. Dir: $PLCDIR Log: $PLCDIR/log"
   exit 0
 fi
