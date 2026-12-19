@@ -28,6 +28,36 @@ case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin" ;; esac
 case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
 export PATH
 
+# remount_ro_bind: remount a mountpoint read-only while preserving existing
+# per-mount flags (nosuid, nodev, noexec, *atime, nosymfollow). In unprivileged
+# user namespaces, omitting locked mount flags causes remount(2) to fail with
+# EPERM, and passing both source and target avoids reading /etc/fstab.
+remount_ro_bind() { # target
+  _tgt=$1
+  _mopts=
+  if [ -r /proc/self/mountinfo ]; then
+    _mopts=$(awk -v t="$_tgt" '$5 == t { o = $6 } END { print o }' /proc/self/mountinfo 2>/dev/null ||:)
+  fi
+  _ro_opts=ro
+  _old_ifs=$IFS
+  IFS=,
+  for _o in $_mopts; do
+    case "$_o" in
+      nosuid|nodev|noexec|noatime|nodiratime|relatime|strictatime|nosymfollow)
+        _ro_opts="${_ro_opts},${_o}"
+        ;;
+    esac
+  done
+  IFS=$_old_ifs
+  if mount -n -o "remount,bind,${_ro_opts}" "$_tgt" "$_tgt" 2>/dev/null; then
+    return 0
+  fi
+  if mount -n -o "remount,bind,${_ro_opts}" "$_tgt" 2>/dev/null; then
+    return 0
+  fi
+  mount -n -o "remount,${_ro_opts}" "$_tgt" 2>/dev/null
+}
+
 # wash: unset all internal MINC_* environment variables before executing the
 # container workload so host configuration does not leak into the container.
 # Also clear DISPLAY/XAUTHORITY unless -X/--X11 was requested (without -X,
@@ -274,8 +304,9 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   if [ "${MINC_READONLY:-0}" -ne 0 ]; then
     :;: 'Remount container rootfs read-only after pivot_root cleanup';:
     # Prefer remount,ro,bind so only this mount entry becomes read-only without
-    # flipping MS_RDONLY on the underlying superblock (important in -D / --qemu).
-    mount -n -o remount,ro,bind / 2>/dev/null || mount -n -o remount,ro / 2>/dev/null ||:
+    # flipping MS_RDONLY on the underlying superblock (important in -D / --qemu),
+    # while preserving locked per-mount flags (nosuid/nodev/noatime) in userns.
+    remount_ro_bind / ||:
   fi
   cd "${WORKDIR:-/}"
 
@@ -370,7 +401,7 @@ else
     echo "Warning: pivot_root unavailable (${PIVOT_REASON:-unknown}); chroot isolation only." 1>&2
   fi
   if [ "${MINC_READONLY:-0}" -ne 0 ]; then
-    mount -n -o remount,ro,bind "$RD" 2>/dev/null ||:
+    remount_ro_bind "$RD" ||:
   fi
   :;: 'Wash out internal MINC_* environment variables';:
   wash "^MINC_"

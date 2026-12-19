@@ -52,13 +52,38 @@ bindmounts() { # dir(s)
   for d in "$@"; do bindmount "$d"; done
 }
 
+# Remount a mountpoint read-only while preserving locked per-mount flags
+# (nosuid, nodev, noexec, *atime, nosymfollow) required in user namespaces.
+remount_ro_bind() { # target
+  _tgt=$1
+  _mopts=
+  if [ -r /proc/self/mountinfo ]; then
+    _mopts=$(awk -v t="$_tgt" '$5 == t { o = $6 } END { print o }' /proc/self/mountinfo 2>/dev/null ||:)
+  fi
+  _ro_opts=ro
+  _old_ifs=$IFS
+  IFS=,
+  for _o in $_mopts; do
+    case "$_o" in
+      nosuid|nodev|noexec|noatime|nodiratime|relatime|strictatime|nosymfollow)
+        _ro_opts="${_ro_opts},${_o}"
+        ;;
+    esac
+  done
+  IFS=$_old_ifs
+  if mount -n -o "remount,bind,${_ro_opts}" "$_tgt" "$_tgt" 2>/dev/null; then
+    return 0
+  fi
+  mount -n -o "remount,bind,${_ro_opts}" "$_tgt" 2>/dev/null
+}
+
 # Bind-mount a path inside the container and immediately remount it read-only.
 # On Linux, bind mounts require a two-step mount(--bind) + mount(remount,ro,bind)
 # sequence to apply the MS_RDONLY flag independently of the source mount.
 bindmount_ro() { # path
   if [ -e "$RD$1" ]; then
     if mount --bind "$RD$1" "$RD$1" 2>/dev/null; then
-      mount -o remount,ro,bind "$RD$1" 2>/dev/null ||:
+      remount_ro_bind "$RD$1" ||:
     fi
   fi
 }
@@ -104,7 +129,7 @@ user_bindmount() {
       cont_p=${i#*:}
       bindmount2 "$host_p" "$cont_p"
       if [ "$_ro" -eq 1 ]; then
-        mount -o remount,ro,bind "$RD$cont_p"
+        remount_ro_bind "$RD$cont_p"
       fi
     done
   fi
