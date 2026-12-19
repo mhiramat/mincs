@@ -1,0 +1,476 @@
+# shellcheck shell=bash
+# bash completion for marten
+
+if ! declare -F _mincs_resolve_dir > /dev/null 2>&1; then
+  _mincs_resolve_dir() {
+    if [[ -n "${MINCS_DIR:-}" ]]; then
+      printf '%s\n' "$MINCS_DIR"
+      return 0
+    fi
+    local is_root=0
+    if (( EUID == 0 )) || [[ "${COMP_WORDS[0]:-}" == "sudo" ]]; then
+      is_root=1
+    fi
+    local dir
+    if (( is_root )); then
+      dir=/var/lib/mincs
+    else
+      dir="${XDG_DATA_HOME:-$HOME/.local/share}/mincs"
+    fi
+    local -a confs=(/etc/mincs.conf)
+    if (( ! is_root )); then
+      confs+=("${XDG_CONFIG_HOME:-$HOME/.config}/mincs.conf")
+    fi
+    local conf line val
+    for conf in "${confs[@]}"; do
+      [[ -r "$conf" ]] || continue
+      while IFS= read -r line; do
+        case "$line" in
+          MINCS_DIR=*)
+            val="${line#MINCS_DIR=}"
+            val="${val#\"}"
+            val="${val%\"}"
+            val="${val#\'}"
+            val="${val%\'}"
+            [[ -n "$val" ]] && dir="$val"
+            ;;
+        esac
+      done < "$conf"
+    done
+    printf '%s\n' "$dir"
+  }
+fi
+
+if ! declare -F _mincs_list_images > /dev/null 2>&1; then
+  _mincs_list_images() {
+    local cur="${1:-}"
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local img_dir="$mincs_dir/images"
+    [[ -d "$img_dir" ]] || return 0
+    local d id name
+    for d in "$img_dir"/*; do
+      [[ -d "$d" ]] || continue
+      id="${d##*/}"
+      if [[ -s "$d/name" ]]; then
+        IFS= read -r name < "$d/name" || name=""
+        [[ -n "$name" ]] && printf '%s\n' "$name"
+      else
+        printf '%s\n' "${id:0:12}"
+      fi
+      if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+        printf '%s\n' "${id:0:12}"
+      fi
+    done
+  }
+fi
+
+if ! declare -F _mincs_list_containers > /dev/null 2>&1; then
+  _mincs_list_containers() {
+    local filter="${1:-all}"
+    local cur="${2:-}"
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local cnt_dir="$mincs_dir/containers"
+    [[ -d "$cnt_dir" ]] || return 0
+    local -a all_out=() filtered_out=()
+    local d id name pid ck match
+    for d in "$cnt_dir"/*; do
+      [[ -d "$d" ]] || continue
+      id="${d##*/}"
+      name=""
+      if [[ -s "$d/utsname" ]]; then
+        IFS= read -r name < "$d/utsname" || name=""
+      fi
+      [[ -z "$name" ]] && name="${id:0:12}"
+      all_out+=("$name")
+      if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+        all_out+=("${id:0:12}")
+      fi
+      match=0
+      case "$filter" in
+        running)
+          if [[ -s "$d/pid" ]]; then
+            IFS= read -r pid < "$d/pid" || pid=""
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+              match=1
+            fi
+          fi
+          ;;
+        checkpointed)
+          for ck in "$d"/checkpoints/*/criu; do
+            if [[ -d "$ck" ]]; then
+              match=1
+              break
+            fi
+          done
+          ;;
+        *)
+          match=1
+          ;;
+      esac
+      if (( match )); then
+        filtered_out+=("$name")
+        if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+          filtered_out+=("${id:0:12}")
+        fi
+      fi
+    done
+    if [[ "$filter" != "all" ]] && (( ${#filtered_out[@]} > 0 )); then
+      printf '%s\n' "${filtered_out[@]}"
+    elif (( ${#all_out[@]} > 0 )); then
+      printf '%s\n' "${all_out[@]}"
+    fi
+  }
+fi
+
+if ! declare -F _mincs_list_checkpoints > /dev/null 2>&1; then
+  _mincs_list_checkpoints() {
+    local target="${1:-}"
+    [[ -n "$target" ]] || return 0
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local cnt_dir="$mincs_dir/containers"
+    [[ -d "$cnt_dir" ]] || return 0
+    local d cdir="" name id ck ckd
+    # Prefer exact utsname match first, then UUID prefix match.
+    for d in "$cnt_dir"/*; do
+      [[ -d "$d" ]] || continue
+      if [[ -s "$d/utsname" ]]; then
+        IFS= read -r name < "$d/utsname" || name=""
+        if [[ "$name" == "$target" ]]; then
+          cdir="$d"
+          break
+        fi
+      fi
+    done
+    if [[ -z "$cdir" ]]; then
+      for d in "$cnt_dir"/*; do
+        [[ -d "$d" ]] || continue
+        id="${d##*/}"
+        if [[ "$id" == "$target"* ]]; then
+          cdir="$d"
+          break
+        fi
+      done
+    fi
+    [[ -n "$cdir" && -d "$cdir/checkpoints" ]] || return 0
+    for ck in "$cdir"/checkpoints/*/criu; do
+      [[ -d "$ck" ]] || continue
+      ckd="${ck%/criu}"
+      printf '%s\n' "${ckd##*/}"
+    done
+  }
+fi
+
+if ! declare -F _mincs_ssh_hosts > /dev/null 2>&1; then
+  _mincs_ssh_hosts() {
+    local cur="${1:-}"
+    local user_prefix="" host_cur="$cur"
+    if [[ "$cur" == *@* ]]; then
+      user_prefix="${cur%%@*}@"
+      host_cur="${cur#*@}"
+    fi
+    local -a hosts=()
+    local line entry h
+    if [[ -r "$HOME/.ssh/config" ]]; then
+      while IFS= read -r line; do
+        case "$line" in
+          [Hh][Oo][Ss][Tt][[:space:]]*)
+            entry="${line#*[[:space:]]}"
+            for h in $entry; do
+              case "$h" in
+                *'*'*|*'?'*|'!'*) continue ;;
+                *) hosts+=("$h") ;;
+              esac
+            done
+            ;;
+        esac
+      done < "$HOME/.ssh/config"
+    fi
+    if [[ -r "$HOME/.ssh/known_hosts" ]]; then
+      while IFS= read -r line; do
+        [[ -z "$line" || "$line" == \#* || "$line" == \|1\|* ]] && continue
+        entry="${line%%[[:space:]]*}"
+        IFS=',' read -ra _kh_arr <<< "$entry"
+        for h in "${_kh_arr[@]}"; do
+          [[ "$h" == \[*\]* ]] && h="${h#\[}" && h="${h%%\]*}"
+          [[ -n "$h" ]] && hosts+=("$h")
+        done
+      done < "$HOME/.ssh/known_hosts"
+    fi
+    local -a matches=()
+    if (( ${#hosts[@]} > 0 )); then
+      while IFS= read -r h; do
+        [[ -n "$h" ]] && matches+=("${user_prefix}${h}")
+      done < <(compgen -W "${hosts[*]}" -- "$host_cur")
+    fi
+    COMPREPLY=("${matches[@]}")
+  }
+fi
+
+_marten() {
+  local cur prev words cword
+  if declare -F _init_completion > /dev/null 2>&1; then
+    _init_completion || return
+  else
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    words=("${COMP_WORDS[@]}")
+    cword=$COMP_CWORD
+  fi
+
+  local subcmds="lc list li images inspect rm rmi exec stop kill logs checkpoint restore migrate pull import commit rename renamei tag"
+
+  # Locate subcommand index, skipping leading --debug.
+  local cmd_idx=1
+  while (( cmd_idx < cword )); do
+    case "${words[cmd_idx]}" in
+      --debug)
+        cmd_idx=$((cmd_idx + 1))
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if (( cmd_idx >= cword )); then
+    if [[ "$cur" == -* ]]; then
+      mapfile -t COMPREPLY < <(compgen -W "--debug -h --help" -- "$cur")
+    else
+      mapfile -t COMPREPLY < <(compgen -W "$subcmds" -- "$cur")
+    fi
+    return 0
+  fi
+
+  local subcmd="${words[cmd_idx]}"
+  local pos=0 first_pos=""
+  local i=$((cmd_idx + 1))
+  local ckpt_list_or_rm=0
+
+  while (( i < cword )); do
+    local w="${words[i]}"
+    case "$subcmd" in
+      pull)
+        case "$w" in
+          --arch|--cross|--name)
+            i=$((i + 2))
+            continue
+            ;;
+        esac
+        ;;
+      checkpoint)
+        case "$w" in
+          --pre-dump-mode|--export)
+            i=$((i + 2))
+            continue
+            ;;
+          --list|--rm)
+            ckpt_list_or_rm=1
+            i=$((i + 1))
+            continue
+            ;;
+        esac
+        ;;
+      restore)
+        case "$w" in
+          --import|--name|-b|--bind|-p|--port|-n|--net|-r|--rootdir)
+            i=$((i + 2))
+            continue
+            ;;
+        esac
+        ;;
+      migrate)
+        case "$w" in
+          --iterations|--pre-dump-mode|--sync-tool|--name|-b|--bind|-p|--port|-n|--net|-r|--rootdir|--ssh-port|-i|--identity|--ssh-opt|--remote-marten|--remote-criu|--remote-mincs-dir)
+            i=$((i + 2))
+            continue
+            ;;
+        esac
+        ;;
+    esac
+    if [[ "$w" != -* ]]; then
+      (( pos == 0 )) && first_pos="$w"
+      pos=$((pos + 1))
+    fi
+    i=$((i + 1))
+  done
+
+  case "$subcmd" in
+    lc|list)
+      mapfile -t COMPREPLY < <(compgen -W "-l --long -v --wide -h --help" -- "$cur")
+      ;;
+    li|images)
+      mapfile -t COMPREPLY < <(compgen -W "-l --long -h --help" -- "$cur")
+      ;;
+    inspect)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--json -h --help" -- "$cur")
+      elif [[ "$cur" == */* ]]; then
+        compopt -o filenames 2>/dev/null || true
+        mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+      else
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers all "$cur")" -- "$cur")
+      fi
+      ;;
+    rm|commit|rename)
+      if (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers all "$cur")" -- "$cur")
+      fi
+      ;;
+    rmi)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-f --force" -- "$cur")
+      elif (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_images "$cur")" -- "$cur")
+      fi
+      ;;
+    renamei|tag)
+      if (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_images "$cur")" -- "$cur")
+      fi
+      ;;
+    exec)
+      if (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers running "$cur")" -- "$cur")
+      else
+        mapfile -t COMPREPLY < <(compgen -c -f -- "$cur")
+      fi
+      ;;
+    stop)
+      if (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers running "$cur")" -- "$cur")
+      fi
+      ;;
+    kill)
+      if (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers running "$cur")" -- "$cur")
+      elif (( pos == 1 )); then
+        mapfile -t COMPREPLY < <(compgen -W "KILL TERM INT HUP USR1 USR2 QUIT STOP CONT" -- "$cur")
+      fi
+      ;;
+    logs)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-f --follow --debug" -- "$cur")
+      elif (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers all "$cur")" -- "$cur")
+      fi
+      ;;
+    import)
+      if (( pos == 0 )); then
+        compopt -o filenames 2>/dev/null || true
+        mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+      fi
+      ;;
+    pull)
+      case "$prev" in
+        --arch|--cross)
+          mapfile -t COMPREPLY < <(compgen -W "amd64 arm64 arm 386 ppc64le riscv64 s390x loongarch64 x86_64 aarch64" -- "$cur")
+          return 0
+          ;;
+        --name)
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--arch --cross --name" -- "$cur")
+      fi
+      ;;
+    checkpoint)
+      case "$prev" in
+        --pre-dump-mode)
+          mapfile -t COMPREPLY < <(compgen -W "splice read" -- "$cur")
+          return 0
+          ;;
+        --export)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -W "-" -f -- "$cur")
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "-l --leave-running --pre-dump --pre-dump-mode --tcp-established --export --standalone --list --rm -h --help" -- "$cur")
+      elif (( pos == 0 )); then
+        local cfilter="running"
+        (( ckpt_list_or_rm )) && cfilter="all"
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers "$cfilter" "$cur")" -- "$cur")
+      elif (( pos == 1 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_checkpoints "$first_pos" "$cur")" -- "$cur")
+      fi
+      ;;
+    restore)
+      case "$prev" in
+        --import)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -W "-" -f -- "$cur")
+          return 0
+          ;;
+        -b|--bind)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+          return 0
+          ;;
+        -r|--rootdir)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+          return 0
+          ;;
+        -n|--net)
+          mapfile -t COMPREPLY < <(compgen -W "dens raw" -- "$cur")
+          return 0
+          ;;
+        --name|-p|--port)
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--import --no-start --name -b --bind -p --port -n --net -r --rootdir --tcp-established --tcp-close -h --help" -- "$cur")
+      elif (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers checkpointed "$cur")" -- "$cur")
+      elif (( pos == 1 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_checkpoints "$first_pos" "$cur")" -- "$cur")
+      fi
+      ;;
+    migrate)
+      case "$prev" in
+        --pre-dump-mode)
+          mapfile -t COMPREPLY < <(compgen -W "splice read" -- "$cur")
+          return 0
+          ;;
+        --sync-tool)
+          mapfile -t COMPREPLY < <(compgen -W "auto rsync tar" -- "$cur")
+          return 0
+          ;;
+        -b|--bind|-i|--identity|--remote-marten|--remote-criu)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+          return 0
+          ;;
+        -r|--rootdir|--remote-mincs-dir)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+          return 0
+          ;;
+        -n|--net)
+          mapfile -t COMPREPLY < <(compgen -W "dens raw" -- "$cur")
+          return 0
+          ;;
+        --iterations|--name|-p|--port|--ssh-port|--ssh-opt)
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--live --cold --iterations --pre-dump-mode --sync-tool --no-sync-image --check --rollback --remove-source --name -b --bind -p --port -n --net -r --rootdir --tcp-established --tcp-close --ssh-port -i --identity --ssh-opt --remote-sudo --remote-marten --remote-criu --remote-mincs-dir -h --help" -- "$cur")
+      elif (( pos == 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_containers running "$cur")" -- "$cur")
+      elif (( pos == 1 )); then
+        _mincs_ssh_hosts "$cur"
+      elif (( pos == 2 )); then
+        mapfile -t COMPREPLY < <(compgen -W "$(_mincs_list_checkpoints "$first_pos" "$cur")" -- "$cur")
+      fi
+      ;;
+  esac
+}
+
+complete -F _marten marten

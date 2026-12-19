@@ -1,0 +1,151 @@
+# shellcheck shell=bash
+# bash completion for polecat
+
+if ! declare -F _mincs_resolve_dir > /dev/null 2>&1; then
+  _mincs_resolve_dir() {
+    if [[ -n "${MINCS_DIR:-}" ]]; then
+      printf '%s\n' "$MINCS_DIR"
+      return 0
+    fi
+    local is_root=0
+    if (( EUID == 0 )) || [[ "${COMP_WORDS[0]:-}" == "sudo" ]]; then
+      is_root=1
+    fi
+    local dir
+    if (( is_root )); then
+      dir=/var/lib/mincs
+    else
+      dir="${XDG_DATA_HOME:-$HOME/.local/share}/mincs"
+    fi
+    local -a confs=(/etc/mincs.conf)
+    if (( ! is_root )); then
+      confs+=("${XDG_CONFIG_HOME:-$HOME/.config}/mincs.conf")
+    fi
+    local conf line val
+    for conf in "${confs[@]}"; do
+      [[ -r "$conf" ]] || continue
+      while IFS= read -r line; do
+        case "$line" in
+          MINCS_DIR=*)
+            val="${line#MINCS_DIR=}"
+            val="${val#\"}"
+            val="${val%\"}"
+            val="${val#\'}"
+            val="${val%\'}"
+            [[ -n "$val" ]] && dir="$val"
+            ;;
+        esac
+      done < "$conf"
+    done
+    printf '%s\n' "$dir"
+  }
+fi
+
+if ! declare -F _mincs_list_images > /dev/null 2>&1; then
+  _mincs_list_images() {
+    local cur="${1:-}"
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local img_dir="$mincs_dir/images"
+    [[ -d "$img_dir" ]] || return 0
+    local d id name
+    for d in "$img_dir"/*; do
+      [[ -d "$d" ]] || continue
+      id="${d##*/}"
+      if [[ -s "$d/name" ]]; then
+        IFS= read -r name < "$d/name" || name=""
+        [[ -n "$name" ]] && printf '%s\n' "$name"
+      else
+        printf '%s\n' "${id:0:12}"
+      fi
+      if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+        printf '%s\n' "${id:0:12}"
+      fi
+    done
+  }
+fi
+
+_polecat() {
+  local cur prev words cword
+  if declare -F _init_completion > /dev/null 2>&1; then
+    _init_completion || return
+  else
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    words=("${COMP_WORDS[@]}")
+    cword=$COMP_CWORD
+  fi
+
+  local opts="-h --help -o --output -s --script -f --format -t --tempdir --arch --cross --comp --exclude -e --env --keep-env --ignore-state --debug"
+  local arches="x86_64 amd64 i386 arm armhf armel arm64 aarch64 ppc64le riscv64 loongarch64 s390x"
+
+  case "$prev" in
+    -o|--output|-s|--script)
+      compopt -o filenames 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+      return 0
+      ;;
+    -f|--format)
+      mapfile -t COMPREPLY < <(compgen -W "sh squashfs sfs tgz" -- "$cur")
+      return 0
+      ;;
+    -t|--tempdir)
+      compopt -o filenames 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+      return 0
+      ;;
+    --arch|--cross)
+      mapfile -t COMPREPLY < <(compgen -W "$arches" -- "$cur")
+      return 0
+      ;;
+    --comp)
+      mapfile -t COMPREPLY < <(compgen -W "auto zstd gzip lz4 lzo xz lzma none" -- "$cur")
+      return 0
+      ;;
+    -e|--env)
+      compopt -o nospace 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -e -S '=' -- "$cur")
+      return 0
+      ;;
+    --exclude)
+      return 0
+      ;;
+  esac
+
+  local pos=0 i=1
+  while (( i < cword )); do
+    case "${words[i]}" in
+      -o|--output|-s|--script|-f|--format|-t|--tempdir|--arch|--cross|--comp|--exclude|-e|--env)
+        i=$((i + 2))
+        continue
+        ;;
+      -*)
+        ;;
+      *)
+        pos=$((pos + 1))
+        ;;
+    esac
+    i=$((i + 1))
+  done
+
+  if (( pos == 0 )) && [[ "$cur" == -* ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+  elif (( pos == 0 )); then
+    local -a cands=()
+    local item
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && cands+=("$item")
+    done < <(_mincs_list_images "$cur")
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && cands+=("$item")
+    done < <(compgen -d -- "$cur")
+    compopt -o filenames 2>/dev/null || true
+    if (( ${#cands[@]} > 0 )); then
+      mapfile -t COMPREPLY < <(compgen -W "${cands[*]}" -- "$cur")
+    fi
+  else
+    mapfile -t COMPREPLY < <(compgen -c -f -- "$cur")
+  fi
+}
+
+complete -F _polecat polecat

@@ -1,0 +1,267 @@
+# shellcheck shell=bash
+# bash completion for minc
+
+if ! declare -F _mincs_resolve_dir > /dev/null 2>&1; then
+  _mincs_resolve_dir() {
+    if [[ -n "${MINCS_DIR:-}" ]]; then
+      printf '%s\n' "$MINCS_DIR"
+      return 0
+    fi
+    local is_root=0
+    if (( EUID == 0 )) || [[ "${COMP_WORDS[0]:-}" == "sudo" ]]; then
+      is_root=1
+    fi
+    local dir
+    if (( is_root )); then
+      dir=/var/lib/mincs
+    else
+      dir="${XDG_DATA_HOME:-$HOME/.local/share}/mincs"
+    fi
+    local -a confs=(/etc/mincs.conf)
+    if (( ! is_root )); then
+      confs+=("${XDG_CONFIG_HOME:-$HOME/.config}/mincs.conf")
+    fi
+    local conf line val
+    for conf in "${confs[@]}"; do
+      [[ -r "$conf" ]] || continue
+      while IFS= read -r line; do
+        case "$line" in
+          MINCS_DIR=*)
+            val="${line#MINCS_DIR=}"
+            val="${val#\"}"
+            val="${val%\"}"
+            val="${val#\'}"
+            val="${val%\'}"
+            [[ -n "$val" ]] && dir="$val"
+            ;;
+        esac
+      done < "$conf"
+    done
+    printf '%s\n' "$dir"
+  }
+fi
+
+if ! declare -F _mincs_list_images > /dev/null 2>&1; then
+  _mincs_list_images() {
+    local cur="${1:-}"
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local img_dir="$mincs_dir/images"
+    [[ -d "$img_dir" ]] || return 0
+    local d id name
+    for d in "$img_dir"/*; do
+      [[ -d "$d" ]] || continue
+      id="${d##*/}"
+      if [[ -s "$d/name" ]]; then
+        IFS= read -r name < "$d/name" || name=""
+        [[ -n "$name" ]] && printf '%s\n' "$name"
+      else
+        printf '%s\n' "${id:0:12}"
+      fi
+      if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+        printf '%s\n' "${id:0:12}"
+      fi
+    done
+  }
+fi
+
+if ! declare -F _mincs_list_containers > /dev/null 2>&1; then
+  _mincs_list_containers() {
+    local filter="${1:-all}"
+    local cur="${2:-}"
+    local mincs_dir
+    mincs_dir="$(_mincs_resolve_dir)"
+    local cnt_dir="$mincs_dir/containers"
+    [[ -d "$cnt_dir" ]] || return 0
+    local -a all_out=() filtered_out=()
+    local d id name pid ck match
+    for d in "$cnt_dir"/*; do
+      [[ -d "$d" ]] || continue
+      id="${d##*/}"
+      name=""
+      if [[ -s "$d/utsname" ]]; then
+        IFS= read -r name < "$d/utsname" || name=""
+      fi
+      [[ -z "$name" ]] && name="${id:0:12}"
+      all_out+=("$name")
+      if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+        all_out+=("${id:0:12}")
+      fi
+      match=0
+      case "$filter" in
+        running)
+          if [[ -s "$d/pid" ]]; then
+            IFS= read -r pid < "$d/pid" || pid=""
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+              match=1
+            fi
+          fi
+          ;;
+        checkpointed)
+          for ck in "$d"/checkpoints/*/criu; do
+            if [[ -d "$ck" ]]; then
+              match=1
+              break
+            fi
+          done
+          ;;
+        *)
+          match=1
+          ;;
+      esac
+      if (( match )); then
+        filtered_out+=("$name")
+        if [[ -n "$cur" && "$id" == "$cur"* ]]; then
+          filtered_out+=("${id:0:12}")
+        fi
+      fi
+    done
+    if [[ "$filter" != "all" ]] && (( ${#filtered_out[@]} > 0 )); then
+      printf '%s\n' "${filtered_out[@]}"
+    elif (( ${#all_out[@]} > 0 )); then
+      printf '%s\n' "${all_out[@]}"
+    fi
+  }
+fi
+
+_minc() {
+  local cur prev words cword
+  if declare -F _init_completion > /dev/null 2>&1; then
+    _init_completion || return
+  else
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    words=("${COMP_WORDS[@]}")
+    cword=$COMP_CWORD
+  fi
+
+  local opts="-h --help -k --keep -t --tempdir -D --direct -r --rootdir -X --X11 -n --net -c --cpu -b --bind -e --env -w --workdir --readonly --no-new-privs -p --port --dns -B --background --name --user --usedev --debugfs --nocaps --pivot --mem-limit --mem-swap --mem-kmem --cpu-shares --cpu-quota --pid-max --cross --arch --nopriv --qemu --um --ftrace --debug"
+  local arches="x86_64 amd64 i386 arm armhf armel arm64 aarch64 ppc64le riscv64 loongarch64 s390x"
+  local caps="sys_admin net_raw net_admin sys_ptrace sys_module sys_boot sys_time sys_rawio mknod dac_override setuid setgid chown audit_write kill"
+
+  # Detect whether the container <command> positional argument has already been passed.
+  local i=1 next
+  while (( i < cword )); do
+    case "${words[i]}" in
+      -t|--tempdir|-r|--rootdir|-c|--cpu|-b|--bind|-e|--env|-w|--workdir|-p|--port|--dns|--name|--user|--nocaps|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max|--cross|--arch|--nopriv|--ftrace)
+        i=$((i + 2))
+        continue
+        ;;
+      -n|--net)
+        next="${words[i+1]:-}"
+        case "$next" in
+          raw*|dens|pasta|slirp4netns)
+            i=$((i + 2))
+            continue
+            ;;
+        esac
+        ;;
+      -*)
+        ;;
+      *)
+        compopt -o filenames 2>/dev/null || true
+        mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+        return 0
+        ;;
+    esac
+    i=$((i + 1))
+  done
+
+  case "$prev" in
+    -t|--tempdir)
+      local -a cands=()
+      local item
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && cands+=("$item")
+      done < <(_mincs_list_containers all "$cur")
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && cands+=("$item")
+      done < <(compgen -d -- "$cur")
+      compopt -o filenames 2>/dev/null || true
+      if (( ${#cands[@]} > 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "${cands[*]}" -- "$cur")
+      fi
+      return 0
+      ;;
+    -r|--rootdir|--nopriv)
+      local -a cands=()
+      local item
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && cands+=("$item")
+      done < <(_mincs_list_images "$cur")
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && cands+=("$item")
+      done < <(compgen -d -- "$cur")
+      compopt -o filenames 2>/dev/null || true
+      if (( ${#cands[@]} > 0 )); then
+        mapfile -t COMPREPLY < <(compgen -W "${cands[*]}" -- "$cur")
+      fi
+      return 0
+      ;;
+    -b|--bind|--ftrace)
+      compopt -o filenames 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+      return 0
+      ;;
+    -w|--workdir)
+      compopt -o filenames 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+      return 0
+      ;;
+    -n|--net)
+      if [[ "$cur" == raw,* ]]; then
+        local ifprefix="${cur#raw,}"
+        local -a ifaces=()
+        local p
+        for p in /sys/class/net/*; do
+          [[ -e "$p" ]] && ifaces+=("raw,${p##*/}")
+        done
+        if [[ -z "$ifprefix" ]] || (( ${#ifaces[@]} > 0 )); then
+          mapfile -t COMPREPLY < <(compgen -W "${ifaces[*]}" -- "$cur")
+        fi
+        return 0
+      elif [[ "$cur" != -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "dens raw pasta slirp4netns" -- "$cur")
+        return 0
+      fi
+      ;;
+    --cross|--arch)
+      mapfile -t COMPREPLY < <(compgen -W "$arches" -- "$cur")
+      return 0
+      ;;
+    --nocaps)
+      local prefix="" part="$cur"
+      if [[ "$cur" == *,* ]]; then
+        prefix="${cur%,*},"
+        part="${cur##*,}"
+      fi
+      local -a matches=()
+      local c
+      while IFS= read -r c; do
+        [[ -n "$c" ]] && matches+=("${prefix}${c}")
+      done < <(compgen -W "$caps" -- "$part")
+      COMPREPLY=("${matches[@]}")
+      return 0
+      ;;
+    --user)
+      mapfile -t COMPREPLY < <(compgen -W "0" -u -- "$cur")
+      return 0
+      ;;
+    -e|--env)
+      compopt -o nospace 2>/dev/null || true
+      mapfile -t COMPREPLY < <(compgen -e -S '=' -- "$cur")
+      return 0
+      ;;
+    -c|--cpu|-p|--port|--dns|--name|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max)
+      return 0
+      ;;
+  esac
+
+  if [[ "$cur" == -* ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+  else
+    mapfile -t COMPREPLY < <(compgen -c -f -- "$cur")
+  fi
+}
+
+complete -F _minc minc

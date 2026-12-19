@@ -1,0 +1,87 @@
+# shellcheck shell=bash
+# bash completion for ermine-breeder
+
+_ermine_breeder() {
+  local cur prev words cword
+  if declare -F _init_completion > /dev/null 2>&1; then
+    _init_completion || return
+  else
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    words=("${COMP_WORDS[@]}")
+    cword=$COMP_CWORD
+  fi
+
+  local subcmds="build clean distclean selfbuild testrun help"
+  local build_opts="--arch --repack --rebuild --rebuild-kernel -c --config --debug -h --help"
+  local arches_all="x86_64 i386 arm arm64 powerpc riscv loongarch s390 um all"
+  local arches="x86_64 i386 arm arm64 powerpc riscv loongarch s390 um"
+
+  if (( cword == 1 )); then
+    if [[ "$cur" == -* ]]; then
+      mapfile -t COMPREPLY < <(compgen -W "$build_opts" -- "$cur")
+    else
+      mapfile -t COMPREPLY < <(compgen -W "$subcmds" -- "$cur")
+    fi
+    return 0
+  fi
+
+  local subcmd="${words[1]}"
+  case "$subcmd" in
+    testrun)
+      case "$prev" in
+        --arch)
+          mapfile -t COMPREPLY < <(compgen -W "$arches" -- "$cur")
+          return 0
+          ;;
+        --work)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+          return 0
+          ;;
+        --cmdline)
+          return 0
+          ;;
+      esac
+      mapfile -t COMPREPLY < <(compgen -W "--arch --work --net --cmdline --debug" -- "$cur")
+      ;;
+    selfbuild)
+      case "$prev" in
+        --arch)
+          mapfile -t COMPREPLY < <(compgen -W "$arches_all" -- "$cur")
+          return 0
+          ;;
+        -c|--config)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$build_opts" -- "$cur")
+      elif (( cword == 2 )); then
+        compopt -o filenames 2>/dev/null || true
+        mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+      fi
+      ;;
+    clean|distclean|help)
+      return 0
+      ;;
+    build|-*)
+      case "$prev" in
+        --arch)
+          mapfile -t COMPREPLY < <(compgen -W "$arches_all" -- "$cur")
+          return 0
+          ;;
+        -c|--config)
+          compopt -o filenames 2>/dev/null || true
+          mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+          return 0
+          ;;
+      esac
+      mapfile -t COMPREPLY < <(compgen -W "$build_opts" -- "$cur")
+      ;;
+  esac
+}
+
+complete -F _ermine_breeder ermine-breeder

@@ -9,6 +9,7 @@ set -eu
 TOPDIR=$(cd "$(dirname "$0")" && pwd)
 BINS="minc marten polecat"
 LIBS="libexec/*"
+COMPLETIONS="minc marten polecat ermine-breeder"
 SKILLS_SRC_DIR="$TOPDIR/.agents/skills"
 SKILLS="minc-sandbox minc-polecat minc-service minc-cross-arch"
 
@@ -26,6 +27,7 @@ Usage: $0 [options]
                       (into \${GEMINI_CONFIG_DIR:-\$HOME/.gemini/config}/skills/)
   --install-skill     Alias of --skill
   --minimum           Install only core minc runtime scripts
+  --no-completion     Skip installing bash-completion scripts
   --ermine            Build and install ermine micro-VM images
   -u, --uninstall     Uninstall MINCS (and skill if --skill is also given)
   --stop-mincbr       Stop and remove the host mincbr0 bridge and NAT rules
@@ -34,6 +36,7 @@ Usage: $0 [options]
 Environment overrides:
   PREFIX              Override installation prefix (default: \$HOME/.local)
   LIBEXEC             Override libexec directory (default: \$PREFIX/libexec)
+  COMPLETION_DIR      Override bash-completion dir (default: \$PREFIX/share/bash-completion/completions)
   GEMINI_CONFIG_DIR   Override Antigravity config dir (default: \$HOME/.gemini/config)
 EOF
 }
@@ -67,6 +70,10 @@ while [ $# -ne 0 ]; do
     --minimum)
       BINS=minc
       LIBS="libexec/minc-exec libexec/minc-core libexec/minc-coat libexec/minc-leash libexec/minc-cage"
+      COMPLETIONS=""
+      ;;
+    --no-completion)
+      COMPLETIONS=""
       ;;
     -h|--help)
       usage
@@ -98,6 +105,7 @@ if [ -z "${LIBEXEC:-}" ]; then
   LIBEXEC="$PREFIX/libexec"
 fi
 BIN="$PREFIX/bin"
+COMPLETION_DIR="${COMPLETION_DIR:-${PREFIX%/}/share/bash-completion/completions}"
 SKILLS_DST_DIR="${GEMINI_CONFIG_DIR:-${HOME}/.gemini/config}/skills"
 
 if [ -n "$UNINSTALL" ] && [ "$(id -u)" -eq 0 ]; then
@@ -140,6 +148,17 @@ for i in $LIBS; do
     uninstall "$i" "$PREFIX/$i"
   else
     modify_install "$i" "$PREFIX/$i"
+  fi
+done
+
+for _comp in $COMPLETIONS; do
+  if [ -n "$UNINSTALL" ]; then
+    uninstall "completion $_comp" "$COMPLETION_DIR/$_comp"
+  elif [ -f "completions/$_comp" ]; then
+    echo "Install completions/$_comp into $COMPLETION_DIR/$_comp"
+    mkdir -p "$COMPLETION_DIR"
+    cp "completions/$_comp" "$COMPLETION_DIR/$_comp"
+    chmod 644 "$COMPLETION_DIR/$_comp"
   fi
 done
 
