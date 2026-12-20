@@ -253,10 +253,20 @@ configure_kernel() { # outdir
   fi
 
   if [ "$ARCH" = um ]; then
-    # config user mode linux configs
-    kconfigs_y HOSTFS UML_NET UML_NET_TUNTAP PTY_CHAN NULL_CHAN TTY_CHAN \
+    # config user mode linux configs (modern Linux 6.x/7.x):
+    # - HOSTFS: host directory sharing for container rootfs
+    # - UML_NET_VECTOR: modern vector I/O network driver (replaces removed UML_NET)
+    # - VIRTIO_UML / VIRTIO_NET: vhost-user virtio device support
+    # - UML_RANDOM: host entropy passthrough (/dev/hwrng)
+    # - NULL_CHAN/PTY_CHAN/TTY_CHAN/SSL: console channels (disable xterm)
+    # Note: Keep CONFIG_SMP disabled by default (matches upstream UML defconfig;
+    # UML SMP requires seccomp mode and triggers scheduling/RCU panics in ptrace).
+    kconfigs_y HOSTFS UML_NET_VECTOR VIRTIO_UML VIRTIO_NET UML_RANDOM \
+      SSL PTY_CHAN NULL_CHAN TTY_CHAN \
       BINFMT_MISC BLOCK BLK_DEV BLK_DEV_INITRD
-    kconfigs_n BLK_DEV_UBD
+    kconfigs_n BLK_DEV_UBD XTERM_CHAN
+    kconfig_string CON_CHAN "null"
+    kconfig_string SSL_CHAN "null"
   else
     # config kvm/virtio configs (including both virtiofs and 9p host sharing)
     kconfigs_y VIRTUALIZATION HYPERVISOR_GUEST PARAVIRT KVM_GUEST \
@@ -489,8 +499,8 @@ mount -t devpts devpts /dev/pts 2> /dev/null ||:
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
-mount -t debugfs debugfs /sys/kernel/debug ||:
-mount -t tracefs tracefs /sys/kernel/tracing ||:
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null ||:
+mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null ||:
 
 # Prefer unified Cgroup v2; fall back to Cgroup v1 controllers on older kernels
 if ! mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
@@ -542,7 +552,7 @@ mount_host() {
   _fs=$(get_cmdline_param minc.fs ||:)
   case "$_fs" in
     hostfs)
-      mount -t hostfs -o sync,/ minc /mnt
+      mount -t hostfs -o sync minc /mnt
       return $?
       ;;
     virtiofs)
@@ -555,7 +565,7 @@ mount_host() {
       ;;
   esac
   if grep -q hostfs /proc/filesystems; then
-    mount -t hostfs -o sync,/ minc /mnt
+    mount -t hostfs -o sync minc /mnt
   elif grep -q virtiofs /proc/filesystems && has_virtiofs_dev && mount -t virtiofs minc /mnt 2>/dev/null; then
     return 0
   else
@@ -567,6 +577,10 @@ mount_host() {
 run_minc() {
   if mount_host; then
     if [ -f /mnt/run.sh ]; then
+      # Ignore SIGHUP so an immediate EOF/POLLHUP on host stdin (e.g. a closed
+      # pipe or heredoc attached to UML's con1=fd:0,fd:1) cannot kill run.sh or
+      # prevent writing /mnt/exitcode and invoking poweroff -f.
+      trap '' HUP
       sh /mnt/run.sh
       _rc=$?
       echo "$_rc" > /mnt/exitcode 2>/dev/null ||:
@@ -579,7 +593,11 @@ run_minc() {
   fi
 }
 
-mount | grep -q " /mnt " || run_minc
+if mount | grep -q " /mnt "; then
+  [ -f /mnt/run.sh ] && exec poweroff -f
+else
+  run_minc
+fi
 
 # Interactive Ermine fallback console (e.g. ermine-breeder testrun):
 # only query terminal size and enable linewrap when running interactively so
@@ -674,10 +692,13 @@ enable_network() {
   export MINC_NETNSIF="tap-$$"
   TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
   setmincip "$MINC_NETNSIF"
-  MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::eth0::8.8.8.8:"
+  _netif=eth0
+  [ "${ARCH:-}" = "um" ] && _netif=vec0
+  MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::${_netif}::8.8.8.8:"
 }
 
 test_run() {
+  _enable_net=0
   while [ $# -ge 1 ]; do
     case $1 in
       --debug)
@@ -695,7 +716,7 @@ test_run() {
         shift 2
         ;;
       --net)
-        enable_network
+        _enable_net=1
         shift 1
         ;;
       --cmdline)
@@ -709,11 +730,14 @@ test_run() {
   done
 
   prepare_arch "${ARCH:-}" # to get QEMU_TTY
+  [ "$_enable_net" -eq 1 ] && enable_network
 
+  _console_opt="console=${QEMU_TTY}"
+  [ "$ARCH" = "um" ] && _console_opt=""
   # shellcheck disable=SC2034
   QEMU_OPT="$*"	# minc_moult calls prepare_arch to setup QEMU_OPT again.
   (minc_moult "$ARCH" "$WORKDIR" \
-	  "ro console=${QEMU_TTY} ${MINC_KERNEL_OPT:-} ${OPT_CMDLINE:-}")
+	  "ro ${_console_opt} ${MINC_KERNEL_OPT:-} ${OPT_CMDLINE:-}")
   setterm --linewrap on
 }
 
@@ -940,6 +964,15 @@ resolve_cross_compile() { # target_arch host_arch
 # Verify that the required compiler (clang for LLVM=1, or ${CROSS_COMPILE}gcc)
 # is available before starting a lengthy download/build.
 check_toolchain() {
+  if [ "$ARCH" = "um" ]; then
+    case "$HOSTARCH" in
+      x86_64|i[3456]86) ;;
+      *)
+        echo "Error: User-Mode Linux (ARCH=um) is only supported on x86/x86_64 hosts (current host: $HOSTARCH)." 1>&2
+        exit 1
+        ;;
+    esac
+  fi
   if [ -n "${LLVM_OPT:-}" ]; then
     if ! command -v clang > /dev/null 2>&1; then
       echo "Error: clang is required when LLVM_OPT is set (e.g. apt install clang lld llvm)." 1>&2
