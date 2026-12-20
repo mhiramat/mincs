@@ -33,6 +33,7 @@ test "$QEMU_ARCH" = "s390x"
 
 prepare_arch uml
 test "$ARCH" = "um"
+test "$QEMU_TTY" = "tty1"
 
 # Verify VM memory sizing helper
 [ "$(resolve_vm_mem "")" = "2G" ]

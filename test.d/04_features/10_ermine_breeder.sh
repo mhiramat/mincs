@@ -80,3 +80,10 @@ grep -q 'CHPST' ermine-breeder
 grep -q 'get_cmdline_param minc.fs' ermine-breeder
 grep -q 'has_virtiofs_dev' ermine-breeder
 grep -q 'exec poweroff -f' ermine-breeder
+
+# 7. Verify modern UML kconfig (vector net, virtio_uml, random, no obsolete UML_NET_TUNTAP)
+grep -q 'UML_NET_VECTOR' ermine-breeder
+grep -q 'VIRTIO_UML' ermine-breeder
+grep -q 'UML_RANDOM' ermine-breeder
+grep -q 'XTERM_CHAN' ermine-breeder
+! grep -q 'UML_NET_TUNTAP' ermine-breeder
