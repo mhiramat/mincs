@@ -199,12 +199,34 @@ EOF
   fi
 
   :;: 'Prepare run.sh for qemu/um internal container';:
+  # Check stdout TTY status BEFORE redirecting into run.sh (inside a redirected
+  # block, [ -t 1 ] would test the file fd and always evaluate to false).
+  _vm_is_tty=0
+  _vm_rows=24
+  _vm_cols=80
+  if [ -t 1 ]; then
+    _vm_is_tty=1
+    _stty_sz=$(stty size 2>/dev/null ||:)
+    case "$_stty_sz" in
+      *[!0-9\ ]*|"")
+        _vm_rows=$(tput lines 2>/dev/null || echo 24)
+        _vm_cols=$(tput cols 2>/dev/null || echo 80)
+        ;;
+      *)
+        _vm_rows=${_stty_sz%% *}
+        _vm_cols=${_stty_sz##* }
+        [ "$_vm_rows" -gt 0 ] 2>/dev/null || _vm_rows=24
+        [ "$_vm_cols" -gt 0 ] 2>/dev/null || _vm_cols=80
+        ;;
+    esac
+  fi
   {
     echo "#!/bin/sh"
-    if [ -t 1 ]; then
-      ROWS=$(tput lines 2>/dev/null || echo 24)
-      COLS=$(tput cols 2>/dev/null || echo 80)
-      echo "stty rows $ROWS cols $COLS 2>/dev/null ||:"
+    if [ "$_vm_is_tty" -eq 1 ]; then
+      # Explicitly enable onlcr (UML puts host fd:1 in raw mode via cfmakeraw,
+      # so the guest TTY must emit CR+LF) and apply the host terminal size.
+      echo "stty onlcr rows $_vm_rows cols $_vm_cols 2>/dev/null ||:"
+      echo "export MINC_ERMINE_TTY=1"
     else
       # Suppress serial TTY LF->CRLF translation so piped/captured stdout
       # does not gain trailing CR characters.
@@ -308,6 +330,9 @@ user_bindmount
 if [ -n "${MINC_BACKGROUND:-}" ] && command -v setsid > /dev/null 2>&1; then
   :;: 'Make container PID 1 a session leader in background mode (for CRIU)';:
   exec setsid "$MINCLEASH" "$RD" "$@"
+elif [ -n "${MINC_ERMINE_TTY:-}" ] && [ -t 0 ] && command -v setsid > /dev/null 2>&1; then
+  :;: 'Claim controlling TTY in new PID namespace for interactive Ermine shells';:
+  exec setsid -c "$MINCLEASH" "$RD" "$@"
 fi
 :;: 'Exec leash (pivot_root/setpriv) to run command in new rootfs';:
 exec "$MINCLEASH" "$RD" "$@"
