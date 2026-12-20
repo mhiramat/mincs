@@ -113,7 +113,9 @@ if [ -n "${MINC_QEMU:-}" ]; then
     export MINC_NETNSIF
     TRAPCMD="delmincip $MINC_NETNSIF; $TRAPCMD"
     setmincip "$MINC_NETNSIF"
-    export MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::eth0::8.8.8.8:"
+    _vm_netif=eth0
+    [ "${MINC_ARCH:-}" = "um" ] && _vm_netif=vec0
+    export MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::${_vm_netif}::8.8.8.8:"
     echo "$MINC_IP" > "$MINC_TMPDIR/ipv4"
     :;: 'We do NOT use NETNS for QEMU mode';:
     MINC_NETNS=
@@ -398,6 +400,15 @@ if [ -n "$ROOTLESS_NET" ]; then
 fi
 if [ "$ROOTLESS_NET" = "pasta" ]; then
   _pports=$(build_pasta_port_opts "${MINC_PORT_MAP:-}")
+  if [ -n "${MINC_QEMU:-}" ] && [ "${MINC_ARCH:-}" = "um" ]; then
+    # For rootless UML, attach pasta as an unconfigured L2 TAP (umlnet0) with
+    # a fixed guest subnet (10.0.2.100/24 via 10.0.2.2) so minc-moult can
+    # bridge it to a veth pair for UML's vec0:transport=raw with zero DHCP lag.
+    export MINC_UML_NET=pasta
+    _pasta_mode="-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2"
+  else
+    _pasta_mode="--config-net"
+  fi
   # Attach pasta to the container PID once minc-core writes $MINC_TMPDIR/pid
   (
     _tries=0
@@ -408,11 +419,17 @@ if [ "$ROOTLESS_NET" = "pasta" ]; then
     if [ -s "$MINC_TMPDIR/pid" ]; then
       _cpid=$(cat "$MINC_TMPDIR/pid")
       # shellcheck disable=SC2086
-      pasta --config-net -q -P "$MINC_TMPDIR/pasta.pid" $_pports "$_cpid" > /dev/null 2>&1 ||:
+      pasta $_pasta_mode -q -P "$MINC_TMPDIR/pasta.pid" $_pports "$_cpid" > /dev/null 2>&1 ||:
     fi
   ) &
   TRAPCMD="[ -s \"$MINC_TMPDIR/pasta.pid\" ] && kill \$(cat \"$MINC_TMPDIR/pasta.pid\") 2>/dev/null ||:; $TRAPCMD"
 elif [ "$ROOTLESS_NET" = "slirp4netns" ]; then
+  if [ -n "${MINC_QEMU:-}" ] && [ "${MINC_ARCH:-}" = "um" ]; then
+    export MINC_UML_NET=slirp4netns
+    _slirp_mode=""
+  else
+    _slirp_mode="--configure"
+  fi
   # Attach slirp4netns to the container PID once minc-core writes $MINC_TMPDIR/pid
   (
     _tries=0
@@ -422,7 +439,8 @@ elif [ "$ROOTLESS_NET" = "slirp4netns" ]; then
     done
     if [ -s "$MINC_TMPDIR/pid" ]; then
       _cpid=$(cat "$MINC_TMPDIR/pid")
-      exec slirp4netns --configure --mtu=65520 "$_cpid" tap0 > /dev/null 2>&1
+      # shellcheck disable=SC2086
+      exec slirp4netns $_slirp_mode --mtu=65520 "$_cpid" tap0 > /dev/null 2>&1
     fi
   ) &
   _slirp_pid=$!

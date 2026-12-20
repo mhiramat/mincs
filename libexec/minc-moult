@@ -144,7 +144,10 @@ prepare_arch() { # arch
       ;;
     um|uml)
       ARCH=um
-      QEMU_TTY=tty0
+      # Reserve tty0 (con0) for kernel console messages and attach tty1 (con1)
+      # to host stdio so container output is never mixed with kernel printk
+      # (e.g. "reboot: Power down"), matching QEMU's console=tty0 + ttyS0 split.
+      QEMU_TTY=tty1
       ;;
     # we only support ppc64le
     powerpc64|ppc64|ppc64le|powerpc64le|powerpc|ppc)
@@ -188,11 +191,108 @@ minc_moult() { # arch virtdir kernel_opt
   VM_MEM=$(resolve_vm_mem "${MINC_MEM_LIMIT:-}")
 
   if [ "$ARCH" = "um" ]; then
-    # User-Mode Linux runs the Linux kernel directly as a host process
-    "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
+    # User-Mode Linux runs the Linux kernel directly as a host process.
+    if [ ! -x "$ERMINEDIR/vmlinuz.$ARCH" ] || [ ! -r "$ERMINEDIR/initramfs.$ARCH" ]; then
+      echo "Error: Ermine UML image not found in $ERMINEDIR. Build it with 'ermine-breeder --arch um'." 1>&2
+      return 1
+    fi
+    # Route kernel console (tty0) to null in quiet mode (matching QEMU -display
+    # none + console=tty0) or host stderr when debugging / interactive testrun.
+    # For tty1 (con1), attach fd:0,fd:1 on interactive TTYs and null,fd:1 when
+    # stdin is non-interactive: UML's chan_kern.c treats EOF on a primary fd:0
+    # channel (e.g. a closed pipe or heredoc) as -EIO and hangs up both input
+    # and output (closing fd:1 and causing EIO on container stdout).
+    _con0="con0=null,fd:2"
+    if [ -z "${MINC_DEBUG:-}" ]; then
+      case " ${3:-} " in
+        *" quiet "*) _con0="con0=null" ;;
+      esac
+    fi
+    if [ -t 0 ]; then
+      _con1="con1=fd:0,fd:1"
+    else
+      _con1="con1=null,fd:1"
+    fi
+
+    # Keep UML mconsole/umid directory out of $HOME/.uml and under UNIX_PATH_MAX.
+    _uml_dir=
+    _uml_dir_tmp=0
+    if [ "${#2}" -le 70 ]; then
+      _uml_dir="$2/.uml"
+      mkdir -p "$_uml_dir"
+    else
+      _uml_dir=$(mktemp -d /tmp/minc-uml-XXXXXX)
+      _uml_dir_tmp=1
+    fi
+
+    # Configure UML vector networking (CONFIG_UML_NET_VECTOR):
+    # - Privileged mode (MINC_IP set): attach vec0 TAP to mincbr0 via ermine-ifup
+    #   (UML vector_user.c uses the "ifup=" key for the host setup helper).
+    # - Rootless mode (MINC_UML_NET=pasta|slirp4netns): bridge the unprivileged
+    #   netns TAP (umlnet0/tap0) to a veth pair and bind UML's high-throughput
+    #   vec0:transport=raw to the peer end (no /dev/net/tun or DHCP wait needed).
+    _um_net=
+    if [ -n "${MINC_IP:-}" ]; then
+      :;: 'Setup UML vector TAP network option with ermine-ifup';:
+      [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
+      _um_net="vec0:transport=tap,ifname=${MINC_NETNSIF:-umltap0},ifup=${LIBEXEC}/ermine-ifup,gro=1"
+    elif [ "${MINC_UML_NET:-}" = "pasta" ] || [ "${MINC_UML_NET:-}" = "slirp4netns" ]; then
+      :;: 'Setup rootless UML vector raw veth bridged to unprivileged netns peer';:
+      _peer_if=umlnet0
+      [ "$MINC_UML_NET" = "slirp4netns" ] && _peer_if=tap0
+      _tries=0
+      while ! ip link show "$_peer_if" > /dev/null 2>&1 && [ "$_tries" -lt 60 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        _tries=$((_tries + 1))
+      done
+      if ip link show "$_peer_if" > /dev/null 2>&1; then
+        ip link add umlbr0 type bridge
+        ip link set umlbr0 up
+        ip link set "$_peer_if" up
+        ip link set "$_peer_if" master umlbr0
+        ip link add umlv0 type veth peer name umlv1
+        ip link set umlv0 up
+        ip link set umlv0 master umlbr0
+        ip link set umlv1 up
+        _um_net="vec0:transport=raw,ifname=umlv1,gro=1 ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:"
+      fi
+    fi
+
+    # Optional UML SMP / seccomp tuning (default remains safe ptrace, 1 CPU).
+    _um_extra=
+    if [ -n "${MINC_UM_NCPUS:-}" ]; then
+      _um_extra="$_um_extra ncpus=$MINC_UM_NCPUS"
+      if [ "$MINC_UM_NCPUS" -gt 1 ] && [ -z "${MINC_UM_SECCOMP:-}" ]; then
+        _um_extra="$_um_extra seccomp=auto"
+      fi
+    fi
+    if [ -n "${MINC_UM_SECCOMP:-}" ]; then
+      _um_extra="$_um_extra seccomp=$MINC_UM_SECCOMP"
+    fi
+
+    # Avoid spurious UML warnings if host TMPDIR points to a non-tmpfs directory
+    # (UML falls back to /dev/shm when TMPDIR/TMP/TEMP are unset).
+    _um_env=
+    if [ -n "${TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+      _tmpfs_type=$(stat -f -c %T "$TMPDIR" 2>/dev/null ||:)
+      if [ "$_tmpfs_type" != "tmpfs" ]; then
+        _um_env="env -u TMPDIR -u TMP -u TEMP"
+      fi
+    fi
+
+    _rc=0
+    # Word-split $3, $_um_net, $_um_extra intentionally: UML parses each argv[]
+    # element individually via __uml_setup (e.g. quiet, ip=, vec0:, ncpus=).
+    # shellcheck disable=SC2086
+    $_um_env "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
       "initrd=$ERMINEDIR/initramfs.$ARCH" "hostfs=$2" \
-      con0=fd:0,fd:1 con1=null con=pts "$3" minc.fs=hostfs console=ttyS0
-    return $?
+      "uml_dir=$_uml_dir" \
+      con=null "$_con0" "$_con1" ssl=null \
+      $_um_net $_um_extra $3 minc.fs=hostfs console=tty0 noreboot || _rc=$?
+    if [ "$_uml_dir_tmp" -eq 1 ]; then
+      rm -rf "$_uml_dir"
+    fi
+    return "$_rc"
   fi
 
   # On x86_64/i386, strip default QEMU devices (VGA, floppy, parallel, USB)
