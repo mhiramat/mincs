@@ -377,13 +377,16 @@ Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
     the workload's exit status to `/mnt/exitcode` for host propagation, and
     shuts down immediately with `poweroff -f`.
 - **VM networking**:
-  - **Privileged (`MINC_IP` set)**: Uses `-netdev type=tap,script=$LIBEXEC/ermine-ifup`
-    + `virtio-net-pci`. `libexec/ermine-ifup` brings the TAP interface up in
-    promiscuous mode, ensures `mincbr0` exists, and attaches the TAP interface
-    to the bridge.
-  - **Rootless (`MINC_ROOTLESS=1`)**: Uses QEMU user-mode networking
-    (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()`
-    translating `MINC_PORT_MAP` entries into `hostfwd=tcp|udp::HOST-:CONT`.
+  - **Privileged (`MINC_IP` set)**:
+    - QEMU uses `-netdev type=tap,script=$LIBEXEC/ermine-ifup` + `virtio-net-pci`. `libexec/ermine-ifup` brings the TAP interface up in promiscuous mode, ensures `mincbr0` exists, and attaches the TAP interface to the bridge.
+    - UML uses modern Linux vector I/O networking (`CONFIG_UML_NET_VECTOR`) via `vec0:transport=tap,ifname=$MINC_NETNSIF,ifup=$LIBEXEC/ermine-ifup,gro=1` and kernel `ip=...::vec0::8.8.8.8:`.
+  - **Rootless (`MINC_ROOTLESS=1`)**:
+    - QEMU uses user-mode networking (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()` translating `MINC_PORT_MAP` entries into `hostfwd=tcp|udp::HOST-:CONT`.
+    - UML (`-n` / `-n pasta` / `-n slirp4netns`) attaches `pasta` (`-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2`) or `slirp4netns` to the container's unprivileged netns, bridges that peer interface (`umlbr0`) to a `veth` pair (`umlv0`↔`umlv1`), and binds UML's high-throughput `vec0:transport=raw,ifname=umlv1,gro=1` with static `ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:` (zero DHCP wait, no `/dev/net/tun` required). `-n raw` keeps an isolated loopback-only network.
+- **User-Mode Linux (`--um`) console & runtime isolation**:
+  - Splits `tty0` (`con0=null` in quiet mode, `con0=null,fd:2` in debug/`testrun`) for kernel console messages from `tty1` (`con1=fd:0,fd:1` on interactive TTYs, `con1=null,fd:1` on non-interactive stdin to prevent UML `chan_kern.c` from hanging up `fd:1` on pipe/heredoc EOF) for clean container stdout, disables xterm/extra consoles (`con=null ssl=null`), passes `noreboot`, keeps `uml_dir` out of `$HOME/.uml` (within `UNIX_PATH_MAX`), and avoids non-tmpfs `TMPDIR` warnings.
+  - Passes optional `MINC_UM_NCPUS` / `MINC_UM_SECCOMP` overrides (default remains single-CPU `ptrace` for full isolation and stability; `CONFIG_SMP` stays disabled by default in `ermine-breeder`).
+  - Works seamlessly with rootless `fuse-overlayfs` on `/` because `minc-coat` pre-creates non-opaque `dev`, `proc`, `sys`, `tmp` directories in `upperdir` so UML `hostfs_iget()` does not alias lowerdir mountpoints sharing `ino=1`.
 
 ---
 

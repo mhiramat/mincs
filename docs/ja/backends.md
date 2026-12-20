@@ -203,8 +203,16 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
   - `virtiofsd` が無ければ VirtIO 9p（`-virtfs ...,mount_tag=minc`）、UML では `hostfs=$2` を使用します。
   - 選択した共有方式をカーネル引数 `minc.fs=virtiofs|9p|hostfs` で明示伝達し、ゲスト側 `/mincshell.sh` が不要な `virtiofs` プローブを行わず即マウントできるようにします（9p は `cache=mmap,msize=512000`）。またコマンドの終了コードを `/mnt/exitcode` 経由でホストへ伝播し、`poweroff -f` で即座に VM を終了します。
 - **VM ネットワーク**:
-  - **特権時 (`MINC_IP` 設定時)**: `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用。`libexec/ermine-ifup` が TAP デバイスを promiscuous モードで起動し、`mincbr0` へ接続します。
-  - **ルートレス時 (`MINC_ROOTLESS=1`)**: QEMU user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
+  - **特権時 (`MINC_IP` 設定時)**:
+    - QEMU は `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用し、`libexec/ermine-ifup` が TAP を promiscuous モードで起動して `mincbr0` へ接続します。
+    - UML は現行 Linux の Vector I/O ドライバ（`CONFIG_UML_NET_VECTOR`）を用い、`vec0:transport=tap,ifname=$MINC_NETNSIF,ifup=$LIBEXEC/ermine-ifup,gro=1` と `ip=...::vec0::8.8.8.8:` で接続します。
+  - **ルートレス時 (`MINC_ROOTLESS=1`)**:
+    - QEMU は user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
+    - UML（`-n` / `-n pasta` / `-n slirp4netns`）は非特権 NetNS へ `pasta`（`-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2`）または `slirp4netns` を接続し、NetNS 内のブリッジ（`umlbr0`）経由で `veth` ペア（`umlv0`↔`umlv1`）と連結したうえで UML の `vec0:transport=raw,ifname=umlv1,gro=1`＋静的 `ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:` を構成します（DHCP 待ち不要・`/dev/net/tun` 不要）。`-n raw` では loopback のみの隔離構成となります。
+- **User-Mode Linux (`--um`) のコンソール分離とランタイム制御**:
+  - カーネルコンソール `tty0`（quiet 時は `con0=null`、デバッグ／`testrun` 時は `con0=null,fd:2`）とコンテナ入出力用 `tty1`（対話 TTY 時は `con1=fd:0,fd:1`、非 TTY 時は UML `chan_kern.c` によるパイプ／ヒアドキュメント EOF 時の `fd:1` ハングアップを防ぐため `con1=null,fd:1`）を分離し、`con=null ssl=null noreboot` を付与して `reboot: Power down` や余分な pty 割当てを排除します。また `uml_dir` を `$HOME/.uml` 外かつ `UNIX_PATH_MAX` 以内に収め、非 tmpfs の `TMPDIR` 警告も回避します。
+  - 任意の `MINC_UM_NCPUS`／`MINC_UM_SECCOMP` 指定に対応します（デフォルトは安全な単一 CPU `ptrace` モード、`ermine-breeder` でも `CONFIG_SMP` はアップストリーム既定どおり無効）。
+  - ルートレス `/` 上の `fuse-overlayfs` で `/dev`, `/proc`, `/sys` が同一 `ino=1` に衝突して UML `hostfs_iget()` でエイリアス化される問題を防ぐため、`minc-coat` が `upperdir` に非 opaque な `dev`/`proc`/`sys`/`tmp` を事前作成します。
 
 ---
 
