@@ -38,6 +38,15 @@ if [ "$CMD" = bind ]; then
     # instead of privileged trusted.overlay.* xattrs).
     if ! mount -t overlay -o "userxattr,upperdir=$UD,lowerdir=$BASEDIR,workdir=$WD" overlayfs "$RD" 2>/dev/null; then
       if command -v fuse-overlayfs > /dev/null 2>&1; then
+        if [ -n "${MINC_QEMU:-}" ] && [ "$BASEDIR" = "/" ]; then
+          # fuse-overlayfs forwards lowerdir st_ino verbatim under its single
+          # FUSE st_dev, so nested mountpoints (/, /dev, /proc, /sys) collide
+          # at ino=1. UML hostfs hashes inodes by (st_dev, st_ino) and aliases
+          # them into the same dentry, stacking /proc and /sys onto /dev.
+          # Pre-creating non-opaque directories in upperdir assigns unique
+          # upperdir inodes while still merging lowerdir contents.
+          mkdir -p "$UD/dev" "$UD/proc" "$UD/sys" "$UD/tmp"
+        fi
         if [ "${MINC_KEEP_ID:-0}" -eq 1 ]; then
           # In keep-id mode, squash unmapped lowerdir ownership (e.g. host root
           # directories like /home) to the mapped host UID:GID so copy-up writes
