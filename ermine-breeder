@@ -258,15 +258,21 @@ configure_kernel() { # outdir
     # - UML_NET_VECTOR: modern vector I/O network driver (replaces removed UML_NET)
     # - VIRTIO_UML / VIRTIO_NET: vhost-user virtio device support
     # - UML_RANDOM: host entropy passthrough (/dev/hwrng)
-    # - NULL_CHAN/PTY_CHAN/TTY_CHAN/SSL: console channels (disable xterm)
+    # - PRINTK_TIME: emit timestamps in syslog/dmesg even without /dev/kmsg
+    # - NULL_CHAN/PTY_CHAN/TTY_CHAN: stdio console channels
+    # - Disable legacy PTYs (saves ~8ms in pty_init; UNIX98 /dev/pts stays on),
+    #   unused serial lines (SSL), xterm/port channels, and unused disk/fs/sound
+    #   drivers from defconfig for faster boot and smaller binary size.
     # Note: Keep CONFIG_SMP disabled by default (matches upstream UML defconfig;
     # UML SMP requires seccomp mode and triggers scheduling/RCU panics in ptrace).
     kconfigs_y HOSTFS UML_NET_VECTOR VIRTIO_UML VIRTIO_NET UML_RANDOM \
-      SSL PTY_CHAN NULL_CHAN TTY_CHAN \
+      PRINTK_TIME PTY_CHAN NULL_CHAN TTY_CHAN \
       BINFMT_MISC BLOCK BLK_DEV BLK_DEV_INITRD
-    kconfigs_n BLK_DEV_UBD XTERM_CHAN
+    kconfigs_n BLK_DEV_UBD BLK_DEV_LOOP BLK_DEV_NBD IOSCHED_BFQ \
+      LEGACY_PTYS SSL XTERM_CHAN PORT_CHAN \
+      EXT4_FS QUOTA ISO9660_FS JOLIET AUTOFS_FS \
+      SOUND UML_SOUND PPP SLIP DUMMY TUN
     kconfig_string CON_CHAN "null"
-    kconfig_string SSL_CHAN "null"
   else
     # config kvm/virtio configs (including both virtiofs and 9p host sharing)
     kconfigs_y VIRTUALIZATION HYPERVISOR_GUEST PARAVIRT KVM_GUEST \
@@ -665,7 +671,13 @@ EOF
 
 pack_initramfs() { # rootfsdir
   (cd "$1"
-   find . | cpio -H newc -o | gzip > "$DESTDIR/initramfs.$ARCH"
+   if [ "$ARCH" = "um" ]; then
+     # UML loads initrd directly from host page cache; an uncompressed cpio
+     # avoids gunzip overhead during boot for a modest (~1.3 MiB) size trade-off.
+     find . | cpio -H newc -o > "$DESTDIR/initramfs.$ARCH"
+   else
+     find . | cpio -H newc -o | gzip > "$DESTDIR/initramfs.$ARCH"
+   fi
   )
 }
 
