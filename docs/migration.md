@@ -1,6 +1,6 @@
 # MINCS Container Migration & SSH Setup Guide
 
-> **Navigation**: [README](../README.md) | [Architecture](./DESIGN.md) | [Frontend CLIs](./frontends.md) | [Backend Modules](./backends.md) | [日本語版](./ja/migration.md)
+> **Navigation**: [README](../README.md) | [Architecture](./DESIGN.md) | [Frontend CLIs](./frontends.md) | [Backend Modules](./backends.md) | [Rootless UML C/R Guide](./rootless-um-snapshot.md) | [日本語版](./ja/migration.md)
 
 This guide covers all prerequisites, CRIU installation/build steps, destination SSH server & `sudoers` configuration, and operational workflows for migrating running MINCS containers between hosts with `marten migrate`.
 
@@ -48,7 +48,7 @@ Both **source** and **destination** hosts must satisfy the following requirement
 5. **Container eligibility**:
    - Launched in background mode (`-B` / `--background`)
    - Persistent storage (`marten` image `-r <image>`, or `-k`/`-t`)
-   - Not a QEMU/UML micro-VM (`--qemu` / `--um`)
+   - Not a QEMU micro-VM (`--qemu`); for **rootless, CRIU-less checkpoint/restore and cold migration** of User-Mode Linux (`--um`) containers, see [Rootless UML Checkpoint/Restore Guide](./rootless-um-snapshot.md)
 
 ### 2.1 Installing MINCS System-Wide
 

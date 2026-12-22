@@ -1,6 +1,6 @@
 # MINCS コンテナマイグレーション・SSH 設定ガイド
 
-> **ナビゲーション**: [README](../../README.md) | [設計思想・アーキテクチャ](./DESIGN.md) | [フロントエンド CLI](./frontends.md) | [バックエンドモジュール](./backends.md) | [English Version](../migration.md)
+> **ナビゲーション**: [README](../../README.md) | [設計思想・アーキテクチャ](./DESIGN.md) | [フロントエンド CLI](./frontends.md) | [バックエンドモジュール](./backends.md) | [ルートレス UML C/R ガイド](./rootless-um-snapshot.md) | [English Version](../migration.md)
 
 このドキュメントでは、`marten migrate` を用いて稼働中の MINCS コンテナを別ホストへ移行（コールドマイグレーション／ライブマイグレーション）するための事前インストール要件、CRIU の導入・ソースビルド手順、移行先 SSH サーバおよび最小権限 `sudoers` の設定手順を解説します。
 
@@ -48,7 +48,7 @@ MINCS のマイグレーション機能（`marten migrate` / `libexec/minc-porte
 5. **対象コンテナの条件**:
    - バックグラウンドモード（`-B` / `--background`）で起動されていること
    - 永続ディレクトリを持つこと（`marten` 管理イメージ `-r <image>` または `-k`/`-t`）
-   - QEMU / UML マイクロ VM（`--qemu` / `--um`）ではないこと
+   - QEMU マイクロ VM（`--qemu`）ではないこと（User-Mode Linux `--um` コンテナの**ルートレス・CRIU レス C/R およびコールドマイグレーション**については [ルートレス UML C/R ガイド](./rootless-um-snapshot.md) を参照）
 
 ### 2.1 MINCS のシステムインストール
 

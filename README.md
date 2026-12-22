@@ -20,12 +20,14 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
   - [Architecture & Design Philosophy](docs/DESIGN.md)
   - [Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/frontends.md)
   - [Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/backends.md)
-  - [Container Migration & SSH Setup Guide](docs/migration.md)
+  - [Container Migration & SSH Setup Guide (CRIU)](docs/migration.md)
+  - [Rootless, CRIU-less Checkpoint/Restore via UML (`--um`)](docs/rootless-um-snapshot.md)
 - **日本語**:
   - [設計思想とアーキテクチャ](docs/ja/DESIGN.md)
   - [フロントエンド CLI (`minc`, `marten`, `polecat`, `ermine-breeder`)](docs/ja/frontends.md)
   - [バックエンドモジュール (`libexec/minc-*`, `libexec/ermine-ifup`)](docs/ja/backends.md)
-  - [コンテナマイグレーション・SSH 設定ガイド](docs/ja/migration.md)
+  - [コンテナマイグレーション・SSH 設定ガイド (CRIU)](docs/ja/migration.md)
+  - [ルートレス・CRIU レス Checkpoint/Restore ガイド (`--um`)](docs/ja/rootless-um-snapshot.md)
 
 ## Pre-requisites
 
@@ -40,7 +42,9 @@ For architecture, design philosophy, and detailed implementation walkthroughs:
 - **Networking (root)**: `iproute2`, `nftables` (preferred) or `iptables`, optional `bridge-utils`
 - **Rootless containers**: `uidmap` (`newuidmap`/`newgidmap` for multi-UID mapping), `passt` (`pasta`, preferred) or `slirp4netns` (for rootless `--net`/`-p`), `fuse-overlayfs` (fallback on kernels < 5.11)
 - **Image management (`marten`)**: `curl`, `jq`, `tar`, optional `debootstrap`
-- **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`/`migrate`)**: `criu` (root mode with kernel OverlayFS), `openssh-client` / `openssh-server`, optional `rsync` (see [Container Migration & SSH Setup Guide](docs/migration.md) / [日本語](docs/ja/migration.md))
+- **Checkpoint/Restart & Migration (`marten checkpoint`/`restore`/`migrate`)**:
+  - **Rootless UML (`--um`, no CRIU/root required)**: checkpoint-enabled `vmlinuz.um` (`CONFIG_UML_CHECKPOINT=y`), `socat` (or `python3`), `pasta` (for `-p` port forwarding/rebinding), `openssh-client` / `openssh-server` (see [Rootless UML Checkpoint/Restore Guide](docs/rootless-um-snapshot.md) / [日本語](docs/ja/rootless-um-snapshot.md))
+  - **Standard containers (root + CRIU)**: `criu` (with kernel OverlayFS), `openssh-client` / `openssh-server`, optional `rsync` (see [Container Migration & SSH Setup Guide](docs/migration.md) / [日本語](docs/ja/migration.md))
 - **Self-executable bundler (`polecat`)**: `squashfs-tools` (`mksquashfs`, `unsquashfs`), `strace`, `binutils` (`objdump`, `readelf`), optional `squashfuse` (for rootless execution)
 - **Cross-arch & Micro-VM (`--cross`, `--qemu`)**: `qemu-user-binfmt` (or `qemu-user-static` on older Debian/Ubuntu), `qemu-system`, optional `virtiofsd` (for high-speed `virtiofs` sharing; falls back to 9p)
 - **Signed packages (`sigpack`)**: `openssl`
