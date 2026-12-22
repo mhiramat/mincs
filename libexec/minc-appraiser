@@ -196,8 +196,8 @@ inspect_one() { # target json_mode
     fi
   fi
   if [ "$_status" = "STOPPED" ]; then
-    for _ck in "$_dir"/checkpoints/*/criu; do
-      if [ -d "$_ck" ]; then
+    for _ck in "$_dir"/checkpoints/*; do
+      if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ]; then
         _status="CHECKPOINTED"
         break
       fi
@@ -343,9 +343,15 @@ $_b"
 
   :;: 'Collect checkpoint metadata entries' ;:
   _ckpts_tsv=""
-  for _ck in "$_dir"/checkpoints/*/criu; do
-    [ -d "$_ck" ] || continue
-    _ckd=${_ck%/criu}
+  for _ckd in "$_dir"/checkpoints/*; do
+    _cbk=""
+    if [ -f "$_ckd/uml/vmstate.img" ]; then
+      _cbk="uml"
+    elif [ -d "$_ckd/criu" ]; then
+      _cbk="criu"
+    else
+      continue
+    fi
     _ckn=$(basename "$_ckd")
     _cts=""
     _clr=0
@@ -353,16 +359,18 @@ $_b"
     _cpds=0
     if [ -f "$_ckd/meta" ]; then
       _cinfo=$(sh -c '
-        timestamp=""; leave_running="0"; has_storage_snapshot="0"; pre_dumps="0"
+        timestamp=""; leave_running="0"; has_storage_snapshot="0"; pre_dumps="0"; backend=""
         . "$1" 2>/dev/null || :
-        printf "%s\t%s\t%s\t%s\n" "$timestamp" "$leave_running" "$has_storage_snapshot" "$pre_dumps"
+        printf "%s\t%s\t%s\t%s\t%s\n" "$timestamp" "$leave_running" "$has_storage_snapshot" "$pre_dumps" "$backend"
       ' _ "$_ckd/meta")
       _cts=$(printf "%s" "$_cinfo" | cut -f1)
       _clr=$(printf "%s" "$_cinfo" | cut -f2)
       _chs=$(printf "%s" "$_cinfo" | cut -f3)
       _cpds=$(printf "%s" "$_cinfo" | cut -f4)
+      _cbk_meta=$(printf "%s" "$_cinfo" | cut -f5)
+      [ -n "$_cbk_meta" ] && _cbk=$_cbk_meta
     fi
-    _line=$(printf "%s\t%s\t%s\t%s\t%s" "$_ckn" "$_cts" "$_clr" "$_chs" "$_cpds")
+    _line=$(printf "%s\t%s\t%s\t%s\t%s\t%s" "$_ckn" "$_cts" "$_clr" "$_chs" "$_cpds" "$_cbk")
     if [ -n "$_ckpts_tsv" ]; then
       _ckpts_tsv="$_ckpts_tsv
 $_line"
@@ -432,7 +440,7 @@ $_line"
     printf "  },\n"
     printf "  \"checkpoints\": ["
     _cfirst=1
-    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds; do
+    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds _cbk; do
       [ -n "$_cn" ] || continue
       if [ "$_cfirst" -eq 0 ]; then
         printf ", "
@@ -444,8 +452,8 @@ $_line"
       [ "$_clr" = "1" ] && _cmode="running"
       _csnap="false"
       [ "$_chs" = "1" ] && _csnap="true"
-      printf "{\"name\": %s, \"created\": %s, \"mode\": %s, \"fs_snapshot\": %s, \"pre_dumps\": %s}" \
-        "$(json_str_or_null "$_cn")" "$(json_str_or_null "$_cts")" "$(json_str_or_null "$_cmode")" "$_csnap" "${_cpds:-0}"
+      printf "{\"name\": %s, \"backend\": %s, \"created\": %s, \"mode\": %s, \"fs_snapshot\": %s, \"pre_dumps\": %s}" \
+        "$(json_str_or_null "$_cn")" "$(json_str_or_null "${_cbk:-criu}")" "$(json_str_or_null "$_cts")" "$(json_str_or_null "$_cmode")" "$_csnap" "${_cpds:-0}"
     done << EOF
 $_ckpts_tsv
 EOF
@@ -512,14 +520,14 @@ EOF
   else
     _ck_cnt=$(printf "%s\n" "$_ckpts_tsv" | wc -l)
     printf "  Checkpoints:  %s\n" "$_ck_cnt"
-    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds; do
+    while IFS="$(printf '\t')" read -r _cn _cts _clr _chs _cpds _cbk; do
       [ -n "$_cn" ] || continue
       _cmode="stopped"
       [ "$_clr" = "1" ] && _cmode="running"
       _csnap="no"
       [ "$_chs" = "1" ] && _csnap="yes"
-      printf "    - %s (created=%s, mode=%s, snapshot=%s, pre_dumps=%s)\n" \
-        "$_cn" "${_cts:--}" "$_cmode" "$_csnap" "${_cpds:-0}"
+      printf "    - %s (backend=%s, created=%s, mode=%s, snapshot=%s, pre_dumps=%s)\n" \
+        "$_cn" "${_cbk:-criu}" "${_cts:--}" "$_cmode" "$_csnap" "${_cpds:-0}"
     done << EOF
 $_ckpts_tsv
 EOF

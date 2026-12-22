@@ -181,7 +181,7 @@ remove_image() { # uuid [force]
   rm_rf_safe "${MINCS_IMAGES:?}/$1"
 }
 
-# Commit a container as an image
+# Commit a container as an image (excluding hostfs C/R orphan artifacts)
 commit() { # uuid
   [ -n "$1" ]
   [ -d "$MINCS_CONTAINERS/$1/storage" ]
@@ -189,7 +189,16 @@ commit() { # uuid
     MINC_IMPORT_NAME=$(cat "$MINCS_CONTAINERS/$1/utsname")
   fi
   MINC_BASE_UUID=$(cat "$MINCS_CONTAINERS/$1/baseid")
-  import "$MINCS_CONTAINERS/$1/storage"
+  if [ -d "$MINCS_CONTAINERS/$1/storage/.minc-orphan" ]; then
+    _commit_stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-commit-XXXXXX")
+    cp -a "$MINCS_CONTAINERS/$1/storage/." "$_commit_stage/"
+    rm_rf_safe "$_commit_stage/.minc-orphan"
+    find "$_commit_stage" -name '.hostfs_deleted_*' -delete 2>/dev/null ||:
+    import "$_commit_stage"
+    rm_rf_safe "$_commit_stage"
+  else
+    import "$MINCS_CONTAINERS/$1/storage"
+  fi
 }
 
 pull_image() { # UUID
@@ -207,9 +216,10 @@ fi
 
 count_checkpoints() { # cdir
   _cnt=0
-  for _ck in "$1"/checkpoints/*/criu; do
-    [ -d "$_ck" ] || continue
-    _cnt=$((_cnt + 1))
+  for _ck in "$1"/checkpoints/*; do
+    if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ]; then
+      _cnt=$((_cnt + 1))
+    fi
   done
   printf "%s\n" "$_cnt"
 }
@@ -263,8 +273,8 @@ list_containers() {
       fi
     fi
     if [ "$STATUS" = "STOPPED" ]; then
-      for _ckpt in "$_cdir"/checkpoints/*/criu; do
-        if [ -d "$_ckpt" ]; then
+      for _ckpt in "$_cdir"/checkpoints/*; do
+        if [ -d "$_ckpt/criu" ] || [ -f "$_ckpt/uml/vmstate.img" ]; then
           STATUS="CHECKPOINTED"
           break
         fi

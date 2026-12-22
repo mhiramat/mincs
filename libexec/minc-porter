@@ -18,6 +18,7 @@ MINCFARM=$LIBEXEC_ABS/minc-farm
 MINCCOAT=$LIBEXEC_ABS/minc-coat
 MINCEXEC=$LIBEXEC_ABS/minc-exec
 MINCPORTER=$LIBEXEC_ABS/minc-porter
+MINCMCONSOLE=$LIBEXEC_ABS/minc-mconsole
 
 shell_quote() { # str
   printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
@@ -42,6 +43,36 @@ rm_rf_safe() { # dir
     unshare --user --map-root-user --map-auto rm -rf "$1" 2>/dev/null && return 0
   fi
   rm -rf "$1"
+}
+
+cp_a_safe() { # src dst
+  if [ "$(id -u)" -eq 0 ]; then
+    cp -a "$1" "$2"
+    return $?
+  fi
+  if unshare --user --map-root-user --map-auto true 2>/dev/null; then
+    unshare --user --map-root-user --map-auto cp -a "$1" "$2" 2>/dev/null && return 0
+  fi
+  cp -a "$1" "$2"
+}
+
+# Detect checkpoint backend ('uml' or 'criu') from checkpoint directory.
+ckpt_backend_of() { # ckpt_dir
+  if [ -f "$1/uml/vmstate.img" ]; then
+    printf "uml\n"
+    return 0
+  elif [ -d "$1/criu" ]; then
+    printf "criu\n"
+    return 0
+  fi
+  return 1
+}
+
+uml_vmlinuz_sha256() {
+  _vml="$LIBEXEC_ABS/ermine/vmlinuz.um"
+  if [ -x "$_vml" ]; then
+    sha256sum "$_vml" 2>/dev/null | awk '{print $1}'
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -187,7 +218,13 @@ tar_has_xattrs() {
 }
 
 tar_create_gz() { # archive_path_or_- src_dir
-  if tar_has_xattrs; then
+  if [ "$(id -u)" -ne 0 ] && unshare --user --map-root-user --map-auto true 2>/dev/null; then
+    if tar_has_xattrs; then
+      unshare --user --map-root-user --map-auto tar --xattrs --xattrs-include='*' -czf "$1" -C "$2" .
+    else
+      unshare --user --map-root-user --map-auto tar -czf "$1" -C "$2" .
+    fi
+  elif tar_has_xattrs; then
     tar --xattrs --xattrs-include='*' -czf "$1" -C "$2" .
   else
     tar -czf "$1" -C "$2" .
@@ -202,6 +239,12 @@ tar_extract_gz() { # archive_path_or_- dst_dir
       tar --xattrs --xattrs-include='*' -xzf "$_in" -C "$_dst"
     else
       tar -xzf "$_in" -C "$_dst"
+    fi
+  elif unshare --user --map-root-user --map-auto true 2>/dev/null; then
+    if tar_has_xattrs; then
+      unshare --user --map-root-user --map-auto tar --xattrs --xattrs-include='*' -xzf "$_in" -C "$_dst"
+    else
+      unshare --user --map-root-user --map-auto tar -xzf "$_in" -C "$_dst"
     fi
   else
     if tar_has_xattrs; then
@@ -355,8 +398,9 @@ export_checkpoint_archive() { # cdir ckpt_name export_file standalone
   _export_file=$3
   _standalone=$4
   _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
+  _backend=$(ckpt_backend_of "$_ckpt_dir" ||:)
 
-  if [ ! -d "$_ckpt_dir/criu" ]; then
+  if [ -z "$_backend" ]; then
     echo "Error: checkpoint '$_ckpt_name' does not exist for $_cdir." 1>&2
     return 1
   fi
@@ -366,16 +410,20 @@ export_checkpoint_archive() { # cdir ckpt_name export_file standalone
   trap 'rm_rf_safe "$_stage"' EXIT
 
   mkdir -p "$_stage/container" "$_stage/checkpoint"
-  cp -a "$_ckpt_dir/criu" "$_stage/checkpoint/criu"
-  for _pd in "$_ckpt_dir"/pre-[0-9]*; do
-    [ -d "$_pd" ] || continue
-    cp -a "$_pd" "$_stage/checkpoint/$(basename "$_pd")"
-  done
+  if [ "$_backend" = "uml" ]; then
+    cp -a "$_ckpt_dir/uml" "$_stage/checkpoint/uml"
+  else
+    cp -a "$_ckpt_dir/criu" "$_stage/checkpoint/criu"
+    for _pd in "$_ckpt_dir"/pre-[0-9]*; do
+      [ -d "$_pd" ] || continue
+      cp -a "$_pd" "$_stage/checkpoint/$(basename "$_pd")"
+    done
+  fi
   [ -f "$_ckpt_dir/ext-mounts" ] && cp -p "$_ckpt_dir/ext-mounts" "$_stage/checkpoint/ext-mounts"
   [ -f "$_ckpt_dir/meta" ] && cp -p "$_ckpt_dir/meta" "$_stage/checkpoint/meta"
   [ -f "$_ckpt_dir/dump.log" ] && cp -p "$_ckpt_dir/dump.log" "$_stage/checkpoint/dump.log"
 
-  for _f in settings utsname baseid resolv.conf hosts; do
+  for _f in settings utsname baseid resolv.conf hosts vm.meta run.sh; do
     if [ -f "$_cdir/$_f" ]; then
       cp -p "$_cdir/$_f" "$_stage/container/$_f"
     fi
@@ -386,9 +434,9 @@ export_checkpoint_archive() { # cdir ckpt_name export_file standalone
     cp -p "$_cdir/log" "$_stage/container/log"
   fi
   if [ -d "$_ckpt_dir/storage" ]; then
-    cp -a "$_ckpt_dir/storage" "$_stage/container/storage"
+    cp_a_safe "$_ckpt_dir/storage" "$_stage/container/storage"
   elif [ -d "$_cdir/storage" ]; then
-    cp -a "$_cdir/storage" "$_stage/container/storage"
+    cp_a_safe "$_cdir/storage" "$_stage/container/storage"
   fi
 
   _uuid=$(basename "$_cdir")
@@ -441,6 +489,7 @@ $_rev_layers"
 
   {
     printf "format_version=%s\n" "$(shell_quote "1")"
+    printf "backend=%s\n" "$(shell_quote "$_backend")"
     printf "uuid=%s\n" "$(shell_quote "$_uuid")"
     printf "utsname=%s\n" "$(shell_quote "$_utsname")"
     printf "baseid=%s\n" "$(shell_quote "$_baseid")"
@@ -487,12 +536,13 @@ predump_pages_bytes() { # pre_dir
 
 list_checkpoints() { # cdir
   _cdir=$1
-  printf "NAME\tCREATED\tMODE\tFS_SNAPSHOT\tPRE_DUMPS\n"
+  printf "NAME\tBACKEND\tCREATED\tMODE\tFS_SNAPSHOT\tPRE_DUMPS\n"
   if [ ! -d "$_cdir/checkpoints" ]; then
     return 0
   fi
   for _d in "$_cdir"/checkpoints/*; do
-    [ -d "$_d/criu" ] || continue
+    _bk=$(ckpt_backend_of "$_d" ||:)
+    [ -n "$_bk" ] || continue
     _n=$(basename "$_d")
     _ts="-"
     _mode="stopped"
@@ -504,18 +554,21 @@ list_checkpoints() { # cdir
         leave_running="0"
         has_storage_snapshot="0"
         pre_dumps="0"
+        backend=""
         # shellcheck disable=SC1090,SC1091
         . "$_d/meta"
-        printf "%s\t%s\t%s\t%s\n" "${timestamp:-'-'}" "${leave_running:-0}" "${has_storage_snapshot:-0}" "${pre_dumps:-0}"
+        printf "%s\t%s\t%s\t%s\t%s\n" "${timestamp:-'-'}" "${leave_running:-0}" "${has_storage_snapshot:-0}" "${pre_dumps:-0}" "${backend:-}"
       )
       _ts=$(printf "%s" "$_info" | cut -f1)
       _lr=$(printf "%s" "$_info" | cut -f2)
       _hs=$(printf "%s" "$_info" | cut -f3)
       _pds=$(printf "%s" "$_info" | cut -f4)
+      _mbk=$(printf "%s" "$_info" | cut -f5)
+      [ -n "$_mbk" ] && _bk=$_mbk
       [ "$_lr" = "1" ] && _mode="running"
       [ "$_hs" = "1" ] && _snap="yes"
     fi
-    printf "%s\t%s\t%s\t%s\t%s\n" "$_n" "$_ts" "$_mode" "$_snap" "$_pds"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$_n" "$_bk" "$_ts" "$_mode" "$_snap" "$_pds"
   done
 }
 
@@ -628,7 +681,7 @@ cmd_checkpoint() {
     fi
   fi
 
-  if [ -n "$_export_file" ] && [ "$_is_running" -eq 0 ] && [ -d "$_ckpt_dir/criu" ]; then
+  if [ -n "$_export_file" ] && [ "$_is_running" -eq 0 ] && ckpt_backend_of "$_ckpt_dir" > /dev/null 2>&1; then
     export_checkpoint_archive "$_cdir" "$_ckpt_name" "$_export_file" "$_standalone"
     printf "Exported checkpoint '%s' to %s\n" "$_ckpt_name" "$_export_file" >&"$_msg_fd"
     return 0
@@ -648,10 +701,6 @@ cmd_checkpoint() {
   # shellcheck disable=SC1090,SC1091
   . "$_cdir/settings"
 
-  if [ -n "${MINC_QEMU:-}" ]; then
-    echo "Error: QEMU/UML containers are not supported for CRIU checkpoint." 1>&2
-    exit 1
-  fi
   if [ -z "${MINC_BACKGROUND:-}" ]; then
     echo "Error: only background (-B) containers can be checkpointed." 1>&2
     exit 1
@@ -659,6 +708,119 @@ cmd_checkpoint() {
   if [ "${MINC_KEEPDIR:-0}" -eq 0 ] && [ ! -f "$_cdir/baseid" ]; then
     echo "Error: ephemeral containers without -k/-t cannot be checkpointed (working dir would be deleted on stop)." 1>&2
     exit 1
+  fi
+
+  if [ -n "${MINC_QEMU:-}" ]; then
+    if [ "${MINC_ARCH:-}" != "um" ]; then
+      echo "Error: QEMU containers are not supported for checkpoint yet (use --um for rootless UML checkpoint/restore)." 1>&2
+      exit 1
+    fi
+    if [ "$_pre_dump" -eq 1 ]; then
+      echo "Error: --pre-dump is CRIU-only; UML containers use single-pass hibernation checkpoints." 1>&2
+      exit 1
+    fi
+    if [ ! -s "$_cdir/vm.sockdir" ]; then
+      echo "Error: UML mconsole socket directory not recorded in $_cdir/vm.sockdir." 1>&2
+      exit 1
+    fi
+    _mc_sock="$(cat "$_cdir/vm.sockdir")/vm/mconsole"
+    if [ ! -S "$_mc_sock" ]; then
+      echo "Error: UML mconsole socket not found at $_mc_sock." 1>&2
+      exit 1
+    fi
+
+    mkdir -p "$_ckpt_dir"
+    rm_rf_safe "$_ckpt_dir/uml"
+    mkdir -p "$_ckpt_dir/uml"
+    _img_path="$_ckpt_dir/uml/vmstate.img"
+
+    _mc_cmd="checkpoint $_img_path"
+    if [ "$_leave_running" -eq 1 ]; then
+      _mc_cmd="checkpoint --leave-running $_img_path"
+    fi
+
+    :;: 'Execute UML in-kernel hibernation checkpoint via mconsole';:
+    if ! _mc_out=$("$MINCMCONSOLE" "$_mc_sock" "$_mc_cmd" 2>&1); then
+      echo "Error: UML checkpoint failed: $_mc_out" 1>&2
+      rm_rf_safe "$_ckpt_dir/uml"
+      exit 1
+    fi
+
+    if [ "$_leave_running" -eq 0 ]; then
+      _wait_i=0
+      while [ "$_wait_i" -lt 60 ]; do
+        if [ ! -f "$_cdir/pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        _wait_i=$((_wait_i + 1))
+      done
+      if ! kill -0 "$_pid" 2>/dev/null; then
+        rm -f "$_cdir/pid"
+      fi
+    fi
+
+    _snapshot_fs=0
+    if [ "$_leave_running" -eq 1 ] || [ "$_ckpt_name" != "default" ]; then
+      _snapshot_fs=1
+      if [ -d "$_cdir/storage" ]; then
+        rm_rf_safe "$_ckpt_dir/storage"
+        cp_a_safe "$_cdir/storage" "$_ckpt_dir/storage"
+      fi
+    fi
+    if [ -f "$_cdir/log" ]; then
+      cp -p "$_cdir/log" "$_ckpt_dir/log"
+    fi
+
+    _ext_net=0
+    if [ -n "${MINC_NETNS:-}" ] || [ -n "${MINC_PORT_MAP:-}" ]; then
+      _ext_net=1
+    fi
+    _vm_mem=""
+    _vml_sha=""
+    if [ -f "$_cdir/vm.meta" ]; then
+      _vm_info=$( (
+        vm_mem=""; vmlinuz_sha256=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/vm.meta"
+        printf "%s\t%s\n" "$vm_mem" "$vmlinuz_sha256"
+      ) )
+      _vm_mem=$(printf "%s" "$_vm_info" | cut -f1)
+      _vml_sha=$(printf "%s" "$_vm_info" | cut -f2)
+    fi
+    [ -z "$_vml_sha" ] && _vml_sha=$(uml_vmlinuz_sha256)
+
+    _ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)
+    _baseid=
+    [ -f "$_cdir/baseid" ] && _baseid=$(cat "$_cdir/baseid")
+    _utsname=
+    [ -f "$_cdir/utsname" ] && _utsname=$(cat "$_cdir/utsname")
+    {
+      printf "format_version=%s\n" "$(shell_quote "1")"
+      printf "backend=%s\n" "$(shell_quote "uml")"
+      printf "name=%s\n" "$(shell_quote "$_ckpt_name")"
+      printf "timestamp=%s\n" "$(shell_quote "$_ts")"
+      printf "uuid=%s\n" "$(shell_quote "$(basename "$_cdir")")"
+      printf "utsname=%s\n" "$(shell_quote "$_utsname")"
+      printf "baseid=%s\n" "$(shell_quote "$_baseid")"
+      printf "arch=%s\n" "$(shell_quote "um")"
+      printf "host_arch=%s\n" "$(shell_quote "$(uname -m)")"
+      printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
+      printf "vm_mem=%s\n" "$(shell_quote "$_vm_mem")"
+      printf "vmlinuz_sha256=%s\n" "$(shell_quote "$_vml_sha")"
+      printf "ext_net=%s\n" "$(shell_quote "$_ext_net")"
+      printf "leave_running=%s\n" "$(shell_quote "$_leave_running")"
+      printf "has_storage_snapshot=%s\n" "$(shell_quote "$_snapshot_fs")"
+      printf "pre_dumps=%s\n" "$(shell_quote "0")"
+    } > "$_ckpt_dir/meta"
+
+    if [ -n "$_export_file" ]; then
+      export_checkpoint_archive "$_cdir" "$_ckpt_name" "$_export_file" "$_standalone"
+      printf "Checkpointed %s (%s, backend=uml) and exported to %s\n" "$_target" "$_ckpt_name" "$_export_file" >&"$_msg_fd"
+    else
+      printf "Checkpointed %s (%s, backend=uml)\n" "$_target" "$_ckpt_name" >&"$_msg_fd"
+    fi
+    return 0
   fi
 
   check_criu_privilege || exit 1
@@ -839,7 +1001,8 @@ import_checkpoint_archive() { # import_file override_name
 
   tar_extract_gz "$_import_file" "$_stage"
 
-  if [ ! -f "$_stage/mincs-checkpoint.meta" ] || [ ! -d "$_stage/checkpoint/criu" ]; then
+  if [ ! -f "$_stage/mincs-checkpoint.meta" ] || \
+     { [ ! -d "$_stage/checkpoint/criu" ] && [ ! -f "$_stage/checkpoint/uml/vmstate.img" ]; }; then
     echo "Error: invalid MINCS checkpoint archive." 1>&2
     return 1
   fi
@@ -905,7 +1068,7 @@ import_checkpoint_archive() { # import_file override_name
   _new_uuid=$("$MINCFARM" deliver-id "${baseid:--}" "$uuid")
   _cdir=$("$MINCFARM" dir "$_new_uuid")
 
-  for _f in settings baseid resolv.conf hosts log; do
+  for _f in settings baseid resolv.conf hosts log vm.meta run.sh; do
     if [ -f "$_stage/container/$_f" ]; then
       cp -p "$_stage/container/$_f" "$_cdir/$_f"
     fi
@@ -917,18 +1080,23 @@ import_checkpoint_archive() { # import_file override_name
   fi
   if [ -d "$_stage/container/storage" ]; then
     rm_rf_safe "$_cdir/storage"
-    cp -a "$_stage/container/storage" "$_cdir/storage"
+    cp_a_safe "$_stage/container/storage" "$_cdir/storage"
   else
     mkdir -p "$_cdir/storage"
   fi
 
   validate_ckpt_name "${ckpt_name:-default}" || return 1
   mkdir -p "$_cdir/checkpoints/$ckpt_name"
-  cp -a "$_stage/checkpoint/criu" "$_cdir/checkpoints/$ckpt_name/criu"
-  for _pd in "$_stage"/checkpoint/pre-[0-9]*; do
-    [ -d "$_pd" ] || continue
-    cp -a "$_pd" "$_cdir/checkpoints/$ckpt_name/$(basename "$_pd")"
-  done
+  if [ -d "$_stage/checkpoint/uml" ]; then
+    cp -a "$_stage/checkpoint/uml" "$_cdir/checkpoints/$ckpt_name/uml"
+  fi
+  if [ -d "$_stage/checkpoint/criu" ]; then
+    cp -a "$_stage/checkpoint/criu" "$_cdir/checkpoints/$ckpt_name/criu"
+    for _pd in "$_stage"/checkpoint/pre-[0-9]*; do
+      [ -d "$_pd" ] || continue
+      cp -a "$_pd" "$_cdir/checkpoints/$ckpt_name/$(basename "$_pd")"
+    done
+  fi
   [ -f "$_stage/checkpoint/ext-mounts" ] && cp -p "$_stage/checkpoint/ext-mounts" "$_cdir/checkpoints/$ckpt_name/ext-mounts"
   [ -f "$_stage/checkpoint/meta" ] && cp -p "$_stage/checkpoint/meta" "$_cdir/checkpoints/$ckpt_name/meta"
   [ -f "$_stage/container/log" ] && cp -p "$_stage/container/log" "$_cdir/checkpoints/$ckpt_name/log"
@@ -1040,7 +1208,8 @@ $_cp	$_hp"
   _cdir=$(resolve_container_dir "$_target") || exit 1
   _ckpt_dir="$_cdir/checkpoints/$_ckpt_name"
 
-  if [ ! -d "$_ckpt_dir/criu" ]; then
+  _ckpt_backend=$(ckpt_backend_of "$_ckpt_dir" ||:)
+  if [ -z "$_ckpt_backend" ]; then
     echo "Error: checkpoint '$_ckpt_name' not found for $_target." 1>&2
     exit 1
   fi
@@ -1056,6 +1225,169 @@ $_cp	$_hp"
       exit 1
     fi
     rm -f "$_cdir/pid"
+  fi
+
+  if [ "$_ckpt_backend" = "uml" ]; then
+    _vml_bin="$LIBEXEC_ABS/ermine/vmlinuz.um"
+    if [ ! -x "$_vml_bin" ]; then
+      echo "Error: Ermine UML kernel not found at $_vml_bin." 1>&2
+      exit 1
+    fi
+    _meta_sha=""
+    _ext_net=0
+    if [ -f "$_ckpt_dir/meta" ]; then
+      _minfo=$( (
+        vmlinuz_sha256=""; ext_net="0"
+        # shellcheck disable=SC1090,SC1091
+        . "$_ckpt_dir/meta"
+        printf "%s\t%s\n" "$vmlinuz_sha256" "${ext_net:-0}"
+      ) )
+      _meta_sha=$(printf "%s" "$_minfo" | cut -f1)
+      _ext_net=$(printf "%s" "$_minfo" | cut -f2)
+    fi
+    if [ -n "$_meta_sha" ]; then
+      _cur_sha=$(uml_vmlinuz_sha256)
+      if [ -n "$_cur_sha" ] && [ "$_cur_sha" != "$_meta_sha" ]; then
+        echo "Error: vmlinuz.um binary mismatch (checkpoint=$_meta_sha current=$_cur_sha)." 1>&2
+        exit 1
+      fi
+    fi
+
+    # Reset MINC_* state before sourcing saved container settings
+    export MINC_BASEDIR=
+    export MINC_UTSNAME=
+    export MINC_NETNS=
+    export MINC_NETMODE=
+    export MINC_PORT_MAP=
+    export MINC_DNS=
+    export MINC_RWBIND=
+    export MINC_MEM_LIMIT=
+    # shellcheck disable=SC1090,SC1091
+    . "$_cdir/settings"
+
+    if [ "$(id -u)" -ne 0 ]; then
+      export MINC_ROOTLESS=1
+      export MINC_NOPRIV=1
+      export MINC_HOST_UID="$(id -u)"
+      export MINC_HOST_GID="$(id -g)"
+    else
+      export MINC_ROOTLESS=
+      export MINC_NOPRIV=
+      export MINC_HOST_UID=0
+      export MINC_HOST_GID=0
+    fi
+
+    if [ -n "$_ov_rootdir" ]; then
+      MINC_BASEDIR=$_ov_rootdir
+    elif [ -s "$_cdir/baseid" ]; then
+      MINC_BASEDIR=$("$MINCFARM" imagestack "$(cat "$_cdir/baseid")")
+    fi
+    if [ -z "${MINC_BASEDIR:-}" ]; then
+      echo "Error: unable to determine MINC_BASEDIR for restore." 1>&2
+      exit 1
+    fi
+    export MINC_BASEDIR
+
+    if [ -n "$_ov_netmode" ] || [ -n "$_ov_ports" ]; then
+      if [ "$_ext_net" -ne 1 ]; then
+        echo "Error: cannot apply --net/--port on restore when UML checkpoint was created without networking." 1>&2
+        exit 1
+      fi
+    fi
+
+    if [ -n "${MINC_NETNS:-}" ]; then
+      MINC_NETNS="minc$$"
+      export MINC_NETNS
+    fi
+    if [ -n "$_ov_netmode" ]; then
+      export MINC_NETNS="minc$$"
+      export MINC_NETMODE="$_ov_netmode"
+    fi
+    if [ -n "$_ov_ports" ]; then
+      export MINC_NETNS="minc$$"
+      export MINC_NETMODE="dens"
+      export MINC_PORT_MAP="$_ov_ports"
+    fi
+
+    if [ -n "$_ov_binds" ] && [ -n "${MINC_RWBIND:-}" ]; then
+      _new_rwbind=""
+      for _spec in $MINC_RWBIND; do
+        _bsuf=""
+        _braw=$_spec
+        case "$_braw" in
+          *:ro) _bsuf=":ro"; _braw=${_braw%:ro} ;;
+          *:rw) _braw=${_braw%:rw} ;;
+        esac
+        _bcp=$(normalize_path "${_braw#*:}")
+        _bov=$(printf "%s\n" "$_ov_binds" | awk -F '\t' -v t="$_bcp" '$1 == t { hp = $2 } END { print hp }')
+        if [ -n "$_bov" ]; then
+          _new_rwbind="${_new_rwbind:+$_new_rwbind }${_bov}:${_bcp}${_bsuf}"
+        else
+          _new_rwbind="${_new_rwbind:+$_new_rwbind }$_spec"
+        fi
+      done
+      export MINC_RWBIND="$_new_rwbind"
+    fi
+
+    if [ -n "$_ov_name" ]; then
+      if [ -z "$_import_file" ] && "$MINCFARM" dir "$_ov_name" > /dev/null 2>&1; then
+        _existing=$("$MINCFARM" dir "$_ov_name")
+        if [ "$_existing" != "$_cdir" ]; then
+          echo "Error: container name '$_ov_name' is already in use." 1>&2
+          exit 1
+        fi
+      fi
+      export MINC_UTSNAME="$_ov_name"
+      printf "%s\n" "$_ov_name" > "$_cdir/utsname"
+    fi
+
+    if [ -d "$_ckpt_dir/storage" ]; then
+      rm_rf_safe "$_cdir/storage"
+      cp_a_safe "$_ckpt_dir/storage" "$_cdir/storage"
+    fi
+    if [ -f "$_ckpt_dir/log" ] && { [ -d "$_ckpt_dir/storage" ] || [ ! -f "$_cdir/log" ]; }; then
+      cp -p "$_ckpt_dir/log" "$_cdir/log"
+    elif [ ! -f "$_cdir/log" ]; then
+      : > "$_cdir/log"
+    fi
+
+    rm_rf_safe "$_cdir/work"
+    mkdir -p "$_cdir/work" "$_cdir/root"
+    rm -f "$_cdir/pid" "$_cdir/uml-restore.ok"
+
+    export MINC_TMPDIR="$_cdir"
+    export MINC_BACKGROUND=":;: 'Exit.';:"
+    export MINC_KEEPDIR=1
+    export MINC_QEMU=1
+    export MINC_ARCH=um
+    export MINC_UML_RESTORE="$_ckpt_dir"
+
+    :;: 'Launch minc-exec supervisor in background for UML hibernation restore';:
+    setsid "$MINCEXEC" 1>> "$_cdir/log" 2>> "$_cdir/debug" < /dev/null &
+    _sup_pid=$!
+
+    _tries=0
+    while [ "$_tries" -lt 300 ]; do
+      if [ -f "$_cdir/uml-restore.ok" ]; then
+        rm -f "$_cdir/uml-restore.ok"
+        _new_pid=""
+        [ -s "$_cdir/pid" ] && _new_pid=$(cat "$_cdir/pid")
+        echo "Restored $_target ($_ckpt_name, backend=uml)${_new_pid:+ pid=$_new_pid}"
+        return 0
+      fi
+      if ! kill -0 "$_sup_pid" 2>/dev/null; then
+        echo "Error: UML restore failed for $_target ($_ckpt_name)." 1>&2
+        if [ -f "$_cdir/debug" ]; then
+          tail -n 30 "$_cdir/debug" 1>&2 ||:
+        fi
+        exit 1
+      fi
+      sleep 0.05 2>/dev/null || sleep 1
+      _tries=$((_tries + 1))
+    done
+
+    echo "Error: timed out waiting for UML restore of $_target. See $_cdir/debug" 1>&2
+    exit 1
   fi
 
   check_criu_privilege || exit 1
@@ -1335,6 +1667,7 @@ cmd_migrate_internal() {
       _has_rsync=0
       command -v rsync > /dev/null 2>&1 && _has_rsync=1
       _eff_dir=$(resolve_effective_mincs_dir)
+      _vml_um_sha=$(uml_vmlinuz_sha256)
       printf "arch=%s\n" "$(shell_quote "$(uname -m)")"
       printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
       printf "uid=%s\n" "$(shell_quote "$(id -u)")"
@@ -1343,6 +1676,7 @@ cmd_migrate_internal() {
       printf "dirty_track=%s\n" "$(shell_quote "$_dirty")"
       printf "rsync=%s\n" "$(shell_quote "$_has_rsync")"
       printf "mincs_dir=%s\n" "$(shell_quote "$_eff_dir")"
+      printf "vmlinuz_um_sha256=%s\n" "$(shell_quote "$_vml_um_sha")"
       ;;
     has-layers)
       while IFS= read -r _lid; do
@@ -1456,6 +1790,7 @@ cmd_migrate_internal() {
           validate_ckpt_name "$_ckpt_name" || exit 1
           mkdir -p "$_cdir/checkpoints/$_ckpt_name"
           rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/criu"
+          rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/uml"
           tar_extract_gz - "$_cdir/checkpoints/$_ckpt_name"
           ;;
         *)
@@ -1680,14 +2015,10 @@ $_cp	$_hp"
     exit 1
   fi
 
-  # Verify container config is eligible for CRIU migration
-  (
+  # Verify container config is eligible for CRIU or UML migration
+  _mig_backend=$( (
     # shellcheck disable=SC1090,SC1091
     . "$_cdir/settings"
-    if [ -n "${MINC_QEMU:-}" ]; then
-      echo "Error: QEMU/UML containers are not supported for CRIU migration." 1>&2
-      exit 1
-    fi
     if [ -z "${MINC_BACKGROUND:-}" ]; then
       echo "Error: only background (-B) containers can be migrated." 1>&2
       exit 1
@@ -1696,10 +2027,24 @@ $_cp	$_hp"
       echo "Error: ephemeral containers without -k/-t cannot be migrated." 1>&2
       exit 1
     fi
-  ) || exit 1
+    if [ -n "${MINC_QEMU:-}" ]; then
+      if [ "${MINC_ARCH:-}" = "um" ]; then
+        printf "uml\n"
+      else
+        echo "Error: QEMU containers are not supported for migration yet (use --um for rootless UML migration)." 1>&2
+        exit 1
+      fi
+    else
+      printf "criu\n"
+    fi
+  ) ) || exit 1
 
-  check_criu_privilege || exit 1
-  _criu=$(resolve_criu) || exit 1
+  if [ "$_mig_backend" = "criu" ]; then
+    check_criu_privilege || exit 1
+    _criu=$(resolve_criu) || exit 1
+  else
+    _criu=""
+  fi
 
   _ssh_bin=${MINC_SSH_BIN:-ssh}
   if [ -z "${MINC_SSH_BIN:-}" ]; then
@@ -1779,12 +2124,13 @@ $_cp	$_hp"
   _r_dirty=0
   _r_rsync=0
   _r_mincs_dir=""
+  _r_vml_um_sha=""
   _probe_vals=$( (
-    arch=""; kernel=""; uid=""; criu=""; criu_ok="0"; dirty_track="0"; rsync="0"; mincs_dir=""
+    arch=""; kernel=""; uid=""; criu=""; criu_ok="0"; dirty_track="0"; rsync="0"; mincs_dir=""; vmlinuz_um_sha256=""
     # shellcheck disable=SC1090,SC1091
     . "$_probe_file"
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-      "$arch" "$kernel" "$uid" "$criu" "$criu_ok" "$dirty_track" "$rsync" "$mincs_dir"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+      "$arch" "$kernel" "$uid" "$criu" "$criu_ok" "$dirty_track" "$rsync" "$mincs_dir" "$vmlinuz_um_sha256"
   ) )
   _r_arch=$(printf "%s" "$_probe_vals" | cut -f1)
   _r_kernel=$(printf "%s" "$_probe_vals" | cut -f2)
@@ -1794,31 +2140,46 @@ $_cp	$_hp"
   _r_dirty=$(printf "%s" "$_probe_vals" | cut -f6)
   _r_rsync=$(printf "%s" "$_probe_vals" | cut -f7)
   _r_mincs_dir=$(printf "%s" "$_probe_vals" | cut -f8)
+  _r_vml_um_sha=$(printf "%s" "$_probe_vals" | cut -f9)
 
   _l_arch=$(uname -m)
   if [ "$_r_arch" != "$_l_arch" ]; then
     echo "Error: architecture mismatch: source=$_l_arch destination=$_r_arch." 1>&2
     exit 1
   fi
-  if [ "${_r_criu_ok:-0}" -ne 1 ]; then
-    echo "Error: CRIU is missing or failed 'criu check' on destination '$_host' (see docs/migration.md)." 1>&2
-    exit 1
-  fi
-  if [ "${_r_uid:-1}" -ne 0 ] && [ -z "$_remote_criu" ] && [ -z "${MINC_CRIU_BIN:-}" ]; then
-    echo "Error: destination user on '$_host' has uid=$_r_uid (requires root or --remote-sudo; see docs/migration.md)." 1>&2
-    exit 1
-  fi
 
   _l_dirty=0
-  if "$_criu" check --feature mem_dirty_track > /dev/null 2>&1; then
-    _l_dirty=1
-  fi
-
   _eff_live=$_live
-  if [ "$_eff_live" -eq 1 ]; then
-    if [ "$_l_dirty" -ne 1 ] || [ "${_r_dirty:-0}" -ne 1 ]; then
-      echo "Warning: mem_dirty_track unsupported (local=$_l_dirty remote=$_r_dirty); falling back to --cold." 1>&2
+  if [ "$_mig_backend" = "uml" ]; then
+    _l_vml_um_sha=$(uml_vmlinuz_sha256)
+    if [ -z "$_r_vml_um_sha" ]; then
+      echo "Error: Ermine UML kernel (vmlinuz.um) is missing on destination '$_host'." 1>&2
+      exit 1
+    fi
+    if [ -n "$_l_vml_um_sha" ] && [ "$_r_vml_um_sha" != "$_l_vml_um_sha" ]; then
+      echo "Error: vmlinuz.um mismatch: source=$_l_vml_um_sha destination=$_r_vml_um_sha." 1>&2
+      exit 1
+    fi
+    if [ "$_eff_live" -eq 1 ]; then
       _eff_live=0
+    fi
+  else
+    if [ "${_r_criu_ok:-0}" -ne 1 ]; then
+      echo "Error: CRIU is missing or failed 'criu check' on destination '$_host' (see docs/migration.md)." 1>&2
+      exit 1
+    fi
+    if [ "${_r_uid:-1}" -ne 0 ] && [ -z "$_remote_criu" ] && [ -z "${MINC_CRIU_BIN:-}" ]; then
+      echo "Error: destination user on '$_host' has uid=$_r_uid (requires root or --remote-sudo; see docs/migration.md)." 1>&2
+      exit 1
+    fi
+    if "$_criu" check --feature mem_dirty_track > /dev/null 2>&1; then
+      _l_dirty=1
+    fi
+    if [ "$_eff_live" -eq 1 ]; then
+      if [ "$_l_dirty" -ne 1 ] || [ "${_r_dirty:-0}" -ne 1 ]; then
+        echo "Warning: mem_dirty_track unsupported (local=$_l_dirty remote=$_r_dirty); falling back to --cold." 1>&2
+        _eff_live=0
+      fi
     fi
   fi
 
@@ -1866,9 +2227,15 @@ $_rev_layers"
     _miss_cnt=0
     [ -n "$_missing_layers" ] && _miss_cnt=$(printf "%s\n" "$_missing_layers" | wc -l)
     printf "Migration preflight OK:\n"
-    printf "  source: %s (%s, arch=%s, dirty_track=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch" "$_l_dirty"
-    printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, criu=%s, dirty_track=%s, mincs_dir=%s)\n" \
-      "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_criu" "$_r_dirty" "$_r_mincs_dir"
+    if [ "$_mig_backend" = "uml" ]; then
+      printf "  source: %s (%s, backend=uml, arch=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch"
+      printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, backend=uml, mincs_dir=%s)\n" \
+        "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_mincs_dir"
+    else
+      printf "  source: %s (%s, arch=%s, dirty_track=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch" "$_l_dirty"
+      printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, criu=%s, dirty_track=%s, mincs_dir=%s)\n" \
+        "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_criu" "$_r_dirty" "$_r_mincs_dir"
+    fi
     printf "  mode:   %s, sync=%s, missing_layers=%s\n" "$_mode_str" "$_eff_sync" "$_miss_cnt"
     return 0
   fi
@@ -2013,7 +2380,7 @@ $_rev_layers"
   _meta_stage="$_mig_tmp/meta_stage"
   _ckpt_stage="$_mig_tmp/ckpt_stage"
   mkdir -p "$_meta_stage" "$_ckpt_stage"
-  for _f in settings baseid resolv.conf hosts; do
+  for _f in settings baseid resolv.conf hosts vm.meta run.sh; do
     [ -f "$_cdir/$_f" ] && cp -p "$_cdir/$_f" "$_meta_stage/$_f"
   done
   if [ -f "$_ckpt_dir/log" ]; then
@@ -2022,7 +2389,11 @@ $_rev_layers"
   elif [ -f "$_cdir/log" ]; then
     cp -p "$_cdir/log" "$_meta_stage/log"
   fi
-  cp -a "$_ckpt_dir/criu" "$_ckpt_stage/criu"
+  if [ "$_mig_backend" = "uml" ]; then
+    cp -a "$_ckpt_dir/uml" "$_ckpt_stage/uml"
+  else
+    cp -a "$_ckpt_dir/criu" "$_ckpt_stage/criu"
+  fi
   [ -f "$_ckpt_dir/ext-mounts" ] && cp -p "$_ckpt_dir/ext-mounts" "$_ckpt_stage/ext-mounts"
   [ -f "$_ckpt_dir/meta" ] && cp -p "$_ckpt_dir/meta" "$_ckpt_stage/meta"
 
