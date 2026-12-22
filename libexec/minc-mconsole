@@ -1,0 +1,162 @@
+#!/bin/sh
+# minc-mconsole : Pure POSIX client for User-Mode Linux mconsole v2 sockets
+#
+# Copyright (C) 2026 Masami Hiramatsu <masami.hiramatsu@gmail.com>
+# This program is released under the MIT License, see LICENSE.
+#
+# Speaks the UML mconsole v2 AF_UNIX SOCK_DGRAM protocol directly so MINCS
+# does not require the legacy uml-utilities (uml_mconsole) package.
+
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
+
+if [ $# -lt 2 ]; then
+  echo "Usage: $0 <mconsole_socket> <command> [args...]" 1>&2
+  exit 1
+fi
+
+SOCK=$1
+shift 1
+CMD=$*
+
+if [ ! -S "$SOCK" ]; then
+  echo "Error: UML mconsole socket not found: $SOCK" 1>&2
+  exit 1
+fi
+
+# Format a 32-bit unsigned integer as 4 little-endian octal-escaped bytes
+# suitable for POSIX printf '%b'.
+u32_le_octal() { # val
+  _v=$1
+  _b0=$(( _v & 255 ))
+  _b1=$(( (_v >> 8) & 255 ))
+  _b2=$(( (_v >> 16) & 255 ))
+  _b3=$(( (_v >> 24) & 255 ))
+  printf '\\%03o\\%03o\\%03o\\%03o' "$_b0" "$_b1" "$_b2" "$_b3"
+}
+
+send_via_socat() {
+  _cmd_len=${#CMD}
+  if [ "$_cmd_len" -ge 512 ]; then
+    echo "Error: mconsole command exceeds 511 bytes" 1>&2
+    return 1
+  fi
+
+  _tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-mc-XXXXXX")
+  _cli="$_tmp/c.sock"
+  _rep="$_tmp/reply.bin"
+  trap 'rm -rf "$_tmp"' EXIT
+
+  # Header: magic=0xcafebabe (LE), version=2 (LE), len=_cmd_len (LE)
+  _len_oct=$(u32_le_octal "$_cmd_len")
+
+  :;: 'Send UML mconsole v2 datagram via socat UNIX-SENDTO';:
+  # shellcheck disable=SC2059
+  printf '\276\272\376\312\002\000\000\000'"$_len_oct"'%s' "$CMD" \
+    | socat -t 30 - "UNIX-SENDTO:${SOCK},bind=${_cli}" > "$_rep" 2>/dev/null &
+  _spid=$!
+
+  # Wait until the full reply datagram arrives (up to 30s for checkpoint)
+  _w=0
+  while [ "$_w" -lt 600 ]; do
+    if [ -s "$_rep" ]; then
+      _sz=$(wc -c < "$_rep")
+      if [ "$_sz" -ge 12 ]; then
+        _rlen=$(od -An -tu4 -j8 -N4 "$_rep" | awk '{print $1}')
+        if [ "$_sz" -ge $((12 + _rlen)) ]; then
+          break
+        fi
+      fi
+    fi
+    if ! kill -0 "$_spid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+    _w=$((_w + 1))
+  done
+  kill "$_spid" 2>/dev/null ||:
+  wait "$_spid" 2>/dev/null ||:
+
+  if [ ! -s "$_rep" ]; then
+    rm -rf "$_tmp"
+    trap - EXIT
+    echo "Error: no reply from UML mconsole socket $SOCK" 1>&2
+    return 1
+  fi
+
+  # Extract 32-bit LE err (bytes 0..3) and len (bytes 8..11)
+  _err=$(od -An -tu4 -N4 "$_rep" | awk '{print $1}')
+  _rlen=$(od -An -tu4 -j8 -N4 "$_rep" | awk '{print $1}')
+  _msg=
+  if [ "${_rlen:-0}" -gt 1 ]; then
+    _msg=$(dd if="$_rep" bs=1 skip=12 count=$((_rlen - 1)) 2>/dev/null | tr -d '\000')
+  fi
+  rm -rf "$_tmp"
+  trap - EXIT
+
+  if [ -n "$_msg" ]; then
+    printf "%s\n" "$_msg"
+  fi
+  if [ "${_err:-1}" -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+send_via_python3() {
+  python3 - "$SOCK" "$CMD" << 'PY'
+import os, socket, struct, sys, tempfile
+
+sock_path = sys.argv[1]
+cmd = sys.argv[2].encode("utf-8")
+if len(cmd) >= 512:
+    sys.stderr.write("Error: mconsole command exceeds 511 bytes\n")
+    sys.exit(1)
+
+tmpdir = tempfile.mkdtemp(prefix="minc-mc-", dir=os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+cli_path = os.path.join(tmpdir, "c.sock")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(30.0)
+try:
+    s.bind(cli_path)
+    pkt = struct.pack("<III", 0xCAFEBABE, 2, len(cmd)) + cmd
+    s.sendto(pkt, sock_path)
+    out = []
+    err_seen = 0
+    while True:
+        data, _ = s.recvfrom(1024)
+        if len(data) < 12:
+            sys.exit(1)
+        err, more, length = struct.unpack("<III", data[:12])
+        if err:
+            err_seen = 1
+        msg = data[12:12 + length].rstrip(b"\x00").decode("utf-8", "replace")
+        out.append(msg)
+        if not more:
+            text = "".join(out)
+            if text:
+                print(text)
+            sys.exit(1 if err_seen else 0)
+finally:
+    s.close()
+    try:
+        os.unlink(cli_path)
+    except OSError:
+        pass
+    try:
+        os.rmdir(tmpdir)
+    except OSError:
+        pass
+PY
+}
+
+if command -v socat > /dev/null 2>&1 && command -v od > /dev/null 2>&1; then
+  send_via_socat
+elif command -v python3 > /dev/null 2>&1; then
+  send_via_python3
+elif command -v uml_mconsole > /dev/null 2>&1; then
+  uml_mconsole "$SOCK" "$CMD"
+else
+  echo "Error: UML mconsole client requires 'socat', 'python3', or 'uml_mconsole'." 1>&2
+  exit 1
+fi

@@ -67,6 +67,11 @@ TRAPCMD=${MINC_BACKGROUND:-}
 cleanup_exec() {
   _rc=$?
   rm -f "$MINC_TMPDIR/pid"
+  if [ -s "$MINC_TMPDIR/vm.sockdir" ]; then
+    _vsock=$(cat "$MINC_TMPDIR/vm.sockdir" 2>/dev/null ||:)
+    [ -n "$_vsock" ] && rm -rf "$_vsock" 2>/dev/null ||:
+    rm -f "$MINC_TMPDIR/vm.sockdir"
+  fi
   if [ -n "$TRAPCMD" ]; then
     eval "$TRAPCMD"
   fi
@@ -115,7 +120,11 @@ if [ -n "${MINC_QEMU:-}" ]; then
     setmincip "$MINC_NETNSIF"
     _vm_netif=eth0
     [ "${MINC_ARCH:-}" = "um" ] && _vm_netif=vec0
-    export MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::${_vm_netif}::8.8.8.8:"
+    if [ -n "${MINC_UML_RESTORE:-}" ]; then
+      export MINC_KERNEL_OPT=""
+    else
+      export MINC_KERNEL_OPT="ip=$MINC_IP::$MINC_GWIP:$MINC_NETMASK::${_vm_netif}::8.8.8.8:"
+    fi
     echo "$MINC_IP" > "$MINC_TMPDIR/ipv4"
     :;: 'We do NOT use NETNS for QEMU mode';:
     MINC_NETNS=
@@ -262,7 +271,13 @@ if [ -n "${MINC_CPUMASK:-}" ]; then
   taskset -ap "$MINC_CPUMASK" $$ > /dev/null
 fi
 
-CAGECMD=$("$MINCCAGE" --prepare $$)
+if [ -n "${MINC_QEMU:-}" ] && { [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; }; then
+  # In rootless VM mode, MINC_MEM_LIMIT sizes the VM's RAM directly (QEMU -m /
+  # UML mem=) rather than requiring a delegated host Cgroup v2 subtree.
+  CAGECMD=""
+else
+  CAGECMD=$("$MINCCAGE" --prepare $$)
+fi
 if [ -n "$CAGECMD" ]; then
   TRAPCMD="$CAGECMD;$TRAPCMD"
   :;: 'Setup a "cage" for the container';:
@@ -404,8 +419,12 @@ if [ "$ROOTLESS_NET" = "pasta" ]; then
     # For rootless UML, attach pasta as an unconfigured L2 TAP (umlnet0) with
     # a fixed guest subnet (10.0.2.100/24 via 10.0.2.2) so minc-moult can
     # bridge it to a veth pair for UML's vec0:transport=raw with zero DHCP lag.
+    # Pass --no-splice so inbound host -p forwards go through the L2 TAP to the
+    # UML guest (10.0.2.100) rather than splicing to the outer netns loopback,
+    # and seed --ns-mac-addr to match UML vec0's deterministic MAC so inbound
+    # connections work immediately (including right after checkpoint restore).
     export MINC_UML_NET=pasta
-    _pasta_mode="-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2"
+    _pasta_mode="-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2 --ns-mac-addr 02:55:4d:4c:00:01 --no-splice -4"
   else
     _pasta_mode="--config-net"
   fi

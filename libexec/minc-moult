@@ -214,15 +214,21 @@ minc_moult() { # arch virtdir kernel_opt
       _con1="con1=null,fd:1"
     fi
 
-    # Keep UML mconsole/umid directory out of $HOME/.uml and under UNIX_PATH_MAX.
-    _uml_dir=
-    _uml_dir_tmp=0
-    if [ "${#2}" -le 70 ]; then
-      _uml_dir="$2/.uml"
-      mkdir -p "$_uml_dir"
-    else
-      _uml_dir=$(mktemp -d /tmp/minc-uml-XXXXXX)
-      _uml_dir_tmp=1
+    # Keep UML mconsole/umid directory short (< UNIX_PATH_MAX=108) and record
+    # its path in $2/vm.sockdir so marten checkpoint can locate <dir>/vm/mconsole.
+    _uml_dir=$(mktemp -d "/tmp/minc-uml-XXXXXX")
+    _uml_dir_tmp=1
+    printf "%s\n" "$_uml_dir" > "$2/vm.sockdir"
+
+    # Persist UML runtime parameters for restore compatibility validation.
+    if [ -z "${MINC_UML_RESTORE:-}" ]; then
+      _vmlinuz_sha=$(sha256sum "$ERMINEDIR/vmlinuz.$ARCH" 2>/dev/null | awk '{print $1}' ||:)
+      {
+        printf "vm_mem='%s'\n" "$VM_MEM"
+        printf "vmlinuz_sha256='%s'\n" "$_vmlinuz_sha"
+        printf "um_seccomp='%s'\n" "${MINC_UM_SECCOMP:-}"
+        printf "um_ncpus='%s'\n" "${MINC_UM_NCPUS:-}"
+      } > "$2/vm.meta"
     fi
 
     # Configure UML vector networking (CONFIG_UML_NET_VECTOR):
@@ -237,7 +243,7 @@ minc_moult() { # arch virtdir kernel_opt
       [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
       _um_net="vec0:transport=tap,ifname=${MINC_NETNSIF:-umltap0},ifup=${LIBEXEC}/ermine-ifup,gro=1"
     elif [ "${MINC_UML_NET:-}" = "pasta" ] || [ "${MINC_UML_NET:-}" = "slirp4netns" ]; then
-      :;: 'Setup rootless UML vector raw veth bridged to unprivileged netns peer';:
+      :;: 'Setup rootless UML vector raw directly on unprivileged netns TAP';:
       _peer_if=umlnet0
       [ "$MINC_UML_NET" = "slirp4netns" ] && _peer_if=tap0
       _tries=0
@@ -246,15 +252,19 @@ minc_moult() { # arch virtdir kernel_opt
         _tries=$((_tries + 1))
       done
       if ip link show "$_peer_if" > /dev/null 2>&1; then
-        ip link add umlbr0 type bridge
-        ip link set umlbr0 up
+        # Disable IPv6 on the outer TAP so the outer netns does not emit
+        # Router Solicitations that could overwrite pasta's learned guest MAC.
+        if [ -w "/proc/sys/net/ipv6/conf/$_peer_if/disable_ipv6" ]; then
+          printf "1\n" > "/proc/sys/net/ipv6/conf/$_peer_if/disable_ipv6" 2>/dev/null ||:
+        fi
         ip link set "$_peer_if" up
-        ip link set "$_peer_if" master umlbr0
-        ip link add umlv0 type veth peer name umlv1
-        ip link set umlv0 up
-        ip link set umlv0 master umlbr0
-        ip link set umlv1 up
-        _um_net="vec0:transport=raw,ifname=umlv1,gro=1 ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:"
+        if [ -n "${MINC_UML_RESTORE:-}" ]; then
+          # Restored kernel already has 10.0.2.100/24 & default route configured;
+          # omit ip= so ip_auto_config does not race before uml_try_restore().
+          _um_net="vec0:transport=raw,ifname=$_peer_if,mac=02:55:4d:4c:00:01,gro=1"
+        else
+          _um_net="vec0:transport=raw,ifname=$_peer_if,mac=02:55:4d:4c:00:01,gro=1 ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:"
+        fi
       fi
     fi
 
@@ -268,6 +278,9 @@ minc_moult() { # arch virtdir kernel_opt
     fi
     if [ -n "${MINC_UM_SECCOMP:-}" ]; then
       _um_extra="$_um_extra seccomp=$MINC_UM_SECCOMP"
+    fi
+    if [ -n "${MINC_UML_RESTORE:-}" ]; then
+      _um_extra="$_um_extra uml_restore=${MINC_UML_RESTORE}/uml/vmstate.img uml_restore_ready=$2/uml-restore.ok"
     fi
 
     # Avoid spurious UML warnings if host TMPDIR points to a non-tmpfs directory
@@ -286,9 +299,10 @@ minc_moult() { # arch virtdir kernel_opt
     # shellcheck disable=SC2086
     $_um_env "$ERMINEDIR/vmlinuz.$ARCH" "mem=$VM_MEM" \
       "initrd=$ERMINEDIR/initramfs.$ARCH" "hostfs=$2" \
-      "uml_dir=$_uml_dir" \
+      "uml_dir=$_uml_dir" "umid=vm" \
       con=null "$_con0" "$_con1" ssl=null \
       $_um_net $_um_extra $3 minc.fs=hostfs console=tty0 noreboot || _rc=$?
+    rm -f "$2/vm.sockdir"
     if [ "$_uml_dir_tmp" -eq 1 ]; then
       rm -rf "$_uml_dir"
     fi
