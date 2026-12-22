@@ -978,9 +978,9 @@ resolve_cross_compile() { # target_arch host_arch
 check_toolchain() {
   if [ "$ARCH" = "um" ]; then
     case "$HOSTARCH" in
-      x86_64|i[3456]86) ;;
+      x86_64|i[3456]86|aarch64|arm64) ;;
       *)
-        echo "Error: User-Mode Linux (ARCH=um) is only supported on x86/x86_64 hosts (current host: $HOSTARCH)." 1>&2
+        echo "Error: User-Mode Linux (ARCH=um) is only supported on x86/x86_64 and arm64/aarch64 hosts (current host: $HOSTARCH)." 1>&2
         exit 1
         ;;
     esac

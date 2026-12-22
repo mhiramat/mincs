@@ -124,7 +124,7 @@ rm -rf "$MOCK_LIBEXEC" "$MOCK_VIRT" "$LONG_VIRT" \
 
 # --- Part B: End-to-end UML micro-VM checks when Ermine UML image exists ---
 case "$(uname -m)" in
-  x86_64|i[3456]86) ;;
+  x86_64|i[3456]86|aarch64|arm64) ;;
   *) exit 0 ;;
 esac
 

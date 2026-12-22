@@ -210,6 +210,7 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
     - QEMU は user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
     - UML（`-n` / `-n pasta` / `-n slirp4netns`）は非特権 NetNS へ `pasta`（`-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2`）または `slirp4netns` を接続し、NetNS 内のブリッジ（`umlbr0`）経由で `veth` ペア（`umlv0`↔`umlv1`）と連結したうえで UML の `vec0:transport=raw,ifname=umlv1,gro=1`＋静的 `ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:` を構成します（DHCP 待ち不要・`/dev/net/tun` 不要）。`-n raw` では loopback のみの隔離構成となります。
 - **User-Mode Linux (`--um`) のコンソール分離とランタイム制御**:
+  - `x86`/`x86_64` および `arm64`/`aarch64` ホストに対応します（arm64 対応 UML カーネル使用時）。
   - カーネルコンソール `tty0`（quiet 時は `con0=null`、デバッグ／`testrun` 時は `con0=null,fd:2`）とコンテナ入出力用 `tty1`（対話 TTY 時は `con1=fd:0,fd:1`、非 TTY 時は UML `chan_kern.c` によるパイプ／ヒアドキュメント EOF 時の `fd:1` ハングアップを防ぐため `con1=null,fd:1`）を分離し、`con=null ssl=null noreboot` を付与して `reboot: Power down` や余分な pty 割当てを排除します。また `uml_dir` を `$HOME/.uml` 外かつ `UNIX_PATH_MAX` 以内に収め、非 tmpfs の `TMPDIR` 警告も回避します。
   - 任意の `MINC_UM_NCPUS`／`MINC_UM_SECCOMP` 指定に対応します（デフォルトは安全な単一 CPU `ptrace` モード、`ermine-breeder` でも `CONFIG_SMP` はアップストリーム既定どおり無効）。
   - ルートレス `/` 上の `fuse-overlayfs` で `/dev`, `/proc`, `/sys` が同一 `ino=1` に衝突して UML `hostfs_iget()` でエイリアス化される問題を防ぐため、`minc-coat` が `upperdir` に非 opaque な `dev`/`proc`/`sys`/`tmp` を事前作成します。
