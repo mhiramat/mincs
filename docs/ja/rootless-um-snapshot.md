@@ -19,10 +19,22 @@
    - `pasta`（`passt` パッケージ：ルートレスネットワークおよび `-p` ポート転送・ポート再バインドに使用）
    - `openssh-client` / `openssh-server`（および任意で `rsync`：ルートレス SSH コールドマイグレーションに使用）
 3. **Checkpoint 対応 Ermine UML カーネル（`libexec/ermine/vmlinuz.um` と `initramfs.um`）**:
-   - `topic/um-hibernation-smp`（または `topic/um-hibernation-up`）パッチ列を含む Linux `v7.4` ソース（`CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`）からビルドします：
+   - [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp) ブランチの Linux カーネルソースからビルドします（`ermine-breeder --arch um` が自動的に `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y` を有効化します）。
+   - MINCS リポジトリ直下に `ermine.config` を作成します（既存設定と分けたい場合は別ファイルにして `--config <file>` で指定できます）：
      ```sh
-     # initramfs.um と vmlinuz.um をビルド（またはビルド済み vmlinuz.um を libexec/ermine/ へ配置）
+     # ermine.config - ルートレス C/R 対応（UP + SMP）Ermine UML カーネルビルド設定
+     # Ref: https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp
+     LINUX_URL="https://github.com/mhiramat/linux.git"
+     LINUX_BRANCH="topic/um-hibernation-smp"
+     ```
+     *（ローカルにチェックアウト済みのツリーを使う場合は `LINUX_URL="file:/path/to/linux"` も指定できます。）*
+   - `ermine-breeder --arch um` を実行して `libexec/ermine/vmlinuz.um` と `libexec/ermine/initramfs.um` をビルドします：
+     ```sh
+     # 以前のビルドで work/linux が残っている場合は先に削除してください:
+     # rm -rf work/linux
      ./ermine-breeder --arch um
+     # 別の設定ファイルを使う場合:
+     # ./ermine-breeder --arch um --config ermine-um-ckpt.config
      ```
    - 配置した `vmlinuz.um` で Checkpoint（および SMP）機能が有効になっていることを確認します：
      ```sh
@@ -327,7 +339,7 @@ MINCS における主な利点：
 
 ## 5. カーネル実装概要（`arch/um` & `fs/hostfs`）
 
-### 5.1 パッチ列（ブランチ `mhiramat.org/topic/um-hibernation-checkpoint`）
+### 5.1 パッチ列（ブランチ [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp)）
 
 1. `PM: hibernate: guard enable_restore_image_protection() with CONFIG_ARCH_HAS_SET_MEMORY`
 2. `um: lds: add .data..nosave section and writable data bounds`

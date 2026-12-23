@@ -19,10 +19,22 @@ With a checkpoint-enabled `vmlinuz.um` kernel (`CONFIG_UML_CHECKPOINT=y`), ordin
    - `pasta` (`passt` package) for rootless networking and `-p` port forwarding / port rebinding
    - `openssh-client` / `openssh-server` (and optionally `rsync`) for rootless SSH cold migration
 3. **Checkpoint-enabled Ermine UML kernel (`libexec/ermine/vmlinuz.um` and `initramfs.um`)**:
-   - Build from a Linux kernel tree containing the `topic/um-hibernation-smp` (or `topic/um-hibernation-up`) patches (`CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`):
+   - Build from the [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp) Linux kernel branch (`ermine-breeder --arch um` automatically enables `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, and `CONFIG_UML_CHECKPOINT=y`).
+   - Create an `ermine.config` in the MINCS repository root (or pass a separate file via `--config <file>`):
      ```sh
-     # Build initramfs.um and vmlinuz.um (or copy a pre-built vmlinuz.um into libexec/ermine/)
+     # ermine.config - Build Ermine UML kernel with rootless C/R (UP + SMP)
+     # Ref: https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp
+     LINUX_URL="https://github.com/mhiramat/linux.git"
+     LINUX_BRANCH="topic/um-hibernation-smp"
+     ```
+     *(If you already have a local checkout of that branch, you can instead set `LINUX_URL="file:/path/to/linux"`.)*
+   - Run `ermine-breeder --arch um` to build `libexec/ermine/vmlinuz.um` and `libexec/ermine/initramfs.um`:
+     ```sh
+     # If work/linux already exists from a previous kernel tree, remove it first:
+     # rm -rf work/linux
      ./ermine-breeder --arch um
+     # Or with an explicit config file instead of ./ermine.config:
+     # ./ermine-breeder --arch um --config ermine-um-ckpt.config
      ```
    - Verify that your installed `vmlinuz.um` has checkpoint (and optional SMP) support enabled:
      ```sh
@@ -366,7 +378,7 @@ When checkpoint/restore is moved **inside `arch/um`**, five existing UML archite
 
 ## 6. Kernel Architecture (`arch/um` & `fs/hostfs`)
 
-### 6.1 Patch Series Structure (`mhiramat.org/topic/um-hibernation-checkpoint`)
+### 6.1 Patch Series Structure ([`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp))
 
 1. `PM: hibernate: guard enable_restore_image_protection() with CONFIG_ARCH_HAS_SET_MEMORY`
 2. `um: lds: add .data..nosave section and writable data bounds`
