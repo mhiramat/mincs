@@ -1262,8 +1262,29 @@ $_cp	$_hp"
     export MINC_DNS=
     export MINC_RWBIND=
     export MINC_MEM_LIMIT=
+    export MINC_CPUS=
+    export MINC_UM_NCPUS=
+    export MINC_UM_SECCOMP=
     # shellcheck disable=SC1090,SC1091
     . "$_cdir/settings"
+
+    # Fall back to vm.meta for UML CPU / seccomp parameters if not in settings
+    if [ -f "$_cdir/vm.meta" ]; then
+      _vmm_vals=$( (
+        um_ncpus=""; um_seccomp=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/vm.meta"
+        printf "%s\t%s\n" "$um_ncpus" "$um_seccomp"
+      ) )
+      _vmm_ncpus=$(printf "%s" "$_vmm_vals" | cut -f1)
+      _vmm_seccomp=$(printf "%s" "$_vmm_vals" | cut -f2)
+      if [ -z "${MINC_CPUS:-}" ] && [ -z "${MINC_UM_NCPUS:-}" ] && [ -n "$_vmm_ncpus" ]; then
+        export MINC_CPUS="$_vmm_ncpus"
+      fi
+      if [ -z "${MINC_UM_SECCOMP:-}" ] && [ -n "$_vmm_seccomp" ]; then
+        export MINC_UM_SECCOMP="$_vmm_seccomp"
+      fi
+    fi
 
     if [ "$(id -u)" -ne 0 ]; then
       export MINC_ROOTLESS=1

@@ -88,6 +88,9 @@ prepare_arch() { # arch
   HOSTARCH=$(uname -m)
   [ -z "$ARCH" ] && ARCH=$HOSTARCH
   NR_CPUS=$(nproc 2>/dev/null) || NR_CPUS=1
+  if [ -n "${MINC_CPUS:-}" ]; then
+    NR_CPUS=$MINC_CPUS
+  fi
   QEMU_OPT=${QEMU_OPT:-}
 
   case "$ARCH" in
@@ -220,14 +223,20 @@ minc_moult() { # arch virtdir kernel_opt
     _uml_dir_tmp=1
     printf "%s\n" "$_uml_dir" > "$2/vm.sockdir"
 
+    _um_ncpus=${MINC_CPUS:-${MINC_UM_NCPUS:-}}
+    _um_seccomp=${MINC_UM_SECCOMP:-}
+    if [ -n "$_um_ncpus" ] && [ "$_um_ncpus" -gt 1 ] && [ -z "$_um_seccomp" ]; then
+      _um_seccomp="auto"
+    fi
+
     # Persist UML runtime parameters for restore compatibility validation.
     if [ -z "${MINC_UML_RESTORE:-}" ]; then
       _vmlinuz_sha=$(sha256sum "$ERMINEDIR/vmlinuz.$ARCH" 2>/dev/null | awk '{print $1}' ||:)
       {
         printf "vm_mem='%s'\n" "$VM_MEM"
         printf "vmlinuz_sha256='%s'\n" "$_vmlinuz_sha"
-        printf "um_seccomp='%s'\n" "${MINC_UM_SECCOMP:-}"
-        printf "um_ncpus='%s'\n" "${MINC_UM_NCPUS:-}"
+        printf "um_seccomp='%s'\n" "$_um_seccomp"
+        printf "um_ncpus='%s'\n" "$_um_ncpus"
       } > "$2/vm.meta"
     fi
 
@@ -270,14 +279,11 @@ minc_moult() { # arch virtdir kernel_opt
 
     # Optional UML SMP / seccomp tuning (default remains safe ptrace, 1 CPU).
     _um_extra=
-    if [ -n "${MINC_UM_NCPUS:-}" ]; then
-      _um_extra="$_um_extra ncpus=$MINC_UM_NCPUS"
-      if [ "$MINC_UM_NCPUS" -gt 1 ] && [ -z "${MINC_UM_SECCOMP:-}" ]; then
-        _um_extra="$_um_extra seccomp=auto"
-      fi
+    if [ -n "$_um_ncpus" ]; then
+      _um_extra="$_um_extra ncpus=$_um_ncpus"
     fi
-    if [ -n "${MINC_UM_SECCOMP:-}" ]; then
-      _um_extra="$_um_extra seccomp=$MINC_UM_SECCOMP"
+    if [ -n "$_um_seccomp" ]; then
+      _um_extra="$_um_extra seccomp=$_um_seccomp"
     fi
     if [ -n "${MINC_UML_RESTORE:-}" ]; then
       _um_extra="$_um_extra uml_restore=${MINC_UML_RESTORE}/uml/vmstate.img uml_restore_ready=$2/uml-restore.ok"

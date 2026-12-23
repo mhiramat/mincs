@@ -39,6 +39,7 @@ usage() { # [error messages]
   echo "    -n or --net	[MODE]	Use network namespace and specify mode"
   echo "                        MODE: raw[,interface] dens pasta slirp4netns"
   echo "    -c or --cpu MASK	Set CPU mask"
+  echo "    --cpus N		Set number of virtual CPUs for --um/--qemu (default: 1 for --um)"
   echo "    -b or --bind HOSTPATH[:PATH[:ro]]"
   echo "        		Bind HOSTPATH to PATH in container (append :ro for read-only)"
   echo "    -e or --env KEY=VAL	Set environment variable inside container"
@@ -152,6 +153,7 @@ export MINC_DEBUG_PREFIX=
 export MINC_RWBIND=
 export MINC_OPT_PTY=
 export MINC_CPUMASK=
+export MINC_CPUS=
 export MINC_NETNS=
 export MINC_NETMODE=
 export MINC_DEBUG=
@@ -334,6 +336,16 @@ $_env_entry"
   --cpu|-c) # Use CPU mask
     [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
     MINC_CPUMASK="$1"
+    shift 1
+    ;;
+  --cpus) # Number of virtual CPUs (--um / --qemu)
+    [ $# -eq 0 ] && usage "Error: $cmd requires an argument"
+    case "$1" in
+      ''|*[!0-9]*|0)
+        usage "Error: --cpus requires a positive integer (got '$1')"
+        ;;
+    esac
+    export MINC_CPUS="$1"
     shift 1
     ;;
   --mem-limit) # memory limitation by cgroups

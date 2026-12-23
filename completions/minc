@@ -135,7 +135,7 @@ _minc() {
     cword=$COMP_CWORD
   fi
 
-  local opts="-h --help -k --keep -t --tempdir -D --direct -r --rootdir -X --X11 -n --net -c --cpu -b --bind -e --env -w --workdir --readonly --no-new-privs -p --port --dns -B --background --name --user --usedev --debugfs --nocaps --pivot --mem-limit --mem-swap --mem-kmem --cpu-shares --cpu-quota --pid-max --cross --arch --nopriv --qemu --um --ftrace --debug"
+  local opts="-h --help -k --keep -t --tempdir -D --direct -r --rootdir -X --X11 -n --net -c --cpu --cpus -b --bind -e --env -w --workdir --readonly --no-new-privs -p --port --dns -B --background --name --user --usedev --debugfs --nocaps --pivot --mem-limit --mem-swap --mem-kmem --cpu-shares --cpu-quota --pid-max --cross --arch --nopriv --qemu --um --ftrace --debug"
   local arches="x86_64 amd64 i386 arm armhf armel arm64 aarch64 ppc64le riscv64 loongarch64 s390x"
   local caps="sys_admin net_raw net_admin sys_ptrace sys_module sys_boot sys_time sys_rawio mknod dac_override setuid setgid chown audit_write kill"
 
@@ -143,7 +143,7 @@ _minc() {
   local i=1 next
   while (( i < cword )); do
     case "${words[i]}" in
-      -t|--tempdir|-r|--rootdir|-c|--cpu|-b|--bind|-e|--env|-w|--workdir|-p|--port|--dns|--name|--user|--nocaps|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max|--cross|--arch|--nopriv|--ftrace)
+      -t|--tempdir|-r|--rootdir|-c|--cpu|--cpus|-b|--bind|-e|--env|-w|--workdir|-p|--port|--dns|--name|--user|--nocaps|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max|--cross|--arch|--nopriv|--ftrace)
         i=$((i + 2))
         continue
         ;;
@@ -252,7 +252,7 @@ _minc() {
       mapfile -t COMPREPLY < <(compgen -e -S '=' -- "$cur")
       return 0
       ;;
-    -c|--cpu|-p|--port|--dns|--name|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max)
+    -c|--cpu|--cpus|-p|--port|--dns|--name|--mem-limit|--mem-swap|--mem-kmem|--cpu-shares|--cpu-quota|--pid-max)
       return 0
       ;;
   esac
