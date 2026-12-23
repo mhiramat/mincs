@@ -19,22 +19,25 @@ With a checkpoint-enabled `vmlinuz.um` kernel (`CONFIG_UML_CHECKPOINT=y`), ordin
    - `pasta` (`passt` package) for rootless networking and `-p` port forwarding / port rebinding
    - `openssh-client` / `openssh-server` (and optionally `rsync`) for rootless SSH cold migration
 3. **Checkpoint-enabled Ermine UML kernel (`libexec/ermine/vmlinuz.um` and `initramfs.um`)**:
-   - Build from a Linux kernel tree containing the `um-hibernation-checkpoint` patches (`CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`):
+   - Build from a Linux kernel tree containing the `topic/um-hibernation-smp` (or `topic/um-hibernation-up`) patches (`CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`):
      ```sh
      # Build initramfs.um and vmlinuz.um (or copy a pre-built vmlinuz.um into libexec/ermine/)
      ./ermine-breeder --arch um
      ```
-   - Verify that your installed `vmlinuz.um` has checkpoint support enabled:
+   - Verify that your installed `vmlinuz.um` has checkpoint (and optional SMP) support enabled:
      ```sh
-     ./libexec/ermine/vmlinuz.um --showconfig | grep -E '^CONFIG_(HIBERNATION|UML_CHECKPOINT)='
+     ./libexec/ermine/vmlinuz.um --showconfig | grep -E '^CONFIG_(SMP|NR_CPUS|HOTPLUG_CPU|HIBERNATION|UML_CHECKPOINT)='
      # Expected output:
+     # CONFIG_SMP=y
+     # CONFIG_NR_CPUS=8
+     # CONFIG_HOTPLUG_CPU=y
      # CONFIG_HIBERNATION=y
      # CONFIG_UML_CHECKPOINT=y
      ```
 4. **Container eligibility**:
    - Started with `--um` and background mode (`-B` / `--background`)
    - Backed by a persistent container directory (`marten` image `-r <image>`, or explicit `-k` / `-t <dir>`)
-   - Uniprocessor (`!CONFIG_SMP`, the Phase 1 default)
+   - Default `--cpus 1` uses safe `ptrace` isolation; pass `--cpus N` (`N >= 2`) for SMP mode (automatically enables UML `seccomp=auto` — note that UML's seccomp mode is intended for trusted workloads as host `physmem` isolation is weaker than `ptrace`).
 
 > **Tip (`--mem-limit`)**: In rootless `--um` mode, `--mem-limit 128M` (or `256M`) sizes UML's guest RAM (`mem=128M`) directly without requiring delegated host Cgroup v2 permissions. Smaller RAM sizes make checkpoint/restore even faster while keeping memory footprint minimal.
 
@@ -235,6 +238,29 @@ marten migrate --cold \
 #   --remote-mincs-dir DIR  Override destination MINCS_DIR
 ```
 
+### 1.7 Example 6: Multi-CPU SMP Checkpoint/Restore (`--cpus N`)
+
+When `vmlinuz.um` is built with `CONFIG_SMP=y` (the `ermine-breeder --arch um` default on multi-core hosts, setting `CONFIG_NR_CPUS = min(nproc, 8)`), pass `--cpus N` to run a multi-vCPU rootless UML container. `minc` automatically enables `seccomp=auto` for `N > 1` and persists both CPU count and seccomp mode across `marten checkpoint` / `marten restore`:
+
+```sh
+# Launch a 2-vCPU rootless UML container
+minc --um --cpus 2 -r alpine -B --name worker --mem-limit 128M sh -c '
+  echo "CPUs=$(nproc)"
+  i=0
+  while true; do
+    i=$((i + 1))
+    echo "TICK=$i NPROC=$(nproc)"
+    sleep 1
+  done
+'
+
+# Checkpoint (parks secondary CPUs via CPU hotplug, saves LZ4 snapshot) and restore
+marten checkpoint --leave-running worker snap1
+marten checkpoint worker
+marten restore worker
+marten logs worker
+```
+
 ---
 
 ## 2. Motivation & Strategic Positioning
@@ -260,20 +286,19 @@ Key benefits for MINCS:
 
 ## 3. Scope & Roadmap
 
-### Phase 1 (Implemented)
-1. **Kernel Strategy (Policy A — Upstreamable Hibernation Core)**:
-   - `ARCH_HIBERNATION_POSSIBLE` and `kernel/power/snapshot.c` integration in `arch/um`, plus a host-file direct checkpoint/restore path (`mconsole checkpoint` + `uml_restore=`) requiring **no guest swap partition**.
-   - Developed on branch `mhiramat.org/topic/um-hibernation-checkpoint` based on **`mhiramat.org/topic/um-fix-free-irq`** (Linux 7.4-rc7 + IRQ/channel RCU & workqueue fixes).
+### Implemented (UP + SMP)
+1. **Kernel Strategy (Policy A — Upstreamable 3-Tier Branch Stack on `v7.4`)**:
+   - `topic/um-fixes`: Standalone upstream bugfixes (RCU IRQ free, deferred channel IRQ free workqueue, `PM: hibernate` `ARCH_HAS_SET_MEMORY` guard, `vector_net_close()` `timer_delete_sync()`, `init_new_context()` `mm_list` cleanup).
+   - `topic/um-hibernation-up`: UP hibernation (`ARCH_HIBERNATION_POSSIBLE` `depends on !SMP && MMU`), `mconsole checkpoint` + `uml_restore=` host-file LZ4 snapshots, `vector` PM ops, and `hostfs` FD reopen/relocation/`.minc-orphan`.
+   - `topic/um-hibernation-smp`: Per-CPU timer/signalfd teardown, `CONFIG_HOTPLUG_CPU` via parked `__nosavedata` host `pthread`s (avoiding `PR_SET_PDEATHSIG` kills on `[uml-userspace]` stubs), `seccomp`/SMP restore safety (`exec_fp_regs` `__nosavedata`, lockless `vmalloc` rebuild, `stub_data` zeroing), and `ARCH_HIBERNATION_POSSIBLE` on SMP.
 2. **Storage Backend (`hostfs`-native)**:
    - Retains MINCS's existing `minc-coat` OverlayFS + `hostfs` architecture so `marten` images, `storage/`, `marten commit`, and `-b` bind mounts work with zero disk-image conversion.
-   - `fs/hostfs` reopens host FDs on restore (including path relocation) and safely preserves **unlinked-but-open files** via an OverlayFS-aware orphan directory (`.minc-orphan/`).
-3. **CPU Topology**:
-   - Targets **uniprocessor (`!CONFIG_SMP`)** in Phase 1 (matching MINCS's current `ermine-breeder` default).
+3. **CPU Topology (`--cpus N`)**:
+   - Single `CONFIG_SMP=y` (`CONFIG_NR_CPUS = min(nproc, 8)`) `vmlinuz.um` binary supports both default 1-CPU `ptrace` mode and opt-in multi-CPU `--cpus N` (`seccomp=auto`) mode.
 4. **Migration Mode**:
    - Local `marten checkpoint` (stop & `--leave-running` snapshot), `marten restore` (`--import`, `-p`, `-b`, `--name`, `-r`), `--export`/`--standalone`, and rootless SSH **`marten migrate --cold`** (no `--remote-sudo` needed).
 
-### Phase 2 (Future Work)
-- **SMP (`CONFIG_SMP=y` + `seccomp` mode)**: Builds on `mhiramat.org/topic/um-fix-free-irq` by adding secondary host-thread teardown/respawn in `pm_sleep_disable_secondary_cpus()` / `pm_sleep_enable_secondary_cpus()`.
+### Future Work
 - **Pre-Copy Live Migration (`marten migrate --live`)**: Iterative dirty-page tracking on `physmem` (via write-protection faults or PTE `_PAGE_DIRTY` scanning) streamed over SSH before the final freeze.
 - **Cross-architecture C/R**: Remains handled by `--qemu --arch` (or `--cross`), since UML natively executes host ISA instructions.
 - **Warm-boot template snapshots & `polecat --um` instant-restore bundles**.
@@ -459,8 +484,10 @@ Measured on Linux 7.0 host (`x86_64`, unprivileged user `uid=1000`, `mem=128M`, 
 
 | Operation | Measured Result |
 | :--- | :--- |
-| Standalone kernel stop checkpoint (`vmstate.img`) | **~123 ms**, **3.2 MiB** (LZ4) |
-| Standalone kernel restore (with `hostfs` relocation) | **~642 ms** |
+| Standalone kernel stop checkpoint (UP `ncpus=1` ptrace) | **~123 ms**, **3.2 MiB** (LZ4) |
+| Standalone kernel restore (UP `ncpus=1`, relocated `hostfs`) | **~642 ms** |
+| Standalone kernel stop checkpoint (SMP `ncpus=2 seccomp=auto`) | **~430 ms**, **2.9 MiB** (LZ4) |
+| Standalone kernel restore (SMP `ncpus=2`, relocated `hostfs`) | **~331 ms** |
 | Standalone exported container archive (`--standalone --export`) | **~4.0 MiB** (`.tar.gz`) |
 | Rootless SSH cold migration (`marten migrate --cold`, `stop_and_copy`) | **~1220 ms** |
 

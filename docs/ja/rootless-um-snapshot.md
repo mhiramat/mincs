@@ -19,22 +19,25 @@
    - `pasta`（`passt` パッケージ：ルートレスネットワークおよび `-p` ポート転送・ポート再バインドに使用）
    - `openssh-client` / `openssh-server`（および任意で `rsync`：ルートレス SSH コールドマイグレーションに使用）
 3. **Checkpoint 対応 Ermine UML カーネル（`libexec/ermine/vmlinuz.um` と `initramfs.um`）**:
-   - `um-hibernation-checkpoint` パッチ列を含む Linux カーネルソース（`CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`）からビルドします：
+   - `topic/um-hibernation-smp`（または `topic/um-hibernation-up`）パッチ列を含む Linux `v7.4` ソース（`CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y`）からビルドします：
      ```sh
      # initramfs.um と vmlinuz.um をビルド（またはビルド済み vmlinuz.um を libexec/ermine/ へ配置）
      ./ermine-breeder --arch um
      ```
-   - 配置した `vmlinuz.um` で Checkpoint 機能が有効になっていることを確認します：
+   - 配置した `vmlinuz.um` で Checkpoint（および SMP）機能が有効になっていることを確認します：
      ```sh
-     ./libexec/ermine/vmlinuz.um --showconfig | grep -E '^CONFIG_(HIBERNATION|UML_CHECKPOINT)='
+     ./libexec/ermine/vmlinuz.um --showconfig | grep -E '^CONFIG_(SMP|NR_CPUS|HOTPLUG_CPU|HIBERNATION|UML_CHECKPOINT)='
      # 期待される出力:
+     # CONFIG_SMP=y
+     # CONFIG_NR_CPUS=8
+     # CONFIG_HOTPLUG_CPU=y
      # CONFIG_HIBERNATION=y
      # CONFIG_UML_CHECKPOINT=y
      ```
 4. **対象コンテナの条件**:
    - `--um` およびバックグラウンドモード（`-B` / `--background`）で起動されていること
    - 永続コンテナディレクトリを持つこと（`marten` 管理イメージ `-r <image>`、または `-k` / `-t <dir>`）
-   - 単一 CPU（`!CONFIG_SMP`：Phase 1 の既定構成）
+   - 既定（`--cpus 1`）は安全な `ptrace` 隔離で動作。`--cpus N`（`N >= 2`）を指定すると SMP モード（自動的に `seccomp=auto` 有効）で動作します（※ UML の `seccomp` モードはホスト `physmem` 隔離が `ptrace` より弱いため信頼できるワークロード向けです）。
 
 > **ヒント（`--mem-limit`）**: ルートレス `--um` モードでは、`--mem-limit 128M`（または `256M`）を指定するとホスト側 Cgroup v2 委譲権限なしで UML ゲストの RAM 容量（`mem=128M`）が直接設定されます。必要最小限のメモリサイズにするとチェックポイント／リストアがさらに高速になります。
 
@@ -235,6 +238,29 @@ marten migrate --cold \
 #   --remote-mincs-dir DIR  移行先の MINCS_DIR を明示指定
 ```
 
+### 1.7 サンプル 6：マルチ CPU（SMP）コンテナのチェックポイント＆リストア（`--cpus N`）
+
+`CONFIG_SMP=y` でビルドされた `vmlinuz.um`（マルチコア環境での `ermine-breeder --arch um` 既定設定、`CONFIG_NR_CPUS = min(nproc, 8)`）では、`--cpus N` を指定するだけで複数仮想 CPU のルートレス UML コンテナを起動・チェックポイント・リストアできます。`N > 1` 時は自動的に `seccomp=auto` が有効化され、CPU 数と `seccomp` 設定は `marten restore` 時にも自動復元されます。
+
+```sh
+# 2 vCPU のルートレス UML コンテナを起動
+minc --um --cpus 2 -r alpine -B --name worker --mem-limit 128M sh -c '
+  echo "CPUs=$(nproc)"
+  i=0
+  while true; do
+    i=$((i + 1))
+    echo "TICK=$i NPROC=$(nproc)"
+    sleep 1
+  done
+'
+
+# チェックポイント（CPU ホットプラグでセカンダリ CPU をパーク停止し LZ4 保存）＆リストア
+marten checkpoint --leave-running worker snap1
+marten checkpoint worker
+marten restore worker
+marten logs worker
+```
+
 ---
 
 ## 2. 背景と位置づけ（なぜ UML カーネル拡張なのか）
@@ -260,20 +286,19 @@ MINCS における主な利点：
 
 ## 3. スコープとロードマップ
 
-### Phase 1（実装済み）
-1. **カーネル方針（方針 A：アップストリーム志向のハイバネーションコア）**:
-   - `arch/um` に `ARCH_HIBERNATION_POSSIBLE` と `kernel/power/snapshot.c` 連携を実装し、**ゲスト側 swap デバイス不要**のホストファイル直接保存／復元パス（`mconsole checkpoint` + `uml_restore=`）を追加。
-   - **`mhiramat.org/topic/um-fix-free-irq`**（Linux 7.4-rc7 + IRQ/チャネルの RCU・workqueue 修正）をベースにしたトピックブランチ `mhiramat.org/topic/um-hibernation-checkpoint` 上に構築。
+### 実装済み（UP + SMP）
+1. **カーネル方針（方針 A：`v7.4` ベースの 3 層ブランチスタック）**:
+   - `topic/um-fixes`：安定版バックポート候補の単独バグ修正群（RCU IRQ 解放、チャネル IRQ workqueue 遅延解放、`PM: hibernate` の `ARCH_HAS_SET_MEMORY` ガード、`vector_net_close()` の `timer_delete_sync()`、`init_new_context()` の `mm_list` リーク修正）。
+   - `topic/um-hibernation-up`：UP ハイバネーション（`ARCH_HIBERNATION_POSSIBLE` は `!SMP && MMU` 依存）、`mconsole checkpoint` + `uml_restore=` ホストファイル LZ4 スナップショット、`vector` PM ops、`hostfs` FD 再オープン／再配置／`.minc-orphan`。
+   - `topic/um-hibernation-smp`：per-CPU タイマ／`signalfd` 解放、パーク待機 `__nosavedata` ホスト `pthread` による `CONFIG_HOTPLUG_CPU`（`PR_SET_PDEATHSIG` によるスタブ強制終了を回避）、`seccomp`/SMP リストア安全性強化（`exec_fp_regs` の `__nosavedata` 化、ロックレス `vmalloc` 再構築、`stub_data` ゼロ初期化）、および SMP での `ARCH_HIBERNATION_POSSIBLE` 解禁。
 2. **ストレージバックエンド（`hostfs` ネイティブ）**:
    - MINCS 既存の `minc-coat` OverlayFS + `hostfs` 構成をそのまま維持し、`marten` イメージ、`storage/`、`marten commit`、`-b` バインドマウントをディスクイメージ変換なしで利用可能。
-   - `fs/hostfs` にリストア時のルートパス再配置・FD 再オープン、および `.minc-orphan/` 退避による **unlink 済みオープンファイル保持**を実装。
-3. **CPU 構成**:
-   - Phase 1 は **単一 CPU（`!CONFIG_SMP`）** を対象（`ermine-breeder` の現行既定と一致）。
+3. **CPU 構成（`--cpus N`）**:
+   - 単一の `CONFIG_SMP=y`（`CONFIG_NR_CPUS = min(nproc, 8)`）`vmlinuz.um` バイナリで、既定の 1 CPU（`ptrace`）とオプトインのマルチ CPU（`--cpus N`, `seccomp=auto`）の両方に対応。
 4. **マイグレーション方式**:
    - ローカル `marten checkpoint`（停止＆`--leave-running` スナップショット）、`marten restore`（`--import`, `-p`, `-b`, `--name`, `-r`）、`--export`/`--standalone`、およびルートレス SSH **`marten migrate --cold`**。
 
-### Phase 2（今後の拡張予定）
-- **SMP 対応（`CONFIG_SMP=y` + `seccomp` モード）**: `mhiramat.org/topic/um-fix-free-irq` を土台に `pm_sleep_disable_secondary_cpus()` / `pm_sleep_enable_secondary_cpus()` でセカンダリ CPU ホストスレッドの停止・再生成を追加。
+### 今後の拡張予定
 - **Pre-Copy ライブマイグレーション（`marten migrate --live`）**: `physmem` への書き込み保護フォルトまたは PTE `_PAGE_DIRTY` スキャンによるダーティページ差分転送。
 - **異アーキテクチャ C/R**: UML はホスト ISA 直接実行のため、異アーキテクチャ用途は引き続き `--qemu --arch` または `--cross` が担当。
 - **ウォームブートテンプレート＆`polecat --um` 即時復元バンドル**。
@@ -397,8 +422,10 @@ Linux 7.0 ホスト（`x86_64`、非特権ユーザ `uid=1000`、`mem=128M`、`/
 
 | 操作 | 実測結果 |
 | :--- | :--- |
-| カーネル単体 停止チェックポイント（`vmstate.img`） | **約 123 ms** / **3.2 MiB**（LZ4） |
-| カーネル単体 リストア（`hostfs` 別ディレクトリ再配置含む） | **約 642 ms** |
+| カーネル単体 停止チェックポイント（UP `ncpus=1` ptrace） | **約 123 ms** / **3.2 MiB**（LZ4） |
+| カーネル単体 リストア（UP `ncpus=1`、`hostfs` 再配置含む） | **約 642 ms** |
+| カーネル単体 停止チェックポイント（SMP `ncpus=2 seccomp=auto`） | **約 430 ms** / **2.9 MiB**（LZ4） |
+| カーネル単体 リストア（SMP `ncpus=2`、`hostfs` 再配置含む） | **約 331 ms** |
 | スタンドアロンエクスポートアーカイブ（`--standalone --export`） | **約 4.0 MiB**（`.tar.gz`） |
 | ルートレス SSH Cold マイグレーション（`marten migrate --cold`, `stop_and_copy`） | **約 1220 ms** |
 
