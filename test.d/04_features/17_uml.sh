@@ -234,8 +234,10 @@ fi
 
 # 8. SMP + seccomp verification (when UML kernel was built with CONFIG_SMP=y)
 if ./libexec/ermine/vmlinuz.um --showconfig 2>/dev/null | grep -qx 'CONFIG_SMP=y'; then
-  UNCPU=$(MINC_UM_NCPUS=2 ./minc --um nproc)
+  UNCPU=$(./minc --um --cpus 2 nproc)
   [ "$UNCPU" = "2" ]
+  UNCPU_ENV=$(MINC_UM_NCPUS=2 ./minc --um nproc)
+  [ "$UNCPU_ENV" = "2" ]
 fi
 
 # 8. Rootless networking checks (non-root only)

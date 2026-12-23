@@ -66,7 +66,7 @@ echo "uml-base-v1" > "$IMG_SRC/var/data/base.txt"
 
 BB_BIN=$(command -v busybox)
 cp "$BB_BIN" "$IMG_SRC/bin/busybox"
-for _cmd in sh sleep umount mkdir echo cat rm ls touch head tail grep awk env cut; do
+for _cmd in sh sleep umount mkdir echo cat rm ls touch head tail grep awk env cut nproc; do
   ln -s busybox "$IMG_SRC/bin/$_cmd"
 done
 for _lib in $(ldd "$BB_BIN" 2>/dev/null | awk '/=> \//{print $3} /^\//{print $1}'); do
@@ -302,4 +302,66 @@ while True:
 
   kill -9 "$(cat "$NET_CDIR/pid")" 2>/dev/null ||:
   wait_for_stopped "$NET_CDIR"
+fi
+
+# --- 4. SMP (--cpus 2, seccomp=auto) rootless UML checkpoint/restore ---
+if ./libexec/ermine/vmlinuz.um --showconfig 2>/dev/null | grep -qx 'CONFIG_SMP=y'; then
+  SMP_UUID=$(./minc --um --cpus 2 -r umlckptbase -B --name umlsmp --mem-limit 128M sh -c '
+    echo "SMP_REG_55" > /var/data/sreg.txt
+    echo "SMP_UNL_66" > /var/data/sunl.txt
+    exec 3</var/data/sreg.txt
+    exec 4</var/data/sunl.txt
+    rm -f /var/data/sunl.txt
+    (
+      _j=0
+      while [ "$_j" -lt 200 ]; do
+        _j=$((_j + 1))
+        echo "SUB=$_j"
+        sleep 1
+      done
+    ) &
+    _i=0
+    while [ "$_i" -lt 200 ]; do
+      _i=$((_i + 1))
+      _r=$(cat /proc/self/fd/3 2>/dev/null || echo ERR3)
+      _u=$(cat /proc/self/fd/4 2>/dev/null || echo ERR4)
+      echo "STCK=$_i NPROC=$(nproc) REG=$_r UNL=$_u"
+      sleep 1
+    done
+  ' | head -n 1)
+  SMP_DIR=$(./libexec/minc-farm dir "$SMP_UUID")
+
+  _tries=0
+  while [ "$_tries" -lt 100 ]; do
+    grep -q "STCK=2 " "$SMP_DIR/log" 2>/dev/null && break
+    sleep 0.1 2>/dev/null || sleep 1
+    _tries=$((_tries + 1))
+  done
+  grep -q "STCK=2 NPROC=2 REG=SMP_REG_55 UNL=SMP_UNL_66" "$SMP_DIR/log"
+
+  # Live snapshot (--leave-running) followed by stop checkpoint
+  ./marten checkpoint --leave-running umlsmp snap1
+  ./marten lc | grep "umlsmp" | grep -q "RUNNING"
+
+  ./marten checkpoint umlsmp
+  ./marten lc | grep "umlsmp" | grep -q "CHECKPOINTED"
+
+  _stck_before=$(awk '/^STCK=/{t=$1} END{sub(/^STCK=/,"",t); print t}' "$SMP_DIR/log")
+  [ "${_stck_before:-0}" -ge 2 ]
+
+  # Restore SMP container (automatically preserves --cpus 2 and seccomp=auto)
+  ./marten restore umlsmp
+  ./marten lc | grep "umlsmp" | grep -q "RUNNING"
+
+  _stck_want=$((_stck_before + 2))
+  _tries=0
+  while [ "$_tries" -lt 80 ]; do
+    grep -q "STCK=$_stck_want " "$SMP_DIR/log" 2>/dev/null && break
+    sleep 0.1 2>/dev/null || sleep 1
+    _tries=$((_tries + 1))
+  done
+  grep -q "STCK=$_stck_want NPROC=2 REG=SMP_REG_55 UNL=SMP_UNL_66" "$SMP_DIR/log"
+
+  ./marten kill umlsmp KILL
+  wait_for_stopped "$SMP_DIR"
 fi
