@@ -263,8 +263,21 @@ configure_kernel() { # outdir
     # - Disable legacy PTYs (saves ~8ms in pty_init; UNIX98 /dev/pts stays on),
     #   unused serial lines (SSL), xterm/port channels, and unused disk/fs/sound
     #   drivers from defconfig for faster boot and smaller binary size.
-    # Note: Keep CONFIG_SMP disabled by default (matches upstream UML defconfig;
-    # UML SMP requires seccomp mode and triggers scheduling/RCU panics in ptrace).
+    # Enable CONFIG_SMP + CONFIG_HOTPLUG_CPU with NR_CPUS = min(nproc, 8) on
+    # multi-core build hosts so a single vmlinuz.um supports both default 1-CPU
+    # ptrace mode and opt-in SMP (--cpus N -> ncpus=N seccomp=auto) including
+    # checkpoint/restore.
+    _um_nr_cpus=$(nproc 2>/dev/null || echo 1)
+    case "$_um_nr_cpus" in
+      ''|*[!0-9]*) _um_nr_cpus=1 ;;
+    esac
+    if [ "$_um_nr_cpus" -gt 8 ]; then
+      _um_nr_cpus=8
+    fi
+    if [ "$_um_nr_cpus" -ge 2 ]; then
+      kconfigs_y SMP HOTPLUG_CPU
+      kconfig_set NR_CPUS "$_um_nr_cpus"
+    fi
     kconfigs_y HOSTFS UML_NET_VECTOR VIRTIO_UML VIRTIO_NET UML_RANDOM \
       PRINTK_TIME PTY_CHAN NULL_CHAN TTY_CHAN \
       BINFMT_MISC BLOCK BLK_DEV BLK_DEV_INITRD \
