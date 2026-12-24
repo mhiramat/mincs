@@ -347,6 +347,9 @@ build_kernel() { # workdir rebuild
   # are requested, the build tree is still configured (auto.conf exists).
   # Otherwise "make modules_install" fails on an empty/clean build directory.
   if [ -f "$VMLINUZ" ] && [ "$2" -eq 0 ]; then
+    if [ "$ARCH" = "um" ] && { [ ! -r "${VMLINUZ}.sha256" ] || [ "$VMLINUZ" -nt "${VMLINUZ}.sha256" ]; }; then
+      sha256sum "$VMLINUZ" > "${VMLINUZ}.sha256" 2>/dev/null ||:
+    fi
     if [ "$BUILD_MOD" = no ] || [ -f "$OUTDIR/include/config/auto.conf" ]; then
       return 0
     fi
@@ -386,6 +389,7 @@ build_kernel() { # workdir rebuild
     make_cmd vmlinux $MOD_OPT -j "$JOBS" O="$OUTDIR" $LLVM_OPT
     cp -f "$OUTDIR/vmlinux" "$VMLINUZ"
     strip "$VMLINUZ"
+    sha256sum "$VMLINUZ" > "${VMLINUZ}.sha256" 2>/dev/null ||:
     ;;
     powerpc)
     # shellcheck disable=SC2086
@@ -622,8 +626,8 @@ run_minc() {
   fi
 }
 
-if mount | grep -q " /mnt "; then
-  [ -f /mnt/run.sh ] && exec poweroff -f
+if [ -f /mnt/run.sh ]; then
+  exec poweroff -f
 else
   run_minc
 fi
@@ -642,6 +646,30 @@ exec /bin/sh
 EOF
   chmod a+x mincshell.sh
 
+  # Fast-path PID 1 entrypoint for minc --um / --qemu runs (when minc.fs= is
+  # present on the kernel command line): skips BusyBox /sbin/init + inittab and
+  # unnecessary debugfs/tracefs probes, attaching directly to the container TTY.
+  cat > mincinit << EOF
+#!/bin/sh
+mount -t devtmpfs dev /dev 2> /dev/null ||:
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2> /dev/null ||:
+[ -r /proc/self/stat ] || mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null ||:
+ip link set lo up
+if [ -c "/dev/${QEMU_TTY}" ]; then
+  exec < "/dev/${QEMU_TTY}" > "/dev/${QEMU_TTY}" 2>&1
+fi
+# Launch /mincshell.sh as a child of PID 1 (not a process group leader), so
+# "setsid -c" creates a new session in-place and acquires /dev/${QEMU_TTY}
+# as its controlling TTY via TIOCSCTTY without cttyhack redirecting to tty0.
+setsid -c /mincshell.sh
+exec poweroff -f
+EOF
+  chmod a+x mincinit
+
   cat > etc/inittab << EOF
 ::sysinit:/etc/rc.local
 ::restart:/sbin/init
@@ -657,7 +685,7 @@ EOF
   # Replace legacy /init symlink with a switch_root bootstrapper: Linux
   # pivot_root(2) fails with EINVAL on the kernel's initial rootfs (initramfs),
   # so we move the rootfs into a regular tmpfs via switch_root(8) before
-  # starting /sbin/init. This allows minc inside Ermine to use pivot_root(2).
+  # starting the guest init. This allows minc inside Ermine to use pivot_root(2).
   rm -f init
   cat > init << 'EOF'
 #!/bin/sh
@@ -674,17 +702,31 @@ copy_root() {
 
 if [ "$$" -eq 1 ] && [ ! -e /.switched_root ]; then
   mount -t proc proc /proc 2>/dev/null ||:
-  ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
+  ROOT_FSTYPE=
+  while read -r _dev _mp _fs _rest; do
+    [ "$_mp" = "/" ] && ROOT_FSTYPE=$_fs
+  done < /proc/mounts 2>/dev/null ||:
+  NEXT_INIT=/sbin/init
+  if read -r _cmdline < /proc/cmdline 2>/dev/null; then
+    case " $_cmdline " in
+      *" minc.fs="*) NEXT_INIT=/mincinit ;;
+    esac
+  fi
   if [ "$ROOT_FSTYPE" = "rootfs" ]; then
     mkdir -p /newroot
     mount -t tmpfs -o mode=0755 tmpfs /newroot
     copy_root
     mkdir -p /newroot/proc
     : > /newroot/.switched_root
-    umount /proc 2>/dev/null ||:
-    exec /sbin/switch_root /newroot /sbin/init "$@"
+    if [ "$NEXT_INIT" = "/mincinit" ]; then
+      mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null ||:
+    else
+      umount /proc 2>/dev/null ||:
+    fi
+    exec /sbin/switch_root /newroot "$NEXT_INIT" "$@"
   fi
   umount /proc 2>/dev/null ||:
+  exec "$NEXT_INIT" "$@"
 fi
 exec /sbin/init "$@"
 EOF
