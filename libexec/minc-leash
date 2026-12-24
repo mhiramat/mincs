@@ -117,6 +117,9 @@ format_drop_all_caps() { # caplist
 
 # build_setpriv_opts: inspect available setpriv(1) flags (handling differences
 # between util-linux and BusyBox builds) and print the option list to stdout.
+# When MINC_SETPRIV_FEATS is pre-populated (e.g. host-probed for same-rootfs
+# --um/--qemu guests), reuse the cached space-delimited feature tokens without
+# re-invoking "setpriv --help".
 # When keep_id=1 (rootless keep-id mode), drop all ambient and inheritable
 # capabilities while preserving the invoking UID/GID without calling setgroups(2).
 build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
@@ -124,22 +127,42 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
   _userspec=$2
   _nnp=$3
   _keep_id=${4:-0}
-  _help=$(setpriv --help 2>&1 ||:)
+  _feats=${MINC_SETPRIV_FEATS:-}
+  if [ -z "$_feats" ]; then
+    # Temporarily pause xtrace while parsing full "setpriv --help" text so
+    # --debug logs do not dump 80+ lines of help text on every capability check.
+    _was_x=0
+    case "$-" in *x*) _was_x=1; set +x ;; esac
+    _help=$(setpriv --help 2>&1 ||:)
+    _feats=" "
+    case "$_help" in *--bounding-set*) _feats="${_feats}bs " ;; esac
+    case "$_help" in *--inh-caps*) _feats="${_feats}inh " ;; esac
+    case "$_help" in *--ambient-caps*) _feats="${_feats}amb " ;; esac
+    case "$_help" in *--no-new-privs*) _feats="${_feats}nnp " ;; esac
+    case "$_help" in *--reuid*) _feats="${_feats}reuid " ;; esac
+    case "$_help" in *--clear-groups*) _feats="${_feats}cg " ;; esac
+    [ "$_was_x" -eq 1 ] && set -x
+  fi
   _opts=
 
   if [ "$_keep_id" -ne 0 ]; then
-    if ! printf "%s\n" "$_help" | grep -q -- "--ambient-caps"; then
-      echo "Error: Rootless keep-id mode requires setpriv with --ambient-caps. Pass --user 0 to run as virtual root." 1>&2
-      return 1
-    fi
-    if [ -n "$_dropcaps" ] && printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
-      _opts="$_opts --bounding-set=$_dropcaps"
+    case "$_feats" in
+      *" amb "*) ;;
+      *)
+        echo "Error: Rootless keep-id mode requires setpriv with --ambient-caps. Pass --user 0 to run as virtual root." 1>&2
+        return 1
+        ;;
+    esac
+    if [ -n "$_dropcaps" ]; then
+      case "$_feats" in
+        *" bs "*) _opts="$_opts --bounding-set=$_dropcaps" ;;
+      esac
     fi
     if setpriv --ambient-caps=-all true 2>/dev/null; then
       _opts="$_opts --ambient-caps=-all"
-      if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
-        _opts="$_opts --inh-caps=-all"
-      fi
+      case "$_feats" in
+        *" inh "*) _opts="$_opts --inh-caps=-all" ;;
+      esac
     else
       # BusyBox setpriv supports --ambient-caps/--inh-caps but not the "-all"
       # shorthand; enumerate active capabilities via "setpriv --dump" instead.
@@ -151,51 +174,58 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
       if [ -n "$_amb_drop" ]; then
         _opts="$_opts --ambient-caps=$_amb_drop"
       fi
-      if [ -n "$_inh_drop" ] && printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
-        _opts="$_opts --inh-caps=$_inh_drop"
+      if [ -n "$_inh_drop" ]; then
+        case "$_feats" in
+          *" inh "*) _opts="$_opts --inh-caps=$_inh_drop" ;;
+        esac
       fi
     fi
   elif [ -n "$_dropcaps" ]; then
     # Drop from both bounding set (prevents regaining caps on execve) and
     # inheritable set.
-    if printf "%s\n" "$_help" | grep -q -- "--bounding-set"; then
-      _opts="$_opts --bounding-set=$_dropcaps"
-    fi
-    if printf "%s\n" "$_help" | grep -q -- "--inh-caps"; then
-      _opts="$_opts --inh-caps=$_dropcaps"
-    fi
+    case "$_feats" in
+      *" bs "*) _opts="$_opts --bounding-set=$_dropcaps" ;;
+    esac
+    case "$_feats" in
+      *" inh "*) _opts="$_opts --inh-caps=$_dropcaps" ;;
+    esac
   fi
 
   if [ "${_nnp:-0}" -ne 0 ]; then
-    if printf "%s\n" "$_help" | grep -q -- "--no-new-privs"; then
-      _opts="$_opts --no-new-privs"
-    else
-      echo "Error: setpriv does not support --no-new-privs." 1>&2
-      return 1
-    fi
+    case "$_feats" in
+      *" nnp "*) _opts="$_opts --no-new-privs" ;;
+      *)
+        echo "Error: setpriv does not support --no-new-privs." 1>&2
+        return 1
+        ;;
+    esac
   fi
 
   if [ "$_keep_id" -eq 0 ] && [ -n "$_userspec" ]; then
     # util-linux setpriv supports --reuid/--regid; BusyBox setpriv does not
     # (the caller chains chpst -u UID[:GID] when --reuid is unavailable).
-    if printf "%s\n" "$_help" | grep -q -- "--reuid"; then
-      _uid=${_userspec%%:*}
-      _gid=${_userspec#*:}
-      if [ "$_gid" != "$_userspec" ] && [ -n "$_gid" ]; then
-        _opts="$_opts --regid=$_gid"
-      fi
-      if [ -n "$_uid" ]; then
-        _opts="$_opts --reuid=$_uid"
-      fi
-      # Clear supplementary groups when dropping privileges so host groups do
-      # not remain attached to the container process. Skip when the kernel
-      # denies setgroups(2) (single-UID unprivileged user namespaces).
-      if printf "%s\n" "$_help" | grep -q -- "--clear-groups"; then
-        if [ ! -r /proc/self/setgroups ] || [ "$(cat /proc/self/setgroups 2>/dev/null ||:)" != "deny" ]; then
-          _opts="$_opts --clear-groups"
+    case "$_feats" in
+      *" reuid "*)
+        _uid=${_userspec%%:*}
+        _gid=${_userspec#*:}
+        if [ "$_gid" != "$_userspec" ] && [ -n "$_gid" ]; then
+          _opts="$_opts --regid=$_gid"
         fi
-      fi
-    fi
+        if [ -n "$_uid" ]; then
+          _opts="$_opts --reuid=$_uid"
+        fi
+        # Clear supplementary groups when dropping privileges so host groups do
+        # not remain attached to the container process. Skip when the kernel
+        # denies setgroups(2) (single-UID unprivileged user namespaces).
+        case "$_feats" in
+          *" cg "*)
+            if [ ! -r /proc/self/setgroups ] || [ "$(cat /proc/self/setgroups 2>/dev/null ||:)" != "deny" ]; then
+              _opts="$_opts --clear-groups"
+            fi
+            ;;
+        esac
+        ;;
+    esac
   fi
 
   printf "%s\n" "$_opts"
@@ -320,14 +350,20 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS" "$KEEP_ID")
     # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set
     # outside keep-id mode (in keep-id mode, UID/GID are already the host user's).
+    # Reuse build_setpriv_opts's output instead of re-invoking "setpriv --help".
     USER_PREFIX=
-    if [ "$KEEP_ID" -eq 0 ] && [ -n "$USERSPEC" ] && ! setpriv --help 2>&1 | grep -q -- "--reuid"; then
-      if command -v chpst > /dev/null 2>&1; then
-        USER_PREFIX="chpst -u $USERSPEC"
-      else
-        echo "Error: Neither setpriv --reuid nor chpst is available for --user." 1>&2
-        exit 1
-      fi
+    if [ "$KEEP_ID" -eq 0 ] && [ -n "$USERSPEC" ]; then
+      case "$SP_OPTS" in
+        *--reuid=*|*--regid=*) ;;
+        *)
+          if command -v chpst > /dev/null 2>&1; then
+            USER_PREFIX="chpst -u $USERSPEC"
+          else
+            echo "Error: Neither setpriv --reuid nor chpst is available for --user." 1>&2
+            exit 1
+          fi
+          ;;
+      esac
     fi
     :;: 'Wash out internal MINC_* environment variables';:
     wash "^MINC_"

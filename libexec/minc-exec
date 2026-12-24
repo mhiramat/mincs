@@ -349,31 +349,53 @@ is_rootless_keep_id() { # userspec host_uid host_gid [host_user] [host_group] [q
 #   are available, falling back to single-UID --map-root-user (or BusyBox -r).
 build_rootless_unshare_opts() { # [keep_id]
   _keep_id=${1:-0}
-  _uhelp=$(unshare --help 2>&1 ||:)
+  _ufeats=${UNSHARE_FEATS:-}
+  if [ -z "$_ufeats" ]; then
+    _was_x=0
+    case "$-" in *x*) _was_x=1; set +x ;; esac
+    _uhelp=$(unshare --help 2>&1 ||:)
+    _ufeats=" "
+    case "$_uhelp" in *-C*) _ufeats="${_ufeats}C " ;; esac
+    case "$_uhelp" in *--map-current-user*) _ufeats="${_ufeats}map_curr " ;; esac
+    case "$_uhelp" in *--keep-caps*) _ufeats="${_ufeats}keep_caps " ;; esac
+    case "$_uhelp" in *--map-root-user*) _ufeats="${_ufeats}map_root " ;; esac
+    case "$_uhelp" in *--map-auto*) _ufeats="${_ufeats}map_auto " ;; esac
+    [ "$_was_x" -eq 1 ] && set -x
+  fi
   if [ "$_keep_id" -eq 1 ]; then
-    if printf "%s\n" "$_uhelp" | grep -q -- "--map-current-user" && \
-       printf "%s\n" "$_uhelp" | grep -q -- "--keep-caps"; then
-      printf "%s\n" "--map-current-user --keep-caps"
-      return 0
-    fi
+    case "$_ufeats" in
+      *" map_curr "*)
+        case "$_ufeats" in
+          *" keep_caps "*)
+            printf "%s\n" "--map-current-user --keep-caps"
+            return 0
+            ;;
+        esac
+        ;;
+    esac
     echo "Error: Rootless keep-id mode requires util-linux unshare with --map-current-user and --keep-caps. Pass --user 0 to run as virtual root." 1>&2
     return 1
   fi
-  if printf "%s\n" "$_uhelp" | grep -q -- "--map-root-user"; then
-    _opts="--map-root-user"
-  else
-    # BusyBox unshare uses -r instead of --map-root-user
-    _opts="-r"
-  fi
-  if printf "%s\n" "$_uhelp" | grep -q -- "--map-auto"; then
-    _me=$(id -un 2>/dev/null || id -u)
-    _uid=$(id -u)
-    if [ -r /etc/subuid ] && grep -qE "^(${_me}|${_uid}):" /etc/subuid && \
-       [ -r /etc/subgid ] && grep -qE "^(${_me}|${_uid}):" /etc/subgid && \
-       command -v newuidmap > /dev/null 2>&1 && command -v newgidmap > /dev/null 2>&1; then
-      _opts="$_opts --map-auto"
-    fi
-  fi
+  case "$_ufeats" in
+    *" map_root "*)
+      _opts="--map-root-user"
+      ;;
+    *)
+      # BusyBox unshare uses -r instead of --map-root-user
+      _opts="-r"
+      ;;
+  esac
+  case "$_ufeats" in
+    *" map_auto "*)
+      _me=$(id -un 2>/dev/null || id -u)
+      _uid=$(id -u)
+      if [ -r /etc/subuid ] && grep -qE "^(${_me}|${_uid}):" /etc/subuid && \
+         [ -r /etc/subgid ] && grep -qE "^(${_me}|${_uid}):" /etc/subgid && \
+         command -v newuidmap > /dev/null 2>&1 && command -v newgidmap > /dev/null 2>&1; then
+        _opts="$_opts --map-auto"
+      fi
+      ;;
+  esac
   printf "%s\n" "$_opts"
 }
 
@@ -389,14 +411,27 @@ if [ -n "${MINC_CRIU_RESTORE:-}" ]; then
   $IP_NETNS unshare $_r_uopt "$MINCPORTER" _restore-exec
   exit $?
 fi
+# Probe unshare(1) capabilities once so we avoid redundant "unshare --help"
+# invocations and keep --debug (set -x) traces free of multi-page help dumps.
+_was_x=0
+case "$-" in *x*) _was_x=1; set +x ;; esac
+_uhelp=$(unshare --help 2>&1 ||:)
+UNSHARE_FEATS=" "
+case "$_uhelp" in *-C*) UNSHARE_FEATS="${UNSHARE_FEATS}C " ;; esac
+case "$_uhelp" in *--map-current-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_curr " ;; esac
+case "$_uhelp" in *--keep-caps*) UNSHARE_FEATS="${UNSHARE_FEATS}keep_caps " ;; esac
+case "$_uhelp" in *--map-root-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_root " ;; esac
+case "$_uhelp" in *--map-auto*) UNSHARE_FEATS="${UNSHARE_FEATS}map_auto " ;; esac
+[ "$_was_x" -eq 1 ] && set -x
+
 # Create isolated namespaces:
 #   -i (IPC), -u (UTS), -m (Mount), -p (PID), -f (fork child into new PID ns)
 #   -C (Cgroup namespace, when supported by unshare and the kernel) so the
 #      container sees its own cgroup as / instead of the host hierarchy.
 UNSHARE_OPT="-iumpf"
-if unshare --help 2>&1 | grep -q -- "-C"; then
-  UNSHARE_OPT="$UNSHARE_OPT -C"
-fi
+case "$UNSHARE_FEATS" in
+  *" C "*) UNSHARE_OPT="$UNSHARE_OPT -C" ;;
+esac
 if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
   MINC_HOST_UID=${MINC_HOST_UID:-$(id -u)}
   MINC_HOST_GID=${MINC_HOST_GID:-$(id -g)}

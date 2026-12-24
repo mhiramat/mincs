@@ -243,6 +243,26 @@ EOF
       if [ -n "${COLORTERM:-}" ]; then
         printf "export COLORTERM=%s\n" "$(shell_quote "$COLORTERM")"
       fi
+      # When running the host rootfs (/) on a native-architecture guest (--um or
+      # same-arch --qemu), probe host setpriv(1) flags once here (~1ms) so guest
+      # minc-leash does not have to exec dynamic setpriv --help over hostfs/9p.
+      if [ "${MINC_BASEDIR:-}" = "/" ] && command -v setpriv > /dev/null 2>&1; then
+        _host_m=$(uname -m)
+        if [ "${MINC_ARCH:-}" = "um" ] || [ "${MINC_ARCH:-}" = "$_host_m" ]; then
+          _was_x=0
+          case "$-" in *x*) _was_x=1; set +x ;; esac
+          _sph=$(setpriv --help 2>&1 ||:)
+          _spf=" "
+          case "$_sph" in *--bounding-set*) _spf="${_spf}bs " ;; esac
+          case "$_sph" in *--inh-caps*) _spf="${_spf}inh " ;; esac
+          case "$_sph" in *--ambient-caps*) _spf="${_spf}amb " ;; esac
+          case "$_sph" in *--no-new-privs*) _spf="${_spf}nnp " ;; esac
+          case "$_sph" in *--reuid*) _spf="${_spf}reuid " ;; esac
+          case "$_sph" in *--clear-groups*) _spf="${_spf}cg " ;; esac
+          [ "$_was_x" -eq 1 ] && set -x
+          printf "export MINC_SETPRIV_FEATS='%s'\n" "$_spf"
+        fi
+      fi
       echo "exec minc $MINC_GUEST_OPT"
     } > "$MINC_TMPDIR/run.sh"
   fi

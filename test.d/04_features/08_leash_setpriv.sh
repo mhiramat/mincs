@@ -40,3 +40,18 @@ if command -v setpriv > /dev/null 2>&1; then
     ! printf "%s\n" "$OPTS_KEEP" | grep -q -- "--clear-groups"
   fi
 fi
+
+# Cached MINC_SETPRIV_FEATS should work without invoking setpriv --help
+OPTS_CACHE_UL=$(MINC_SETPRIV_FEATS=" bs inh amb nnp reuid cg " build_setpriv_opts "-sys_chroot" "1000:1234" 1)
+printf "%s\n" "$OPTS_CACHE_UL" | grep -q -- "--bounding-set=-sys_chroot"
+printf "%s\n" "$OPTS_CACHE_UL" | grep -q -- "--inh-caps=-sys_chroot"
+printf "%s\n" "$OPTS_CACHE_UL" | grep -q -- "--no-new-privs"
+printf "%s\n" "$OPTS_CACHE_UL" | grep -q -- "--reuid=1000"
+printf "%s\n" "$OPTS_CACHE_UL" | grep -q -- "--regid=1234"
+
+# BusyBox-like cached feature set (no --bounding-set / --reuid / --clear-groups)
+OPTS_CACHE_BB=$(MINC_SETPRIV_FEATS=" inh amb nnp " build_setpriv_opts "-sys_chroot" "1000:1234" 1)
+! printf "%s\n" "$OPTS_CACHE_BB" | grep -q -- "--bounding-set="
+printf "%s\n" "$OPTS_CACHE_BB" | grep -q -- "--inh-caps=-sys_chroot"
+printf "%s\n" "$OPTS_CACHE_BB" | grep -q -- "--no-new-privs"
+! printf "%s\n" "$OPTS_CACHE_BB" | grep -q -- "--reuid="
