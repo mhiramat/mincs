@@ -211,8 +211,12 @@ minc_moult() { # arch virtdir kernel_opt
         *" quiet "*) _con0="con0=null" ;;
       esac
     fi
+    _um_nosetsid=
     if [ -t 0 ]; then
       _con1="con1=fd:0,fd:1"
+      # Keep the host terminal's foreground process group inside our unshare -p
+      # PID namespace so the host kernel delivers SIGWINCH directly to UML.
+      _um_nosetsid="nosetsid"
     else
       _con1="con1=null,fd:1"
     fi
@@ -277,8 +281,8 @@ minc_moult() { # arch virtdir kernel_opt
       fi
     fi
 
-    # Optional UML SMP / seccomp tuning (default remains safe ptrace, 1 CPU).
-    _um_extra=
+    # Optional UML SMP / seccomp / session tuning (default remains safe ptrace, 1 CPU).
+    _um_extra=$_um_nosetsid
     if [ -n "$_um_ncpus" ]; then
       _um_extra="$_um_extra ncpus=$_um_ncpus"
     fi
