@@ -1,0 +1,56 @@
+# minimize_um_kconfig : Ultra-minimal kernel config fragment for User-Mode Linux (ARCH=um)
+#
+# Usage: source this file inside user_configure_kernel() in your ermine config:
+#
+#   user_configure_kernel() {
+#     . "$TOPDIR/ermine/minimize_um_kconfig"
+#   }
+#
+# Keeps all MINCS / container / UML checkpoint-restore requirements (namespaces,
+# cgroups, overlayfs, hostfs, UML vector networking, seccomp, SMP, hibernation,
+# mconsole) while stripping debug info, unused drivers, decompressors, and heavy
+# subsystems that are unnecessary in a headless UML micro-VM.
+
+# Enable EXPERT so Kconfig allows disabling KALLSYMS, INPUT, IO_URING, AIO, etc.
+kconfigs_y EXPERT
+
+# Disable DWARF debug info (ermine-breeder strips vmlinuz.um anyway; saves ~90MB
+# of unstripped vmlinux and significantly speeds up compilation and linking).
+kconfigs_y DEBUG_INFO_NONE
+kconfigs_n DEBUG_INFO DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+
+# Disable loadable module support when BUILD_MOD=no (saves __ksymtab and loader).
+if [ "${BUILD_MOD:-no}" = "no" ]; then
+  kconfigs_n MODULES
+fi
+
+# Strip debug, introspection, and accounting features for minimal footprint.
+kconfigs_n DEBUG_KERNEL DEBUG_MISC SLUB_DEBUG DEBUG_MEMORY_INIT \
+  DEBUG_BUGVERBOSE SYMBOLIC_ERRNAME KALLSYMS \
+  FTRACE TRACING_SUPPORT MAGIC_SYSRQ EARLY_PRINTK \
+  IKCONFIG IKCONFIG_PROC BSD_PROCESS_ACCT \
+  COREDUMP ELF_CORE PROC_KCORE
+
+# initramfs.um is packed as an uncompressed cpio archive; drop initrd decompressors.
+kconfigs_n RD_GZIP RD_BZIP2 RD_LZMA RD_XZ RD_LZO RD_LZ4 RD_ZSTD
+
+# Disable input, HID, serial, firmware loader, and IOMMU (unused in headless UML).
+kconfigs_n INPUT INPUT_KEYBOARD INPUT_MOUSE SERIO HID_SUPPORT HID \
+  IOMMU_SUPPORT FW_LOADER DEVMEM ALLOW_DEV_COREDUMP
+
+# Trim unused networking subsystems (keep NET, INET, UNIX, PACKET, UML_NET_VECTOR).
+kconfigs_n ETHERNET WIRELESS WLAN \
+  ETHTOOL_NETLINK PTP_1588_CLOCK PPS \
+  INET_DIAG INET_TCP_DIAG
+
+# Trim unused block/filesystem layers (keep BLOCK/SWAP for UML_CHECKPOINT/HIBERNATION,
+# plus HOSTFS, OVERLAY_FS, TMPFS, PROC_FS, SYSFS, DEVTMPFS).
+# PARTITION_ADVANCED=y is required to allow disabling MSDOS/EFI partition parsers.
+kconfigs_y PARTITION_ADVANCED
+kconfigs_n SCSI MSDOS_PARTITION EFI_PARTITION \
+  BLOCK_LEGACY_AUTOLOAD MQ_IOSCHED_DEADLINE MQ_IOSCHED_KYBER \
+  NETWORK_FILESYSTEMS MISC_FILESYSTEMS NLS DNOTIFY
+
+# Disable heavy optional subsystems not required by minimal MINCS containers
+# (SECCOMP_FILTER uses cBPF and continues to work with BPF_SYSCALL=n).
+kconfigs_n IO_URING AIO BPF_SYSCALL POSIX_MQUEUE
