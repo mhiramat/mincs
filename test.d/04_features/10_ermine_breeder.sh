@@ -87,3 +87,32 @@ grep -q 'VIRTIO_UML' ermine-breeder
 grep -q 'UML_RANDOM' ermine-breeder
 grep -q 'XTERM_CHAN' ermine-breeder
 ! grep -q 'UML_NET_TUNTAP' ermine-breeder
+
+# 8. Verify git_source performs shallow single-branch clone without tags
+eval "$(awk '/^git_source\(\)/,/^}/' ermine-breeder)"
+_gdir=$(mktemp -d "$SHARED_DIR/git-XXXXXX")
+(
+  git init -q "$_gdir/src"
+  cd "$_gdir/src"
+  git config user.email "test@example.com"
+  git config user.name "Test"
+  echo "v1" > file
+  git add file
+  git commit -qm "c1"
+  git tag v1
+  echo "v2" > file
+  git add file
+  git commit -qm "c2"
+  git checkout -qb topic
+  echo "v3" > file
+  git add file
+  git commit -qm "c3"
+)
+# Empty target directory (e.g. left by interrupted clone) should still be cloned
+mkdir -p "$_gdir/dst"
+git_source "file://$_gdir/src" "$_gdir/dst" "topic"
+[ "$(git -C "$_gdir/dst/src" rev-list --count HEAD)" -eq 1 ]
+[ "$(git -C "$_gdir/dst/src" rev-parse --is-shallow-repository)" = "true" ]
+[ -z "$(git -C "$_gdir/dst/src" tag)" ]
+[ "$(cat "$_gdir/dst/src/file")" = "v3" ]
+rm -rf "$_gdir"

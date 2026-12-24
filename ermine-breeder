@@ -142,11 +142,20 @@ download_source() { # url todir
 }
 
 git_source() { # url todir [branch]
-  if [ ! -d "$2" ]; then
-    mkdir "$2"
-    OPT= ; [ -n "${3:-}" ] && OPT="-b $3"
-    # shellcheck disable=SC2086
-    (cd "$2" && git clone --depth=1 $OPT "$1" )
+  if [ ! -d "$2" ] || [ -z "$(ls -A "$2" 2>/dev/null)" ]; then
+    mkdir -p "$2"
+    # Shallow single-branch clone without tags to minimize remote download size.
+    if [ -n "${3:-}" ]; then
+      if ! (cd "$2" && git clone --depth=1 --single-branch --no-tags -b "$3" "$1"); then
+        rm -rf "$2"
+        return 1
+      fi
+    else
+      if ! (cd "$2" && git clone --depth=1 --single-branch --no-tags "$1"); then
+        rm -rf "$2"
+        return 1
+      fi
+    fi
   fi
 }
 
