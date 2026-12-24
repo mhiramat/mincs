@@ -116,3 +116,26 @@ git_source "file://$_gdir/src" "$_gdir/dst" "topic"
 [ -z "$(git -C "$_gdir/dst/src" tag)" ]
 [ "$(cat "$_gdir/dst/src/file")" = "v3" ]
 rm -rf "$_gdir"
+
+# 9. Verify ermine/minimize_um_kconfig syntax and key kconfig toggles
+sh -n ermine/minimize_um_kconfig
+OUTDIR=$(mktemp -d "$SHARED_DIR/umkcfg-XXXXXX")
+cat > "$OUTDIR/.config" << 'EOF'
+CONFIG_DEBUG_INFO=y
+CONFIG_MODULES=y
+CONFIG_INPUT=y
+CONFIG_IO_URING=y
+CONFIG_RD_XZ=y
+EOF
+(
+  BUILD_MOD=no
+  . ./ermine/minimize_um_kconfig
+)
+grep -q '^CONFIG_EXPERT=y$' "$OUTDIR/.config"
+grep -q '^CONFIG_DEBUG_INFO_NONE=y$' "$OUTDIR/.config"
+grep -q '^CONFIG_DEBUG_INFO=n$' "$OUTDIR/.config"
+grep -q '^CONFIG_MODULES=n$' "$OUTDIR/.config"
+grep -q '^CONFIG_INPUT=n$' "$OUTDIR/.config"
+grep -q '^CONFIG_IO_URING=n$' "$OUTDIR/.config"
+grep -q '^CONFIG_RD_XZ=n$' "$OUTDIR/.config"
+rm -rf "$OUTDIR"
