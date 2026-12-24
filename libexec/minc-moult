@@ -234,8 +234,15 @@ minc_moult() { # arch virtdir kernel_opt
     fi
 
     # Persist UML runtime parameters for restore compatibility validation.
+    # Avoid hashing the multi-MB vmlinuz.um on every container startup (~45ms):
+    # reuse the precomputed vmlinuz.um.sha256 sidecar when fresh, and otherwise
+    # leave vmlinuz_sha256 empty so minc-porter computes it lazily on checkpoint.
     if [ -z "${MINC_UML_RESTORE:-}" ]; then
-      _vmlinuz_sha=$(sha256sum "$ERMINEDIR/vmlinuz.$ARCH" 2>/dev/null | awk '{print $1}' ||:)
+      _vmlinuz_sha=
+      _sha_file="$ERMINEDIR/vmlinuz.$ARCH.sha256"
+      if [ -r "$_sha_file" ] && [ ! "$ERMINEDIR/vmlinuz.$ARCH" -nt "$_sha_file" ]; then
+        read -r _vmlinuz_sha _sha_rest < "$_sha_file" 2>/dev/null || _vmlinuz_sha=
+      fi
       {
         printf "vm_mem='%s'\n" "$VM_MEM"
         printf "vmlinuz_sha256='%s'\n" "$_vmlinuz_sha"

@@ -60,13 +60,44 @@ remount_ro_bind() { # target
 
 # wash: unset all internal MINC_* environment variables before executing the
 # container workload so host configuration does not leak into the container.
+# Uses POSIX "export -p" built-in for the common ^MINC_ case so post-pivot_root
+# cleanup avoids spawning external env/grep/cut binaries over hostfs/overlayfs.
 # Also clear DISPLAY/XAUTHORITY unless -X/--X11 was requested (without -X,
 # an isolated network namespace separates X11's abstract UNIX domain socket,
 # causing tools like xmodmap in shell profiles to fail opening the host display).
 wash() { # pattern
-  for i in $(env | grep "$1" | cut -f 1 -d=); do
-    unset "$i"
-  done
+  if [ "$1" = "^MINC_" ]; then
+    _was_x=0
+    case "$-" in *x*) _was_x=1; set +x ;; esac
+    _ep=$(export -p)
+    _nl="
+"
+    _vars=
+    while [ -n "$_ep" ]; do
+      _line=${_ep%%"$_nl"*}
+      if [ "$_line" = "$_ep" ]; then
+        _ep=
+      else
+        _ep=${_ep#*"$_nl"}
+      fi
+      case "$_line" in
+        "export MINC_"*)
+          _k=${_line#export }
+          _k=${_k%%=*}
+          _vars="$_vars $_k"
+          ;;
+      esac
+    done
+    [ "$_was_x" -eq 1 ] && set -x
+    if [ -n "$_vars" ]; then
+      # shellcheck disable=SC2086
+      unset $_vars
+    fi
+  else
+    for i in $(env | grep "$1" | cut -f 1 -d=); do
+      unset "$i"
+    done
+  fi
   if [ "${USE_X11:-0}" -eq 0 ]; then
     unset DISPLAY XAUTHORITY
   fi
@@ -89,6 +120,7 @@ EOF
 # format_setpriv_caps: convert a comma-separated capability list into setpriv(1)
 # drop syntax (e.g. "cap_sys_admin,net_raw" -> "-sys_admin,-net_raw").
 # Accepts both legacy capsh-style "cap_*" names and bare setpriv names.
+# Skips spawning tr(1) when the token is already lowercase (the common case).
 format_setpriv_caps() { # caplist [exclude_cap]
   _list=$1
   _excl=${2:-}
@@ -96,7 +128,9 @@ format_setpriv_caps() { # caplist [exclude_cap]
   _old_ifs=$IFS
   IFS=,
   for _c in $_list; do
-    _c=$(printf "%s\n" "$_c" | tr '[:upper:]' '[:lower:]')
+    case "$_c" in
+      *[A-Z]*) _c=$(printf "%s\n" "$_c" | tr '[:upper:]' '[:lower:]') ;;
+    esac
     _c=${_c#cap_}
     [ -z "$_c" ] && continue
     [ "$_c" = "$_excl" ] && continue
@@ -317,6 +351,10 @@ elif [ ! -x "$RD/bin/umount" ] && [ ! -x "$RD/usr/bin/umount" ] && \
 fi
 
 if [ "$USE_PIVOT" -eq 1 ]; then
+  # Pre-format capability drop list before pivot_root so any uppercase input
+  # uses host/initramfs tr(1) rather than a dynamic container binary over hostfs.
+  ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
+  SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
   :;: 'Switch root filesystem using pivot_root and detach host root tree';:
   cd "$RD"
   mkdir -p .orig
@@ -324,12 +362,19 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH
   :;: 'Make old root private and lazily unmount it to prevent root breakout';:
-  # minc-core already marked "/" rprivate; in rootless user namespaces,
-  # re-applying --make-rprivate on locked host mounts may fail (error 5005).
-  mount --make-rprivate /.orig 2>/dev/null ||:
-  # Pass -n (--no-mtab) so umount does not attempt to update /etc/mtab or utab,
-  # which fails on read-only rootfs or restricted rootless environments.
-  umount -n -l /.orig
+  # When running inside an Ermine guest, /.orig/bin/busybox is a static binary
+  # in tmpfs; using it to lazily unmount /.orig avoids loading dynamic container
+  # mount/umount ELF binaries over hostfs+fuse-overlayfs (~100ms saved in UML).
+  if [ -x /.orig/bin/busybox ] && /.orig/bin/busybox umount -n -l /.orig 2>/dev/null; then
+    :
+  else
+    # minc-core already marked "/" rprivate; in rootless user namespaces,
+    # re-applying --make-rprivate on locked host mounts may fail (error 5005).
+    mount --make-rprivate /.orig 2>/dev/null ||:
+    # Pass -n (--no-mtab) so umount does not attempt to update /etc/mtab or utab,
+    # which fails on read-only rootfs or restricted rootless environments.
+    umount -n -l /.orig
+  fi
   rmdir /.orig 2>/dev/null ||:
   if [ "${MINC_READONLY:-0}" -ne 0 ]; then
     :;: 'Remount container rootfs read-only after pivot_root cleanup';:
@@ -345,8 +390,6 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   # and optionally enable no_new_privs.
   if command -v setpriv > /dev/null 2>&1; then
     :;: 'Drop sys_chroot and user-specified capabilities via setpriv';:
-    ALL_DROP="${DROPCAPS:+${DROPCAPS},}sys_chroot"
-    SP_CAPS=$(format_setpriv_caps "$ALL_DROP")
     SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS" "$KEEP_ID")
     # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set
     # outside keep-id mode (in keep-id mode, UID/GID are already the host user's).

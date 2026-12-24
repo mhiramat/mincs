@@ -36,11 +36,19 @@ mount --make-rprivate /
 export LIBMOUNT_MTAB=/proc/mounts
 
 :;: 'Setup overlay rootfs by minc-coat';:
-"$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
+RD=$MINC_TMPDIR/root
+if [ -n "${MINC_DIRECT:-}" ]; then
+  :;: 'For direct mode, bind given dir directly without spawning minc-coat';:
+  mkdir -p "$RD" "$MINC_TMPDIR/storage" "$MINC_TMPDIR/work"
+  mount -o bind "$MINC_BASEDIR" "$RD"
+else
+  "$MINCCOAT" bind "$MINC_TMPDIR" "$MINC_BASEDIR"
+fi
 
 :;: 'Prepare root directory';:
-RD=$MINC_TMPDIR/root
-mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc" "$RD/tmp"
+if [ ! -d "$RD/etc" ] || [ ! -d "$RD/dev" ] || [ ! -d "$RD/sys" ] || [ ! -d "$RD/proc" ] || [ ! -d "$RD/tmp" ]; then
+  mkdir -p "$RD/etc" "$RD/dev" "$RD/sys" "$RD/proc" "$RD/tmp"
+fi
 
 bindmount() { # dir
   if [ -e "$1" ]; then
@@ -54,10 +62,12 @@ bindmounts() { # dir(s)
 
 # Remount a mountpoint read-only while preserving locked per-mount flags
 # (nosuid, nodev, noexec, *atime, nosymfollow) required in user namespaces.
-remount_ro_bind() { # target
+# Callers that just created the mount with known options may pass them as $2
+# to avoid spawning awk against /proc/self/mountinfo on every subpath.
+remount_ro_bind() { # target [known_opts]
   _tgt=$1
-  _mopts=
-  if [ -r /proc/self/mountinfo ]; then
+  _mopts=${2:-}
+  if [ -z "$_mopts" ] && [ -r /proc/self/mountinfo ]; then
     _mopts=$(awk -v t="$_tgt" '$5 == t { o = $6 } END { print o }' /proc/self/mountinfo 2>/dev/null ||:)
   fi
   _ro_opts=ro
@@ -80,10 +90,10 @@ remount_ro_bind() { # target
 # Bind-mount a path inside the container and immediately remount it read-only.
 # On Linux, bind mounts require a two-step mount(--bind) + mount(remount,ro,bind)
 # sequence to apply the MS_RDONLY flag independently of the source mount.
-bindmount_ro() { # path
+bindmount_ro() { # path [known_opts]
   if [ -e "$RD$1" ]; then
     if mount --bind "$RD$1" "$RD$1" 2>/dev/null; then
-      remount_ro_bind "$RD$1" ||:
+      remount_ro_bind "$RD$1" "${2:-}" ||:
     fi
   fi
 }
@@ -147,7 +157,14 @@ if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
 fi
 
 shell_quote() { # str
-  printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+  case "$1" in
+    *"'"*)
+      printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+      ;;
+    *)
+      printf "'%s'" "$1"
+      ;;
+  esac
 }
 
 if [ -n "${MINC_QEMU:-}" ]; then
@@ -323,6 +340,7 @@ else
   ln -s /dev/pts/ptmx "$RD/dev/ptmx"
 
   :;: 'Bind fundamental device files to new /dev';:
+  touch "$RD/dev/null" "$RD/dev/zero" "$RD/dev/full" "$RD/dev/random" "$RD/dev/urandom" "$RD/dev/tty"
   bindmounts /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty
   # Standard POSIX file descriptor symlinks inside /dev
   ln -s /proc/self/fd "$RD/dev/fd"
@@ -341,7 +359,7 @@ mount -t proc -o rw,nosuid,nodev,noexec,relatime proc "$RD/proc"
 # Make kernel control paths under /proc read-only inside the container so
 # container processes cannot modify host sysctls or trigger sysrq.
 for _p in /proc/sys /proc/sysrq-trigger /proc/irq /proc/bus; do
-  bindmount_ro "$_p"
+  bindmount_ro "$_p" "nosuid,nodev,noexec,relatime"
 done
 # Mask host-wide diagnostic files that could leak host memory or kernel info.
 for _p in /proc/kcore /proc/keys /proc/timer_list /proc/sched_debug; do

@@ -27,7 +27,14 @@ trap '' INT QUIT
 [ -d "${MINC_TMPDIR:-}" ]
 
 shell_quote() { # str
-  printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+  case "$1" in
+    *"'"*)
+      printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
+      ;;
+    *)
+      printf "'%s'" "$1"
+      ;;
+  esac
 }
 
 # Persist MINC_* configuration variables in safely quoted POSIX shell form so
@@ -35,30 +42,37 @@ shell_quote() { # str
 # spaces, quotes, or multiline values (e.g. MINC_ENV_LIST).
 save_minc_settings() { # target_file
   _dst=$1
-  : > "$_dst"
-  for _var in \
-    MINC_UTSNAME MINC_NETNS MINC_NETMODE MINC_PORT_MAP MINC_DNS MINC_RWBIND \
-    MINC_USERSPEC MINC_DROPCAPS MINC_NO_NEW_PRIVS MINC_READONLY MINC_USE_DEV \
-    MINC_MNT_DEBUGFS MINC_PIVOT MINC_DIRECT MINC_X11 MINC_ARCH MINC_CROSS_QEMU \
-    MINC_CPUMASK MINC_CPUS MINC_UM_NCPUS MINC_UM_SECCOMP \
-    MINC_MEM_LIMIT MINC_MEM_SWAP MINC_MEM_KMEM MINC_CPU_SHARES \
-    MINC_CPU_QUOTA MINC_PID_MAX MINC_BACKGROUND MINC_KEEPDIR MINC_WORKDIR \
-    MINC_ROOTLESS MINC_NOPRIV MINC_KEEP_ID MINC_QEMU MINC_BASEDIR MINC_ENV_LIST
-  do
-    eval "_isset=\${${_var}+set}"
-    [ -n "$_isset" ] || continue
-    eval "_val=\${${_var}}"
-    case "$_var" in
-      MINC_KEEPDIR|MINC_PIVOT|MINC_READONLY|MINC_NO_NEW_PRIVS|MINC_X11|MINC_KEEP_ID)
-        printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" >> "$_dst"
-        ;;
-      *)
-        if [ -n "$_val" ]; then
-          printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" >> "$_dst"
-        fi
-        ;;
-    esac
-  done
+  {
+    for _var in \
+      MINC_UTSNAME MINC_NETNS MINC_NETMODE MINC_PORT_MAP MINC_DNS MINC_RWBIND \
+      MINC_USERSPEC MINC_DROPCAPS MINC_NO_NEW_PRIVS MINC_READONLY MINC_USE_DEV \
+      MINC_MNT_DEBUGFS MINC_PIVOT MINC_DIRECT MINC_X11 MINC_ARCH MINC_CROSS_QEMU \
+      MINC_CPUMASK MINC_CPUS MINC_UM_NCPUS MINC_UM_SECCOMP \
+      MINC_MEM_LIMIT MINC_MEM_SWAP MINC_MEM_KMEM MINC_CPU_SHARES \
+      MINC_CPU_QUOTA MINC_PID_MAX MINC_BACKGROUND MINC_KEEPDIR MINC_WORKDIR \
+      MINC_ROOTLESS MINC_NOPRIV MINC_KEEP_ID MINC_QEMU MINC_BASEDIR MINC_ENV_LIST
+    do
+      eval "_isset=\${${_var}+set}"
+      [ -n "$_isset" ] || continue
+      eval "_val=\${${_var}}"
+      case "$_var" in
+        MINC_KEEPDIR|MINC_PIVOT|MINC_READONLY|MINC_NO_NEW_PRIVS|MINC_X11|MINC_KEEP_ID)
+          case "$_val" in
+            *"'"*) printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" ;;
+            *) printf "export %s='%s'\n" "$_var" "$_val" ;;
+          esac
+          ;;
+        *)
+          if [ -n "$_val" ]; then
+            case "$_val" in
+              *"'"*) printf "export %s=%s\n" "$_var" "$(shell_quote "$_val")" ;;
+              *) printf "export %s='%s'\n" "$_var" "$_val" ;;
+            esac
+          fi
+          ;;
+      esac
+    done
+  } > "$_dst"
 }
 
 :;: "Save current setting parameters" ;:
@@ -264,8 +278,10 @@ else
   fi
 fi
 [ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
-echo "127.0.0.1	localhost" > "$MINC_TMPDIR/hosts"
-ip a | grep -w inet | sed 's/.*inet \([0-9.]*\)[^0-9]*.*/\1/' | xargs printf "%s\t$MINC_UTSNAME\n" >> "$MINC_TMPDIR/hosts"
+{
+  printf "127.0.0.1\tlocalhost\n"
+  ip a | awk -v h="$MINC_UTSNAME" '/[[:space:]]inet / { sub(/\/.*/, "", $2); printf "%s\t%s\n", $2, h }'
+} > "$MINC_TMPDIR/hosts"
 
 if [ -n "${MINC_CPUMASK:-}" ]; then
   :;: "Setup CPU limitations by CPUSET";:
@@ -275,6 +291,9 @@ fi
 if [ -n "${MINC_QEMU:-}" ] && { [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; }; then
   # In rootless VM mode, MINC_MEM_LIMIT sizes the VM's RAM directly (QEMU -m /
   # UML mem=) rather than requiring a delegated host Cgroup v2 subtree.
+  CAGECMD=""
+elif [ -z "${MINC_MEM_LIMIT:-}${MINC_CPU_SHARES:-}${MINC_CPU_QUOTA:-}${MINC_PID_MAX:-}" ]; then
+  # Skip spawning minc-cage when no cgroup resource limits were requested.
   CAGECMD=""
 else
   CAGECMD=$("$MINCCAGE" --prepare $$)
