@@ -303,6 +303,21 @@ minc_moult() { # arch virtdir kernel_opt
       fi
     fi
 
+    # Save host TTY termios before launching UML: when both con0 (e.g.
+    # con0=null,fd:2 under --debug) and con1 (con1=fd:0,fd:1) point at the
+    # same host TTY, UML's fd_open() puts the TTY into raw mode on con0 first,
+    # causing con1 to snapshot the already-raw termios and restore raw mode
+    # (no ECHO/ICANON) when close_lines() closes vts[0] before vts[1].
+    _um_tty_fd=
+    _um_saved_stty=
+    if [ -t 0 ]; then
+      _um_tty_fd=0
+      _um_saved_stty=$(stty -g 2>/dev/null ||:)
+    elif [ -t 2 ]; then
+      _um_tty_fd=2
+      _um_saved_stty=$(stty -g <&2 2>/dev/null ||:)
+    fi
+
     _rc=0
     # Word-split $3, $_um_net, $_um_extra intentionally: UML parses each argv[]
     # element individually via __uml_setup (e.g. quiet, ip=, vec0:, ncpus=).
@@ -312,6 +327,13 @@ minc_moult() { # arch virtdir kernel_opt
       "uml_dir=$_uml_dir" "umid=vm" \
       con=null "$_con0" "$_con1" ssl=null \
       $_um_net $_um_extra $3 minc.fs=hostfs console=tty0 noreboot || _rc=$?
+    if [ -n "$_um_saved_stty" ]; then
+      if [ "$_um_tty_fd" = "2" ]; then
+        stty "$_um_saved_stty" <&2 2>/dev/null ||:
+      else
+        stty "$_um_saved_stty" 2>/dev/null ||:
+      fi
+    fi
     rm -f "$2/vm.sockdir"
     if [ "$_uml_dir_tmp" -eq 1 ]; then
       rm -rf "$_uml_dir"

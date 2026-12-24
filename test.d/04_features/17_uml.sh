@@ -230,6 +230,48 @@ assert "PTY_OK\r\n" in text, f"missing CRLF output in {text!r}"
 assert not any(text[i] == "\n" and (i == 0 or text[i - 1] != "\r") for i in range(len(text))), f"bare LF found in {text!r}"
 assert "Cannot set tty process group" not in text, f"controlling tty error in {text!r}"
 PY
+
+  # 7b. --debug on an interactive PTY must not leave the host terminal in raw mode (ECHO/ICANON lost)
+  python3 - << 'PY'
+import os, pty, select, subprocess, termios, time
+
+master, slave = pty.openpty()
+before = termios.tcgetattr(slave)
+p = subprocess.Popen(
+    ["./minc", "--debug", "--um", "true"],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+)
+os.close(slave)
+deadline = time.time() + 20
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            if not os.read(master, 4096):
+                break
+        except OSError:
+            break
+    if p.poll() is not None:
+        while True:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r:
+                break
+            try:
+                if not os.read(master, 4096):
+                    break
+            except OSError:
+                break
+        break
+after = termios.tcgetattr(master)
+os.close(master)
+rc = p.wait(timeout=3)
+assert rc == 0, f"expected rc=0, got {rc}"
+assert (after[3] & termios.ECHO) == (before[3] & termios.ECHO), \
+    f"ECHO changed: before={hex(before[3])} after={hex(after[3])}"
+assert (after[3] & termios.ICANON) == (before[3] & termios.ICANON), \
+    f"ICANON changed: before={hex(before[3])} after={hex(after[3])}"
+assert after[:4] == before[:4], f"termios flags altered: before={before[:4]} after={after[:4]}"
+PY
 fi
 
 # 8. SMP + seccomp verification (when UML kernel was built with CONFIG_SMP=y)
