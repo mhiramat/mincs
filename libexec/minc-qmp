@@ -27,6 +27,7 @@ Commands:
   snapshot-blk <device> <file> [format]             Live CoW block snapshot (qcow2)
   block-job-wait <device> [timeout_s]               Wait until block job reaches ready
   block-job-complete <device>                       Complete/pivot a ready block job
+  agent <cmd> [timeout_s]                           Send command to ermine-agent socket
 EOF
   exit 1
 }
@@ -332,6 +333,40 @@ case "$ACTION" in
     [ $# -ge 1 ] || usage
     _dev_q=$(json_escape "$1")
     qmp_call "{\"execute\":\"block-job-complete\",\"arguments\":{\"device\":${_dev_q}}}" > /dev/null
+    ;;
+  agent)
+    [ $# -ge 1 ] || usage
+    _acmd=$1
+    _atimeout=${2:-5}
+    _atmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-agent-XXXXXX")
+    _ain="$_atmp/in"
+    _aout="$_atmp/out"
+    mkfifo "$_ain" "$_aout"
+    exec 3<>"$_ain"
+    if command -v socat > /dev/null 2>&1; then
+      ( exec socat - "UNIX-CONNECT:${SOCK}" <&3 ) > "$_aout" 2>/dev/null &
+    else
+      ( exec python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.stdin.buffer.readline()); print(s.recv(4096).decode(),end='')" "$SOCK" <&3 ) > "$_aout" 2>/dev/null &
+    fi
+    _aspid=$!
+    ( sleep "$_atimeout" 2>/dev/null && kill "$_aspid" 2>/dev/null ) >/dev/null 2>&1 &
+    _atpid=$!
+    exec 4<"$_aout"
+    printf '%s\n' "$_acmd" >&3
+    _areply=
+    if IFS= read -r _areply <&4; then
+      _areply=$(printf '%s' "$_areply" | tr -d '\r')
+    fi
+    exec 3>&- 4<&-
+    kill "$_atpid" "$_aspid" 2>/dev/null ||:
+    wait "$_atpid" "$_aspid" 2>/dev/null ||:
+    rm -rf "$_atmp"
+    [ -n "$_areply" ] || exit 1
+    printf '%s\n' "$_areply"
+    case "$_areply" in
+      ok|ok\ *|pong) exit 0 ;;
+      *) exit 1 ;;
+    esac
     ;;
   *)
     usage

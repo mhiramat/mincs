@@ -297,10 +297,11 @@ configure_kernel() { # outdir
       SOUND UML_SOUND PPP SLIP DUMMY TUN
     kconfig_string CON_CHAN "null"
   else
-    # config kvm/virtio configs (including both virtiofs and 9p host sharing)
+    # config kvm/virtio configs (including virtiofs, 9p, and virtio-blk C/R)
     kconfigs_y VIRTUALIZATION HYPERVISOR_GUEST PARAVIRT KVM_GUEST \
       PCI PCI_MSI VIRTIO BLOCK BLK_DEV BLK_DEV_INITRD \
       VIRTIO_PCI VIRTIO_BLK VIRTIO_CONSOLE VIRTIO_NET VIRTIO_INPUT \
+      EXT4_FS SQUASHFS SQUASHFS_ZSTD SQUASHFS_XZ SQUASHFS_LZ4 \
       FUSE_FS VIRTIO_FS \
       NETWORK_FILESYSTEMS NET_9P NET_9P_VIRTIO 9P_FS 9P_FS_POSIX_ACL \
       PCI_HOST_GENERIC HW_RANDOM_VIRTIO
@@ -309,7 +310,8 @@ configure_kernel() { # outdir
     kconfigs_y ARM_AMBA SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE \
       RTC_DRV_PL031 RTC_HCTOSYS
   elif [ "$ARCH" = x86_64 ] || [ "$ARCH" = i386 ]; then
-    kconfigs_y SERIAL_8250 SERIAL_8250_CONSOLE PCI_MMCONFIG
+    kconfigs_y SERIAL_8250 SERIAL_8250_CONSOLE PCI_MMCONFIG \
+      RTC_CLASS RTC_DRV_CMOS RTC_HCTOSYS
   fi
   # shellcheck disable=SC2086
   make olddefconfig O="$1" $LLVM_OPT
@@ -587,11 +589,51 @@ mount_9p() {
   mount -t 9p -o trans=virtio,version=9p2000.L,posixacl,cache=none minc /mnt
 }
 
+mount_blk() {
+  # Block-backed QEMU C/R storage mode:
+  #   /dev/vda      : ext4/ext2 writable disk (upper/, work/, run.sh, resolv.conf, hosts)
+  #   /dev/vdb..vdh : read-only squashfs image layers (ordered top-to-bottom)
+  # Compose them inside the guest kernel via OverlayFS at /mnt/root so
+  # unlinked-but-open files, POSIX locks, and live/CoW snapshots work 100%.
+  mkdir -p /mnt/rw /mnt/root
+  if ! mount -t ext4 /dev/vda /mnt/rw 2>/dev/null; then
+    mount -t ext2 /dev/vda /mnt/rw || return 1
+  fi
+  mkdir -p /mnt/rw/upper /mnt/rw/work
+  _lowers=""
+  _idx=0
+  for _dev in /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg /dev/vdh; do
+    [ -b "$_dev" ] || break
+    _mp="/mnt/ro${_idx}"
+    mkdir -p "$_mp"
+    if ! mount -t squashfs -o ro "$_dev" "$_mp" 2>/dev/null; then
+      mount -o ro "$_dev" "$_mp" || return 1
+    fi
+    _lowers="${_lowers:+${_lowers}:}${_mp}"
+    _idx=$((_idx + 1))
+  done
+  if [ -n "$_lowers" ]; then
+    mount -t overlay overlay \
+      -o "lowerdir=${_lowers},upperdir=/mnt/rw/upper,workdir=/mnt/rw/work" \
+      /mnt/root || return 1
+  else
+    mount --bind /mnt/rw/upper /mnt/root || return 1
+  fi
+  for _f in run.sh resolv.conf hosts; do
+    [ -f "/mnt/rw/$_f" ] && ln -sf "/mnt/rw/$_f" "/mnt/$_f"
+  done
+  return 0
+}
+
 mount_host() {
   _fs=$(get_cmdline_param minc.fs ||:)
   case "$_fs" in
     hostfs)
       mount -t hostfs -o sync minc /mnt
+      return $?
+      ;;
+    blk)
+      mount_blk
       return $?
       ;;
     virtiofs)
@@ -622,8 +664,17 @@ run_minc() {
       trap '' HUP
       sh /mnt/run.sh
       _rc=$?
-      echo "$_rc" > /mnt/exitcode 2>/dev/null ||:
-      umount /mnt 2>/dev/null ||:
+      if [ -d /mnt/rw ]; then
+        echo "$_rc" > /mnt/rw/exitcode 2>/dev/null ||:
+        umount /mnt/root 2>/dev/null ||:
+        for _ro in /mnt/ro*; do
+          [ -d "$_ro" ] && umount "$_ro" 2>/dev/null ||:
+        done
+        umount /mnt/rw 2>/dev/null ||:
+      else
+        echo "$_rc" > /mnt/exitcode 2>/dev/null ||:
+        umount /mnt 2>/dev/null ||:
+      fi
       sync
       # Use poweroff -f to invoke reboot(RB_POWER_OFF) immediately instead of
       # signaling BusyBox init, which adds two hardcoded 1-second sleeps.
@@ -652,6 +703,62 @@ exec /bin/sh
 EOF
   chmod a+x mincshell.sh
 
+  # Lightweight virtio-serial guest agent for QEMU checkpoint/restore:
+  # listens on /dev/vport* (name=minc.agent) to sync filesystems before
+  # checkpoint and resync CLOCK_REALTIME from the host RTC after restore.
+  mkdir -p usr/libexec
+  cat > usr/libexec/ermine-agent << 'EOF'
+#!/bin/sh
+_port=""
+for _p in /sys/class/virtio-ports/vport*; do
+  [ -r "$_p/name" ] || continue
+  read -r _name < "$_p/name" 2>/dev/null || continue
+  if [ "$_name" = "minc.agent" ]; then
+    _port="/dev/$(basename "$_p")"
+    break
+  fi
+done
+[ -c "$_port" ] || exit 0
+
+while [ -c "$_port" ]; do
+  # virtio_console allows only a single open() per port (second open returns
+  # EBUSY), so open it once read-write on fd 3 for both requests and replies.
+  if ! exec 3<>"$_port" 2>/dev/null; then
+    sleep 0.1 2>/dev/null || sleep 1
+    continue
+  fi
+  while IFS= read -r _cmd <&3; do
+    _cmd=$(printf '%s' "$_cmd" | tr -d '\r')
+    case "$_cmd" in
+      ping)
+        printf 'pong\n' >&3
+        ;;
+      sync)
+        sync
+        printf 'ok\n' >&3
+        ;;
+      hwclock)
+        hwclock -s -u 2>/dev/null || hwclock -s 2>/dev/null ||:
+        printf 'ok %s\n' "$(date +%s)" >&3
+        ;;
+      poweroff)
+        printf 'ok\n' >&3
+        sync
+        exec poweroff -f
+        ;;
+      "")
+        ;;
+      *)
+        printf 'err unknown\n' >&3
+        ;;
+    esac
+  done
+  exec 3>&- 3<&-
+  sleep 0.1 2>/dev/null || sleep 1
+done
+EOF
+  chmod a+x usr/libexec/ermine-agent
+
   # Fast-path PID 1 entrypoint for minc --um / --qemu runs (when minc.fs= is
   # present on the kernel command line): skips BusyBox /sbin/init + inittab and
   # unnecessary debugfs/tracefs probes, attaching directly to the container TTY.
@@ -665,6 +772,9 @@ mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null ||:
 ip link set lo up
+if [ -x /usr/libexec/ermine-agent ] && [ -d /sys/class/virtio-ports ]; then
+  /usr/libexec/ermine-agent >/dev/null 2>&1 &
+fi
 if [ -c "/dev/${QEMU_TTY}" ]; then
   exec < "/dev/${QEMU_TTY}" > "/dev/${QEMU_TTY}" 2>&1
 fi

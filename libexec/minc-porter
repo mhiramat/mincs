@@ -744,17 +744,18 @@ cmd_checkpoint() {
     _vm_machine=""
     _vm_cpu=""
     _vm_fs_mode="virtiofs"
+    _vm_agent="0"
     _vml_sha=""
     _ird_sha=""
     if [ -f "$_cdir/vm.meta" ]; then
       _vm_info=$( (
         vm_arch=""; vm_qemu_arch=""; vm_mem=""; vm_smp=""; vm_machine=""
-        vm_cpu=""; vm_fs_mode=""; vmlinuz_sha256=""; initramfs_sha256=""
+        vm_cpu=""; vm_fs_mode=""; vm_agent="0"; vmlinuz_sha256=""; initramfs_sha256=""
         # shellcheck disable=SC1090,SC1091
         . "$_cdir/vm.meta"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
           "$vm_arch" "$vm_qemu_arch" "$vm_mem" "$vm_smp" "$vm_machine" \
-          "$vm_cpu" "$vm_fs_mode" "$vmlinuz_sha256" "$initramfs_sha256"
+          "$vm_cpu" "$vm_fs_mode" "${vm_agent:-0}" "$vmlinuz_sha256" "$initramfs_sha256"
       ) )
       _vm_arch=$(printf "%s" "$_vm_info" | cut -f1)
       _vm_qemu_arch=$(printf "%s" "$_vm_info" | cut -f2)
@@ -763,8 +764,9 @@ cmd_checkpoint() {
       _vm_machine=$(printf "%s" "$_vm_info" | cut -f5)
       _vm_cpu=$(printf "%s" "$_vm_info" | cut -f6)
       _vm_fs_mode=$(printf "%s" "$_vm_info" | cut -f7)
-      _vml_sha=$(printf "%s" "$_vm_info" | cut -f8)
-      _ird_sha=$(printf "%s" "$_vm_info" | cut -f9)
+      _vm_agent=$(printf "%s" "$_vm_info" | cut -f8)
+      _vml_sha=$(printf "%s" "$_vm_info" | cut -f9)
+      _ird_sha=$(printf "%s" "$_vm_info" | cut -f10)
     fi
 
     if [ "$_vm_fs_mode" = "9p" ]; then
@@ -788,6 +790,10 @@ cmd_checkpoint() {
     mkdir -p "$_ckpt_dir"
     rm_rf_safe "$_ckpt_dir/qemu"
     mkdir -p "$_ckpt_dir/qemu"
+
+    if [ "$_vm_agent" = "1" ] && [ -S "$_vm_sockdir/agent.sock" ]; then
+      "$MINCQMP" "$_vm_sockdir/agent.sock" agent sync 3 > /dev/null 2>&1 ||:
+    fi
 
     :;: 'Pause QEMU VM and serialize state via QMP migrate';:
     if ! "$MINCQMP" "$_qmp_sock" stop; then
@@ -885,6 +891,7 @@ cmd_checkpoint() {
       printf "vm_machine=%s\n" "$(shell_quote "$_vm_machine")"
       printf "vm_cpu=%s\n" "$(shell_quote "$_vm_cpu")"
       printf "vm_fs_mode=%s\n" "$(shell_quote "$_vm_fs_mode")"
+      printf "vm_agent=%s\n" "$(shell_quote "$_vm_agent")"
       printf "vm_format=%s\n" "$(shell_quote "$_ckpt_fmt")"
       printf "vmlinuz_sha256=%s\n" "$(shell_quote "$_vml_sha")"
       printf "initramfs_sha256=%s\n" "$(shell_quote "$_ird_sha")"
@@ -1433,16 +1440,17 @@ $_cp	$_hp"
     _vm_machine=""
     _vm_cpu=""
     _vm_fs_mode=""
+    _vm_agent="0"
     _vm_format=""
     if [ -f "$_ckpt_dir/meta" ]; then
       _minfo=$( (
         arch=""; vm_qemu_arch=""; vm_mem=""; vm_smp=""; vm_machine=""
-        vm_cpu=""; vm_fs_mode=""; vm_format=""
+        vm_cpu=""; vm_fs_mode=""; vm_agent="0"; vm_format=""
         # shellcheck disable=SC1090,SC1091
         . "$_ckpt_dir/meta"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
           "$arch" "$vm_qemu_arch" "$vm_mem" "$vm_smp" "$vm_machine" \
-          "$vm_cpu" "$vm_fs_mode" "$vm_format"
+          "$vm_cpu" "$vm_fs_mode" "${vm_agent:-0}" "$vm_format"
       ) )
       _vm_arch=$(printf "%s" "$_minfo" | cut -f1)
       _vm_qemu_arch=$(printf "%s" "$_minfo" | cut -f2)
@@ -1451,7 +1459,8 @@ $_cp	$_hp"
       _vm_machine=$(printf "%s" "$_minfo" | cut -f5)
       _vm_cpu=$(printf "%s" "$_minfo" | cut -f6)
       _vm_fs_mode=$(printf "%s" "$_minfo" | cut -f7)
-      _vm_format=$(printf "%s" "$_minfo" | cut -f8)
+      _vm_agent=$(printf "%s" "$_minfo" | cut -f8)
+      _vm_format=$(printf "%s" "$_minfo" | cut -f9)
     fi
     [ -z "$_vm_arch" ] && _vm_arch=$(uname -m)
     [ -z "$_vm_qemu_arch" ] && _vm_qemu_arch=$_vm_arch
@@ -1482,6 +1491,7 @@ $_cp	$_hp"
     [ -n "$_vm_machine" ] && export MINC_QEMU_MACHINE="$_vm_machine"
     [ -n "$_vm_cpu" ] && export MINC_QEMU_CPU="$_vm_cpu"
     [ -n "$_vm_fs_mode" ] && export MINC_QEMU_FS="$_vm_fs_mode"
+    export MINC_QEMU_AGENT="$_vm_agent"
 
     if [ "$(id -u)" -ne 0 ]; then
       export MINC_ROOTLESS=1

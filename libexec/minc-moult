@@ -399,7 +399,20 @@ minc_moult() { # arch virtdir kernel_opt
   _vm_sockdir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/mincs-vm-XXXXXX")
   printf "%s\n" "$_vm_sockdir" > "$2/vm.sockdir"
   _qmp_sock="$_vm_sockdir/qmp.sock"
+  _agent_sock="$_vm_sockdir/agent.sock"
   QEMU_OPT="$QEMU_OPT -qmp unix:${_qmp_sock},server=on,wait=off -rtc base=utc,clock=host"
+
+  # Attach the lightweight virtio-serial guest agent (minc.agent) for
+  # persistent / background VMs so checkpoint can flush guest filesystems and
+  # restore can resync CLOCK_REALTIME from the host RTC via hwclock -s.
+  _vm_agent=0
+  if [ "${MINC_QEMU_AGENT:-}" = "1" ] || \
+     { [ -z "${MINC_QEMU_AGENT:-}" ] && { [ "${MINC_KEEPDIR:-0}" = "1" ] || [ -n "${MINC_BACKGROUND:-}" ]; }; }; then
+    _vm_agent=1
+    QEMU_OPT="$QEMU_OPT -device virtio-serial-pci \
+      -chardev socket,id=agent0,path=${_agent_sock},server=on,wait=off \
+      -device virtserialport,chardev=agent0,name=minc.agent"
+  fi
 
   # On x86_64/i386, strip default QEMU devices (VGA, floppy, parallel, USB)
   # with -nodefaults and attach only the serial console to stdio (or an append
@@ -503,6 +516,7 @@ minc_moult() { # arch virtdir kernel_opt
       printf "vm_machine='%s'\n" "$_resolved_machine"
       printf "vm_cpu='%s'\n" "$QEMU_CPU_MODEL"
       printf "vm_fs_mode='%s'\n" "$FS_TYPE"
+      printf "vm_agent='%s'\n" "$_vm_agent"
       printf "vmlinuz_sha256='%s'\n" "$_vml_sha"
       printf "initramfs_sha256='%s'\n" "$_ird_sha"
     } > "$2/vm.meta"
@@ -537,6 +551,9 @@ minc_moult() { # arch virtdir kernel_opt
       # shellcheck disable=SC2086
       if "$LIBEXEC/minc-qmp" "$_qmp_sock" migrate-incoming "$MINC_QEMU_RESTORE_URI" $_inc_flags && \
          "$LIBEXEC/minc-qmp" "$_qmp_sock" cont; then
+        if [ "$_vm_agent" -eq 1 ] && [ -S "$_agent_sock" ]; then
+          "$LIBEXEC/minc-qmp" "$_agent_sock" agent hwclock 3 > /dev/null 2>&1 ||:
+        fi
         printf "ok\n" > "$2/qemu-restore.ok"
         wait "$_qemu_pid" || _rc=$?
       else
