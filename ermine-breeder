@@ -437,6 +437,12 @@ build_busybox() { # workdir rootfsdir
   kconfigs_y STATIC
   kconfigs_n HUSH BASH_IS_NONE
   kconfigs_y ASH SH_IS_ASH BASH_IS_ASH
+  # Enable BusyBox standalone/NOFORK/NOEXEC execution inside ash so guest
+  # shell scripts run mkdir/rmdir/touch/pivot_root/umount/ln/rm/mknod/stty
+  # without fork/execve overhead (critical under UML ptrace). minc-leash
+  # resolves container binaries to explicit PATH-based paths before exec so
+  # standalone applets never shadow container workloads.
+  kconfigs_y FEATURE_PREFER_APPLETS FEATURE_SH_NOFORK FEATURE_SH_STANDALONE
   # Explicitly enable all BusyBox applets required by minc/marten inside Ermine
   # so user_configure_busybox (e.g. minimize_busybox) cannot accidentally drop them:
   # - Container namespaces & root switch: pivot_root, chroot, unshare, nsenter
@@ -682,10 +688,12 @@ EOF
 ::1         localhost localhost.localdomain localhost6 localhost6.localdomain6
 EOF
 
-  # Replace legacy /init symlink with a switch_root bootstrapper: Linux
-  # pivot_root(2) fails with EINVAL on the kernel's initial rootfs (initramfs),
-  # so we move the rootfs into a regular tmpfs via switch_root(8) before
-  # starting the guest init. This allows minc inside Ermine to use pivot_root(2).
+  # Replace legacy /init symlink with a switch_root bootstrapper: on Linux < 7.x,
+  # pivot_root(2) fails with EINVAL on the kernel's parentless initial rootfs
+  # (mount_id == parent_id in /proc/self/mountinfo), so we copy the rootfs into
+  # a regular tmpfs via switch_root(8). On Linux 7.x+, initramfs rootfs is
+  # layered over an immutable nullfs (mount_id != parent_id), so pivot_root(2)
+  # works directly and we skip the expensive cp -a + switch_root entirely.
   rm -f init
   cat > init << 'EOF'
 #!/bin/sh
@@ -745,7 +753,9 @@ if [ "$$" -eq 1 ] && [ ! -e /.switched_root ]; then
     fi
     exec /sbin/switch_root /newroot "$NEXT_INIT" "$@"
   fi
-  umount /proc 2>/dev/null ||:
+  if [ "$NEXT_INIT" != "/mincinit" ]; then
+    umount /proc 2>/dev/null ||:
+  fi
   exec "$NEXT_INIT" "$@"
 fi
 exec /sbin/init "$@"

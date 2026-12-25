@@ -149,6 +149,35 @@ format_drop_all_caps() { # caplist
   printf "%s\n" "$1" | sed 's/\([^,][^,]*\)/-\1/g'
 }
 
+# resolve_in_path: locate an executable file on PATH (never matching shell
+# builtins or BusyBox FEATURE_SH_STANDALONE embedded applets) and print its
+# explicit path containing "/". Executing a path with "/" guarantees BusyBox
+# ash calls execve(2) on the container's own binary rather than an embedded
+# applet after pivot_root.
+resolve_in_path() { # cmd
+  case "$1" in
+    */*)
+      if [ -x "$1" ] && [ ! -d "$1" ]; then
+        printf "%s\n" "$1"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  _old_ifs=$IFS
+  IFS=:
+  for _d in $PATH; do
+    [ -z "$_d" ] && _d=.
+    if [ -x "$_d/$1" ] && [ ! -d "$_d/$1" ]; then
+      IFS=$_old_ifs
+      printf "%s\n" "$_d/$1"
+      return 0
+    fi
+  done
+  IFS=$_old_ifs
+  return 1
+}
+
 # build_setpriv_opts: inspect available setpriv(1) flags (handling differences
 # between util-linux and BusyBox builds) and print the option list to stdout.
 # When MINC_SETPRIV_FEATS is pre-populated (e.g. host-probed for same-rootfs
@@ -161,13 +190,14 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
   _userspec=$2
   _nnp=$3
   _keep_id=${4:-0}
+  _sp=${SP_BIN:-setpriv}
   _feats=${MINC_SETPRIV_FEATS:-}
   if [ -z "$_feats" ]; then
     # Temporarily pause xtrace while parsing full "setpriv --help" text so
     # --debug logs do not dump 80+ lines of help text on every capability check.
     _was_x=0
     case "$-" in *x*) _was_x=1; set +x ;; esac
-    _help=$(setpriv --help 2>&1 ||:)
+    _help=$("$_sp" --help 2>&1 ||:)
     _feats=" "
     case "$_help" in *--bounding-set*) _feats="${_feats}bs " ;; esac
     case "$_help" in *--inh-caps*) _feats="${_feats}inh " ;; esac
@@ -192,7 +222,7 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
         *" bs "*) _opts="$_opts --bounding-set=$_dropcaps" ;;
       esac
     fi
-    if setpriv --ambient-caps=-all true 2>/dev/null; then
+    if "$_sp" --ambient-caps=-all true 2>/dev/null; then
       _opts="$_opts --ambient-caps=-all"
       case "$_feats" in
         *" inh "*) _opts="$_opts --inh-caps=-all" ;;
@@ -200,7 +230,7 @@ build_setpriv_opts() { # dropcaps userspec no_new_privs [keep_id]
     else
       # BusyBox setpriv supports --ambient-caps/--inh-caps but not the "-all"
       # shorthand; enumerate active capabilities via "setpriv --dump" instead.
-      _dump=$(setpriv --dump 2>/dev/null ||:)
+      _dump=$("$_sp" --dump 2>/dev/null ||:)
       _amb_list=$(printf "%s\n" "$_dump" | sed -n 's/^Ambient capabilities: //p')
       _inh_list=$(printf "%s\n" "$_dump" | sed -n 's/^Inheritable capabilities: //p')
       _amb_drop=$(format_drop_all_caps "$_amb_list")
@@ -320,9 +350,10 @@ if [ "$KEEP_ID" -eq 0 ] && [ "$(id -u)" -eq 0 ] && [ "$(id -g)" -eq 0 ]; then
 fi
 
 # Determine whether pivot_root(2) can be used:
-# - pivot_root(2) fails with EINVAL when the active "/" mount is the kernel's
-#   initial rootfs (initramfs). Check the topmost "/" entry in /proc/mounts
-#   so environments that used switch_root onto tmpfs are detected accurately.
+# - On Linux < 7.x, pivot_root(2) fails with EINVAL when the active "/" mount
+#   is the kernel's parentless initial rootfs (mount_id == parent_id in
+#   /proc/self/mountinfo). On Linux 7.x+, initramfs rootfs is layered over an
+#   immutable nullfs (mount_id != parent_id), so pivot_root(2) succeeds directly.
 # - Host-side tracers (MINC_DEBUG_PREFIX, e.g. strace from minc-trapper) must
 #   run from the host filesystem so they can write trace logs on the host.
 # - Unmounting /.orig after pivot_root requires umount inside the container
@@ -385,11 +416,14 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH
   :;: 'Make old root private and lazily unmount it to prevent root breakout';:
-  # When running inside an Ermine guest, /.orig/bin/busybox is a static binary
-  # in tmpfs; using it to lazily unmount /.orig avoids loading dynamic container
-  # mount/umount ELF binaries over hostfs+fuse-overlayfs (~100ms saved in UML).
-  if [ -x /.orig/bin/busybox ] && /.orig/bin/busybox umount -n -l /.orig 2>/dev/null; then
-    :
+  # Inside Ermine guests with BusyBox FEATURE_SH_STANDALONE/NOEXEC, bare
+  # "umount -n -l /.orig" runs in-process without execve; if /.orig/bin/busybox
+  # is present without standalone support, fall back to static /.orig/bin/busybox
+  # to avoid loading dynamic container mount/umount binaries over hostfs.
+  if [ -x /.orig/bin/busybox ]; then
+    if ! umount -n -l /.orig 2>/dev/null; then
+      /.orig/bin/busybox umount -n -l /.orig
+    fi
   else
     # minc-core already marked "/" rprivate; in rootless user namespaces,
     # re-applying --make-rprivate on locked host mounts may fail (error 5005).
@@ -408,10 +442,25 @@ if [ "$USE_PIVOT" -eq 1 ]; then
   fi
   cd "${WORKDIR:-/}"
 
+  # Resolve the target command on the container's PATH to an explicit path
+  # containing "/" so BusyBox ash with FEATURE_SH_STANDALONE never shadows a
+  # container workload with an embedded applet.
+  case "$CMD" in
+    */*) CMD_BIN=$CMD ;;
+    *)
+      CMD_BIN=$(resolve_in_path "$CMD" ||:)
+      if [ -z "$CMD_BIN" ]; then
+        echo "minc-leash: $CMD: not found" 1>&2
+        exit 127
+      fi
+      ;;
+  esac
+
   # After pivot_root, the container's own root is "/"; use setpriv(1) inside
   # the container to drop capabilities (including sys_chroot), switch UID/GID,
   # and optionally enable no_new_privs.
-  if command -v setpriv > /dev/null 2>&1; then
+  SP_BIN=$(resolve_in_path setpriv ||:)
+  if [ -n "$SP_BIN" ]; then
     :;: 'Drop sys_chroot and user-specified capabilities via setpriv';:
     SP_OPTS=$(build_setpriv_opts "$SP_CAPS" "$USERSPEC" "$NO_NEW_PRIVS" "$KEEP_ID")
     # BusyBox setpriv lacks --reuid/--regid; chain chpst -u when --user is set
@@ -422,8 +471,9 @@ if [ "$USE_PIVOT" -eq 1 ]; then
       case "$SP_OPTS" in
         *--reuid=*|*--regid=*) ;;
         *)
-          if command -v chpst > /dev/null 2>&1; then
-            USER_PREFIX="chpst -u $USERSPEC"
+          CHPST_BIN=$(resolve_in_path chpst ||:)
+          if [ -n "$CHPST_BIN" ]; then
+            USER_PREFIX="$CHPST_BIN -u $USERSPEC"
           else
             echo "Error: Neither setpriv --reuid nor chpst is available for --user." 1>&2
             exit 1
@@ -436,10 +486,10 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     apply_env_list "$ENV_LIST"
     if [ -n "$BG" ]; then
       # shellcheck disable=SC2086
-      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@" < /dev/null >> /dev/console 2>&1
+      exec "$SP_BIN" $SP_OPTS -- $USER_PREFIX "$CMD_BIN" "$@" < /dev/null >> /dev/console 2>&1
     else
       # shellcheck disable=SC2086
-      exec setpriv $SP_OPTS -- $USER_PREFIX "$CMD" "$@"
+      exec "$SP_BIN" $SP_OPTS -- $USER_PREFIX "$CMD_BIN" "$@"
     fi
   else
     :;: 'setpriv not found in container rootfs; fallback to direct exec/chroot';:
@@ -455,17 +505,18 @@ if [ "$USE_PIVOT" -eq 1 ]; then
     wash "^MINC_"
     apply_env_list "$ENV_LIST"
     if [ -n "$USERSPEC" ]; then
-      command -v chroot > /dev/null 2>&1 || { echo "Error: No chroot found" 1>&2; exit 1; }
+      CHROOT_BIN=$(resolve_in_path chroot ||:)
+      [ -n "$CHROOT_BIN" ] || { echo "Error: No chroot found" 1>&2; exit 1; }
       if [ -n "$BG" ]; then
-        exec chroot --userspec="$USERSPEC" / "$CMD" "$@" < /dev/null >> /dev/console 2>&1
+        exec "$CHROOT_BIN" --userspec="$USERSPEC" / "$CMD_BIN" "$@" < /dev/null >> /dev/console 2>&1
       else
-        exec chroot --userspec="$USERSPEC" / "$CMD" "$@"
+        exec "$CHROOT_BIN" --userspec="$USERSPEC" / "$CMD_BIN" "$@"
       fi
     else
       if [ -n "$BG" ]; then
-        exec "$CMD" "$@" < /dev/null >> /dev/console 2>&1
+        exec "$CMD_BIN" "$@" < /dev/null >> /dev/console 2>&1
       else
-        exec "$CMD" "$@"
+        exec "$CMD_BIN" "$@"
       fi
     fi
   fi

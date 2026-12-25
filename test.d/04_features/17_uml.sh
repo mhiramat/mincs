@@ -136,6 +136,12 @@ fi
 UOUT=$(./minc --um echo hello)
 [ "$UOUT" = "hello" ]
 
+# 1b. Bare command names must execute container binaries, never Ermine BusyBox applets
+if command -v ls > /dev/null 2>&1 && ls --version 2>&1 | grep -qi "coreutils"; then
+  ULS_VER=$(./minc --um ls --version)
+  printf "%s\n" "$ULS_VER" | grep -qi "coreutils"
+fi
+
 # 2. Verify guest runs under User-Mode Linux and /dev, /proc, /sys are distinct
 UINFO=$(./minc --um sh -c '
   grep -m1 "^vendor_id" /proc/cpuinfo
