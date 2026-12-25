@@ -217,7 +217,8 @@ fi
 count_checkpoints() { # cdir
   _cnt=0
   for _ck in "$1"/checkpoints/*; do
-    if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ]; then
+    if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ] || \
+       [ -f "$_ck/qemu/vmstate.bin" ] || [ -f "$_ck/qemu/vmstate.zst" ]; then
       _cnt=$((_cnt + 1))
     fi
   done
@@ -274,7 +275,8 @@ list_containers() {
     fi
     if [ "$STATUS" = "STOPPED" ]; then
       for _ckpt in "$_cdir"/checkpoints/*; do
-        if [ -d "$_ckpt/criu" ] || [ -f "$_ckpt/uml/vmstate.img" ]; then
+        if [ -d "$_ckpt/criu" ] || [ -f "$_ckpt/uml/vmstate.img" ] || \
+           [ -f "$_ckpt/qemu/vmstate.bin" ] || [ -f "$_ckpt/qemu/vmstate.zst" ]; then
           STATUS="CHECKPOINTED"
           break
         fi

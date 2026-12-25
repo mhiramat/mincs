@@ -197,7 +197,8 @@ inspect_one() { # target json_mode
   fi
   if [ "$_status" = "STOPPED" ]; then
     for _ck in "$_dir"/checkpoints/*; do
-      if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ]; then
+      if [ -d "$_ck/criu" ] || [ -f "$_ck/uml/vmstate.img" ] || \
+         [ -f "$_ck/qemu/vmstate.bin" ] || [ -f "$_ck/qemu/vmstate.zst" ]; then
         _status="CHECKPOINTED"
         break
       fi
@@ -347,6 +348,8 @@ $_b"
     _cbk=""
     if [ -f "$_ckd/uml/vmstate.img" ]; then
       _cbk="uml"
+    elif [ -f "$_ckd/qemu/vmstate.bin" ] || [ -f "$_ckd/qemu/vmstate.zst" ]; then
+      _cbk="qemu"
     elif [ -d "$_ckd/criu" ]; then
       _cbk="criu"
     else

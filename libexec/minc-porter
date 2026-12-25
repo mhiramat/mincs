@@ -19,6 +19,7 @@ MINCCOAT=$LIBEXEC_ABS/minc-coat
 MINCEXEC=$LIBEXEC_ABS/minc-exec
 MINCPORTER=$LIBEXEC_ABS/minc-porter
 MINCMCONSOLE=$LIBEXEC_ABS/minc-mconsole
+MINCQMP=$LIBEXEC_ABS/minc-qmp
 
 shell_quote() { # str
   printf "'%s'" "$(printf "%s\n" "$1" | sed "s/'/'\\\\''/g")"
@@ -56,10 +57,13 @@ cp_a_safe() { # src dst
   cp -a "$1" "$2"
 }
 
-# Detect checkpoint backend ('uml' or 'criu') from checkpoint directory.
+# Detect checkpoint backend ('uml', 'qemu', or 'criu') from checkpoint directory.
 ckpt_backend_of() { # ckpt_dir
   if [ -f "$1/uml/vmstate.img" ]; then
     printf "uml\n"
+    return 0
+  elif [ -f "$1/qemu/vmstate.bin" ] || [ -f "$1/qemu/vmstate.zst" ]; then
+    printf "qemu\n"
     return 0
   elif [ -d "$1/criu" ]; then
     printf "criu\n"
@@ -217,17 +221,22 @@ tar_has_xattrs() {
   tar --help 2>&1 | grep -q -- "--xattrs"
 }
 
+tar_has_sparse() {
+  tar --help 2>&1 | grep -q -- "--sparse"
+}
+
 tar_create_gz() { # archive_path_or_- src_dir
+  _tflags=""
+  tar_has_sparse && _tflags="$_tflags -S"
+  if tar_has_xattrs; then
+    _tflags="$_tflags --xattrs --xattrs-include=*"
+  fi
   if [ "$(id -u)" -ne 0 ] && unshare --user --map-root-user --map-auto true 2>/dev/null; then
-    if tar_has_xattrs; then
-      unshare --user --map-root-user --map-auto tar --xattrs --xattrs-include='*' -czf "$1" -C "$2" .
-    else
-      unshare --user --map-root-user --map-auto tar -czf "$1" -C "$2" .
-    fi
-  elif tar_has_xattrs; then
-    tar --xattrs --xattrs-include='*' -czf "$1" -C "$2" .
+    # shellcheck disable=SC2086
+    unshare --user --map-root-user --map-auto tar $_tflags -czf "$1" -C "$2" .
   else
-    tar -czf "$1" -C "$2" .
+    # shellcheck disable=SC2086
+    tar $_tflags -czf "$1" -C "$2" .
   fi
 }
 
@@ -412,6 +421,8 @@ export_checkpoint_archive() { # cdir ckpt_name export_file standalone
   mkdir -p "$_stage/container" "$_stage/checkpoint"
   if [ "$_backend" = "uml" ]; then
     cp -a "$_ckpt_dir/uml" "$_stage/checkpoint/uml"
+  elif [ "$_backend" = "qemu" ]; then
+    cp -a "$_ckpt_dir/qemu" "$_stage/checkpoint/qemu"
   else
     cp -a "$_ckpt_dir/criu" "$_stage/checkpoint/criu"
     for _pd in "$_ckpt_dir"/pre-[0-9]*; do
@@ -710,6 +721,188 @@ cmd_checkpoint() {
     exit 1
   fi
 
+  if [ -n "${MINC_QEMU:-}" ] && [ "${MINC_ARCH:-}" != "um" ]; then
+    if [ "$_pre_dump" -eq 1 ]; then
+      echo "Error: --pre-dump is CRIU-only; QEMU uses built-in dirty-page tracking during live migration." 1>&2
+      exit 1
+    fi
+    if [ ! -s "$_cdir/vm.sockdir" ]; then
+      echo "Error: QEMU runtime socket directory not recorded in $_cdir/vm.sockdir." 1>&2
+      exit 1
+    fi
+    _vm_sockdir=$(cat "$_cdir/vm.sockdir")
+    _qmp_sock="$_vm_sockdir/qmp.sock"
+    if [ ! -S "$_qmp_sock" ]; then
+      echo "Error: QEMU QMP socket not found at $_qmp_sock." 1>&2
+      exit 1
+    fi
+
+    _vm_arch="${MINC_ARCH:-$(uname -m)}"
+    _vm_qemu_arch="$_vm_arch"
+    _vm_mem=""
+    _vm_smp=""
+    _vm_machine=""
+    _vm_cpu=""
+    _vm_fs_mode="virtiofs"
+    _vml_sha=""
+    _ird_sha=""
+    if [ -f "$_cdir/vm.meta" ]; then
+      _vm_info=$( (
+        vm_arch=""; vm_qemu_arch=""; vm_mem=""; vm_smp=""; vm_machine=""
+        vm_cpu=""; vm_fs_mode=""; vmlinuz_sha256=""; initramfs_sha256=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/vm.meta"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+          "$vm_arch" "$vm_qemu_arch" "$vm_mem" "$vm_smp" "$vm_machine" \
+          "$vm_cpu" "$vm_fs_mode" "$vmlinuz_sha256" "$initramfs_sha256"
+      ) )
+      _vm_arch=$(printf "%s" "$_vm_info" | cut -f1)
+      _vm_qemu_arch=$(printf "%s" "$_vm_info" | cut -f2)
+      _vm_mem=$(printf "%s" "$_vm_info" | cut -f3)
+      _vm_smp=$(printf "%s" "$_vm_info" | cut -f4)
+      _vm_machine=$(printf "%s" "$_vm_info" | cut -f5)
+      _vm_cpu=$(printf "%s" "$_vm_info" | cut -f6)
+      _vm_fs_mode=$(printf "%s" "$_vm_info" | cut -f7)
+      _vml_sha=$(printf "%s" "$_vm_info" | cut -f8)
+      _ird_sha=$(printf "%s" "$_vm_info" | cut -f9)
+    fi
+
+    if [ "$_vm_fs_mode" = "9p" ]; then
+      echo "Error: QEMU 9p shared filesystem blocks VM migration; start container with virtiofs (virtiofsd >= 1.13) or MINC_QEMU_FS=blk." 1>&2
+      exit 1
+    fi
+
+    _ckpt_fmt="${MINC_QEMU_CKPT_FORMAT:-mapped-ram}"
+    case "$_ckpt_fmt" in
+      mapped-ram|zstd) ;;
+      *)
+        echo "Error: unsupported MINC_QEMU_CKPT_FORMAT '$_ckpt_fmt' (expected mapped-ram or zstd)." 1>&2
+        exit 1
+        ;;
+    esac
+    if [ "$_ckpt_fmt" = "zstd" ] && ! command -v zstd > /dev/null 2>&1; then
+      echo "Warning: zstd not found; falling back to mapped-ram format." 1>&2
+      _ckpt_fmt="mapped-ram"
+    fi
+
+    mkdir -p "$_ckpt_dir"
+    rm_rf_safe "$_ckpt_dir/qemu"
+    mkdir -p "$_ckpt_dir/qemu"
+
+    :;: 'Pause QEMU VM and serialize state via QMP migrate';:
+    if ! "$MINCQMP" "$_qmp_sock" stop; then
+      echo "Error: failed to pause QEMU VM via QMP." 1>&2
+      rm_rf_safe "$_ckpt_dir/qemu"
+      exit 1
+    fi
+
+    _mig_ok=0
+    if [ "$_ckpt_fmt" = "zstd" ]; then
+      _img_path="$_ckpt_dir/qemu/vmstate.zst"
+      if "$MINCQMP" "$_qmp_sock" migrate-save "exec:zstd -1 -T0 > $_img_path"; then
+        _mig_ok=1
+      fi
+    else
+      _img_path="$_ckpt_dir/qemu/vmstate.bin"
+      if "$MINCQMP" "$_qmp_sock" migrate-save "file:${_img_path}" --mapped-ram; then
+        _mig_ok=1
+      elif command -v zstd > /dev/null 2>&1; then
+        rm -f "$_img_path"
+        _ckpt_fmt="zstd"
+        _img_path="$_ckpt_dir/qemu/vmstate.zst"
+        if "$MINCQMP" "$_qmp_sock" migrate-save "exec:zstd -1 -T0 > $_img_path"; then
+          _mig_ok=1
+        fi
+      fi
+    fi
+
+    if [ "$_mig_ok" -ne 1 ]; then
+      echo "Error: QEMU checkpoint migration failed." 1>&2
+      "$MINCQMP" "$_qmp_sock" cont 2>/dev/null ||:
+      rm_rf_safe "$_ckpt_dir/qemu"
+      exit 1
+    fi
+
+    if [ "$_vm_fs_mode" = "virtiofs" ] && [ -f "$_vm_sockdir/virtiofsd.log" ]; then
+      if grep -q "Failed to serialize inode" "$_vm_sockdir/virtiofsd.log" 2>/dev/null; then
+        echo "Warning: virtiofsd reported unlinked open file(s) during checkpoint; restore may fail with EIO (use MINC_QEMU_FS=blk for full unlinked-FD support)." 1>&2
+      fi
+    fi
+
+    # Snapshot OverlayFS upperdir and console log while VM is still paused
+    # so filesystem and RAM state are strictly point-in-time consistent.
+    _snapshot_fs=0
+    if [ "$_leave_running" -eq 1 ] || [ "$_ckpt_name" != "default" ]; then
+      _snapshot_fs=1
+      if [ -d "$_cdir/storage" ]; then
+        rm_rf_safe "$_ckpt_dir/storage"
+        cp_a_safe "$_cdir/storage" "$_ckpt_dir/storage"
+      fi
+    fi
+    if [ -f "$_cdir/log" ]; then
+      cp -p "$_cdir/log" "$_ckpt_dir/log"
+    fi
+
+    if [ "$_leave_running" -eq 1 ]; then
+      "$MINCQMP" "$_qmp_sock" cont || {
+        echo "Warning: failed to resume QEMU VM after --leave-running checkpoint." 1>&2
+      }
+    else
+      "$MINCQMP" "$_qmp_sock" quit 2>/dev/null ||:
+      _wait_i=0
+      while [ "$_wait_i" -lt 100 ]; do
+        if [ ! -f "$_cdir/pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        _wait_i=$((_wait_i + 1))
+      done
+      if ! kill -0 "$_pid" 2>/dev/null; then
+        rm -f "$_cdir/pid"
+      fi
+    fi
+
+    _ext_net=1
+    _ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)
+    _baseid=
+    [ -f "$_cdir/baseid" ] && _baseid=$(cat "$_cdir/baseid")
+    _utsname=
+    [ -f "$_cdir/utsname" ] && _utsname=$(cat "$_cdir/utsname")
+    {
+      printf "format_version=%s\n" "$(shell_quote "1")"
+      printf "backend=%s\n" "$(shell_quote "qemu")"
+      printf "name=%s\n" "$(shell_quote "$_ckpt_name")"
+      printf "timestamp=%s\n" "$(shell_quote "$_ts")"
+      printf "uuid=%s\n" "$(shell_quote "$(basename "$_cdir")")"
+      printf "utsname=%s\n" "$(shell_quote "$_utsname")"
+      printf "baseid=%s\n" "$(shell_quote "$_baseid")"
+      printf "arch=%s\n" "$(shell_quote "$_vm_arch")"
+      printf "vm_qemu_arch=%s\n" "$(shell_quote "$_vm_qemu_arch")"
+      printf "host_arch=%s\n" "$(shell_quote "$(uname -m)")"
+      printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
+      printf "vm_mem=%s\n" "$(shell_quote "$_vm_mem")"
+      printf "vm_smp=%s\n" "$(shell_quote "$_vm_smp")"
+      printf "vm_machine=%s\n" "$(shell_quote "$_vm_machine")"
+      printf "vm_cpu=%s\n" "$(shell_quote "$_vm_cpu")"
+      printf "vm_fs_mode=%s\n" "$(shell_quote "$_vm_fs_mode")"
+      printf "vm_format=%s\n" "$(shell_quote "$_ckpt_fmt")"
+      printf "vmlinuz_sha256=%s\n" "$(shell_quote "$_vml_sha")"
+      printf "initramfs_sha256=%s\n" "$(shell_quote "$_ird_sha")"
+      printf "ext_net=%s\n" "$(shell_quote "$_ext_net")"
+      printf "leave_running=%s\n" "$(shell_quote "$_leave_running")"
+      printf "has_storage_snapshot=%s\n" "$(shell_quote "$_snapshot_fs")"
+      printf "pre_dumps=%s\n" "$(shell_quote "0")"
+    } > "$_ckpt_dir/meta"
+
+    if [ -n "$_export_file" ]; then
+      export_checkpoint_archive "$_cdir" "$_ckpt_name" "$_export_file" "$_standalone"
+      printf "Checkpointed %s (%s, backend=qemu) and exported to %s\n" "$_target" "$_ckpt_name" "$_export_file" >&"$_msg_fd"
+    else
+      printf "Checkpointed %s (%s, backend=qemu)\n" "$_target" "$_ckpt_name" >&"$_msg_fd"
+    fi
+    return 0
+  fi
+
   if [ -n "${MINC_QEMU:-}" ]; then
     if [ "${MINC_ARCH:-}" != "um" ]; then
       echo "Error: QEMU containers are not supported for checkpoint yet (use --um for rootless UML checkpoint/restore)." 1>&2
@@ -1002,12 +1195,14 @@ import_checkpoint_archive() { # import_file override_name
   tar_extract_gz "$_import_file" "$_stage"
 
   if [ ! -f "$_stage/mincs-checkpoint.meta" ] || \
-     { [ ! -d "$_stage/checkpoint/criu" ] && [ ! -f "$_stage/checkpoint/uml/vmstate.img" ]; }; then
+     { [ ! -d "$_stage/checkpoint/criu" ] && [ ! -f "$_stage/checkpoint/uml/vmstate.img" ] && \
+       [ ! -f "$_stage/checkpoint/qemu/vmstate.bin" ] && [ ! -f "$_stage/checkpoint/qemu/vmstate.zst" ]; }; then
     echo "Error: invalid MINCS checkpoint archive." 1>&2
     return 1
   fi
 
   format_version=""
+  backend=""
   uuid=""
   utsname=""
   baseid=""
@@ -1023,7 +1218,7 @@ import_checkpoint_archive() { # import_file override_name
   fi
 
   _cur_arch=$(uname -m)
-  if [ -n "$host_arch" ] && [ "$host_arch" != "$_cur_arch" ]; then
+  if [ "$backend" != "qemu" ] && [ -n "$host_arch" ] && [ "$host_arch" != "$_cur_arch" ]; then
     echo "Error: checkpoint host architecture ($host_arch) does not match current host ($_cur_arch)." 1>&2
     return 1
   fi
@@ -1089,6 +1284,9 @@ import_checkpoint_archive() { # import_file override_name
   mkdir -p "$_cdir/checkpoints/$ckpt_name"
   if [ -d "$_stage/checkpoint/uml" ]; then
     cp -a "$_stage/checkpoint/uml" "$_cdir/checkpoints/$ckpt_name/uml"
+  fi
+  if [ -d "$_stage/checkpoint/qemu" ]; then
+    cp -a "$_stage/checkpoint/qemu" "$_cdir/checkpoints/$ckpt_name/qemu"
   fi
   if [ -d "$_stage/checkpoint/criu" ]; then
     cp -a "$_stage/checkpoint/criu" "$_cdir/checkpoints/$ckpt_name/criu"
@@ -1225,6 +1423,184 @@ $_cp	$_hp"
       exit 1
     fi
     rm -f "$_cdir/pid"
+  fi
+
+  if [ "$_ckpt_backend" = "qemu" ]; then
+    _vm_arch=""
+    _vm_qemu_arch=""
+    _vm_mem=""
+    _vm_smp=""
+    _vm_machine=""
+    _vm_cpu=""
+    _vm_fs_mode=""
+    _vm_format=""
+    if [ -f "$_ckpt_dir/meta" ]; then
+      _minfo=$( (
+        arch=""; vm_qemu_arch=""; vm_mem=""; vm_smp=""; vm_machine=""
+        vm_cpu=""; vm_fs_mode=""; vm_format=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_ckpt_dir/meta"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+          "$arch" "$vm_qemu_arch" "$vm_mem" "$vm_smp" "$vm_machine" \
+          "$vm_cpu" "$vm_fs_mode" "$vm_format"
+      ) )
+      _vm_arch=$(printf "%s" "$_minfo" | cut -f1)
+      _vm_qemu_arch=$(printf "%s" "$_minfo" | cut -f2)
+      _vm_mem=$(printf "%s" "$_minfo" | cut -f3)
+      _vm_smp=$(printf "%s" "$_minfo" | cut -f4)
+      _vm_machine=$(printf "%s" "$_minfo" | cut -f5)
+      _vm_cpu=$(printf "%s" "$_minfo" | cut -f6)
+      _vm_fs_mode=$(printf "%s" "$_minfo" | cut -f7)
+      _vm_format=$(printf "%s" "$_minfo" | cut -f8)
+    fi
+    [ -z "$_vm_arch" ] && _vm_arch=$(uname -m)
+    [ -z "$_vm_qemu_arch" ] && _vm_qemu_arch=$_vm_arch
+    if ! command -v "qemu-system-${_vm_qemu_arch}" > /dev/null 2>&1; then
+      echo "Error: qemu-system-${_vm_qemu_arch} not found on host." 1>&2
+      exit 1
+    fi
+
+    # Reset MINC_* state before sourcing saved container settings
+    export MINC_BASEDIR=
+    export MINC_UTSNAME=
+    export MINC_NETNS=
+    export MINC_NETMODE=
+    export MINC_PORT_MAP=
+    export MINC_DNS=
+    export MINC_RWBIND=
+    export MINC_MEM_LIMIT=
+    export MINC_CPUS=
+    export MINC_QEMU_FS=
+    export MINC_QEMU_CPU=
+    export MINC_QEMU_MACHINE=
+    # shellcheck disable=SC1090,SC1091
+    . "$_cdir/settings"
+
+    # Enforce exact VM hardware topology recorded at checkpoint time
+    [ -n "$_vm_mem" ] && export MINC_MEM_LIMIT="$_vm_mem"
+    [ -n "$_vm_smp" ] && export MINC_CPUS="$_vm_smp"
+    [ -n "$_vm_machine" ] && export MINC_QEMU_MACHINE="$_vm_machine"
+    [ -n "$_vm_cpu" ] && export MINC_QEMU_CPU="$_vm_cpu"
+    [ -n "$_vm_fs_mode" ] && export MINC_QEMU_FS="$_vm_fs_mode"
+
+    if [ "$(id -u)" -ne 0 ]; then
+      export MINC_ROOTLESS=1
+      export MINC_NOPRIV=1
+      export MINC_HOST_UID="$(id -u)"
+      export MINC_HOST_GID="$(id -g)"
+    else
+      export MINC_ROOTLESS=
+      export MINC_NOPRIV=
+      export MINC_HOST_UID=0
+      export MINC_HOST_GID=0
+    fi
+
+    if [ -n "$_ov_rootdir" ]; then
+      MINC_BASEDIR=$_ov_rootdir
+    elif [ -s "$_cdir/baseid" ]; then
+      MINC_BASEDIR=$("$MINCFARM" imagestack "$(cat "$_cdir/baseid")")
+    fi
+    if [ -z "${MINC_BASEDIR:-}" ]; then
+      echo "Error: unable to determine MINC_BASEDIR for restore." 1>&2
+      exit 1
+    fi
+    export MINC_BASEDIR
+
+    if [ -n "$_ov_netmode" ]; then
+      export MINC_NETNS="minc$$"
+      export MINC_NETMODE="$_ov_netmode"
+    fi
+    if [ -n "$_ov_ports" ]; then
+      export MINC_PORT_MAP="$_ov_ports"
+    fi
+
+    if [ -n "$_ov_binds" ] && [ -n "${MINC_RWBIND:-}" ]; then
+      _new_rwbind=""
+      for _spec in $MINC_RWBIND; do
+        _bsuf=""
+        _braw=$_spec
+        case "$_braw" in
+          *:ro) _bsuf=":ro"; _braw=${_braw%:ro} ;;
+          *:rw) _braw=${_braw%:rw} ;;
+        esac
+        _bcp=$(normalize_path "${_braw#*:}")
+        _bov=$(printf "%s\n" "$_ov_binds" | awk -F '\t' -v t="$_bcp" '$1 == t { hp = $2 } END { print hp }')
+        if [ -n "$_bov" ]; then
+          _new_rwbind="${_new_rwbind:+$_new_rwbind }${_bov}:${_bcp}${_bsuf}"
+        else
+          _new_rwbind="${_new_rwbind:+$_new_rwbind }$_spec"
+        fi
+      done
+      export MINC_RWBIND="$_new_rwbind"
+    fi
+
+    if [ -n "$_ov_name" ]; then
+      if [ -z "$_import_file" ] && "$MINCFARM" dir "$_ov_name" > /dev/null 2>&1; then
+        _existing=$("$MINCFARM" dir "$_ov_name")
+        if [ "$_existing" != "$_cdir" ]; then
+          echo "Error: container name '$_ov_name' is already in use." 1>&2
+          exit 1
+        fi
+      fi
+      export MINC_UTSNAME="$_ov_name"
+      printf "%s\n" "$_ov_name" > "$_cdir/utsname"
+    fi
+
+    if [ -d "$_ckpt_dir/storage" ]; then
+      rm_rf_safe "$_cdir/storage"
+      cp_a_safe "$_ckpt_dir/storage" "$_cdir/storage"
+    fi
+    if [ -f "$_ckpt_dir/log" ] && { [ -d "$_ckpt_dir/storage" ] || [ ! -f "$_cdir/log" ]; }; then
+      cp -p "$_ckpt_dir/log" "$_cdir/log"
+    elif [ ! -f "$_cdir/log" ]; then
+      : > "$_cdir/log"
+    fi
+
+    rm_rf_safe "$_cdir/work"
+    mkdir -p "$_cdir/work" "$_cdir/root"
+    rm -f "$_cdir/pid" "$_cdir/qemu-restore.ok"
+
+    export MINC_TMPDIR="$_cdir"
+    export MINC_BACKGROUND=":;: 'Exit.';:"
+    export MINC_KEEPDIR=1
+    export MINC_QEMU=1
+    export MINC_ARCH="$_vm_arch"
+    export MINC_QEMU_RESTORE="$_ckpt_dir"
+    export MINC_QEMU_INCOMING="defer"
+    if [ -f "$_ckpt_dir/qemu/vmstate.bin" ]; then
+      export MINC_QEMU_RESTORE_URI="file:$_ckpt_dir/qemu/vmstate.bin"
+      export MINC_QEMU_RESTORE_FORMAT="mapped-ram"
+    else
+      export MINC_QEMU_RESTORE_URI="exec:zstd -dc $_ckpt_dir/qemu/vmstate.zst"
+      export MINC_QEMU_RESTORE_FORMAT="zstd"
+    fi
+
+    :;: 'Launch minc-exec supervisor in background for QEMU incoming restore';:
+    setsid "$MINCEXEC" 1>> "$_cdir/log" 2>> "$_cdir/debug" < /dev/null &
+    _sup_pid=$!
+
+    _tries=0
+    while [ "$_tries" -lt 400 ]; do
+      if [ -f "$_cdir/qemu-restore.ok" ]; then
+        rm -f "$_cdir/qemu-restore.ok"
+        _new_pid=""
+        [ -s "$_cdir/pid" ] && _new_pid=$(cat "$_cdir/pid")
+        echo "Restored $_target ($_ckpt_name, backend=qemu)${_new_pid:+ pid=$_new_pid}"
+        return 0
+      fi
+      if ! kill -0 "$_sup_pid" 2>/dev/null; then
+        echo "Error: QEMU restore failed for $_target ($_ckpt_name)." 1>&2
+        if [ -f "$_cdir/debug" ]; then
+          tail -n 30 "$_cdir/debug" 1>&2 ||:
+        fi
+        exit 1
+      fi
+      sleep 0.05 2>/dev/null || sleep 1
+      _tries=$((_tries + 1))
+    done
+
+    echo "Error: timed out waiting for QEMU restore of $_target. See $_cdir/debug" 1>&2
+    exit 1
   fi
 
   if [ "$_ckpt_backend" = "uml" ]; then
@@ -1689,6 +2065,11 @@ cmd_migrate_internal() {
       command -v rsync > /dev/null 2>&1 && _has_rsync=1
       _eff_dir=$(resolve_effective_mincs_dir)
       _vml_um_sha=$(uml_vmlinuz_sha256)
+      _qemu_ok=0
+      if command -v "qemu-system-$(uname -m)" > /dev/null 2>&1 || \
+         command -v qemu-system-x86_64 > /dev/null 2>&1; then
+        _qemu_ok=1
+      fi
       printf "arch=%s\n" "$(shell_quote "$(uname -m)")"
       printf "kernel=%s\n" "$(shell_quote "$(uname -r)")"
       printf "uid=%s\n" "$(shell_quote "$(id -u)")"
@@ -1698,6 +2079,7 @@ cmd_migrate_internal() {
       printf "rsync=%s\n" "$(shell_quote "$_has_rsync")"
       printf "mincs_dir=%s\n" "$(shell_quote "$_eff_dir")"
       printf "vmlinuz_um_sha256=%s\n" "$(shell_quote "$_vml_um_sha")"
+      printf "qemu_ok=%s\n" "$(shell_quote "$_qemu_ok")"
       ;;
     has-layers)
       while IFS= read -r _lid; do
@@ -1812,6 +2194,7 @@ cmd_migrate_internal() {
           mkdir -p "$_cdir/checkpoints/$_ckpt_name"
           rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/criu"
           rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/uml"
+          rm_rf_safe "$_cdir/checkpoints/$_ckpt_name/qemu"
           tar_extract_gz - "$_cdir/checkpoints/$_ckpt_name"
           ;;
         *)
@@ -2052,8 +2435,7 @@ $_cp	$_hp"
       if [ "${MINC_ARCH:-}" = "um" ]; then
         printf "uml\n"
       else
-        echo "Error: QEMU containers are not supported for migration yet (use --um for rootless UML migration)." 1>&2
-        exit 1
+        printf "qemu\n"
       fi
     else
       printf "criu\n"
@@ -2146,12 +2528,13 @@ $_cp	$_hp"
   _r_rsync=0
   _r_mincs_dir=""
   _r_vml_um_sha=""
+  _r_qemu_ok=0
   _probe_vals=$( (
-    arch=""; kernel=""; uid=""; criu=""; criu_ok="0"; dirty_track="0"; rsync="0"; mincs_dir=""; vmlinuz_um_sha256=""
+    arch=""; kernel=""; uid=""; criu=""; criu_ok="0"; dirty_track="0"; rsync="0"; mincs_dir=""; vmlinuz_um_sha256=""; qemu_ok="0"
     # shellcheck disable=SC1090,SC1091
     . "$_probe_file"
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-      "$arch" "$kernel" "$uid" "$criu" "$criu_ok" "$dirty_track" "$rsync" "$mincs_dir" "$vmlinuz_um_sha256"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+      "$arch" "$kernel" "$uid" "$criu" "$criu_ok" "$dirty_track" "$rsync" "$mincs_dir" "$vmlinuz_um_sha256" "$qemu_ok"
   ) )
   _r_arch=$(printf "%s" "$_probe_vals" | cut -f1)
   _r_kernel=$(printf "%s" "$_probe_vals" | cut -f2)
@@ -2162,9 +2545,10 @@ $_cp	$_hp"
   _r_rsync=$(printf "%s" "$_probe_vals" | cut -f7)
   _r_mincs_dir=$(printf "%s" "$_probe_vals" | cut -f8)
   _r_vml_um_sha=$(printf "%s" "$_probe_vals" | cut -f9)
+  _r_qemu_ok=$(printf "%s" "$_probe_vals" | cut -f10)
 
   _l_arch=$(uname -m)
-  if [ "$_r_arch" != "$_l_arch" ]; then
+  if [ "$_mig_backend" != "qemu" ] && [ "$_r_arch" != "$_l_arch" ]; then
     echo "Error: architecture mismatch: source=$_l_arch destination=$_r_arch." 1>&2
     exit 1
   fi
@@ -2179,6 +2563,14 @@ $_cp	$_hp"
     fi
     if [ -n "$_l_vml_um_sha" ] && [ "$_r_vml_um_sha" != "$_l_vml_um_sha" ]; then
       echo "Error: vmlinuz.um mismatch: source=$_l_vml_um_sha destination=$_r_vml_um_sha." 1>&2
+      exit 1
+    fi
+    if [ "$_eff_live" -eq 1 ]; then
+      _eff_live=0
+    fi
+  elif [ "$_mig_backend" = "qemu" ]; then
+    if [ "${_r_qemu_ok:-0}" -ne 1 ]; then
+      echo "Error: qemu-system binary is missing on destination '$_host'." 1>&2
       exit 1
     fi
     if [ "$_eff_live" -eq 1 ]; then
@@ -2251,6 +2643,10 @@ $_rev_layers"
     if [ "$_mig_backend" = "uml" ]; then
       printf "  source: %s (%s, backend=uml, arch=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch"
       printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, backend=uml, mincs_dir=%s)\n" \
+        "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_mincs_dir"
+    elif [ "$_mig_backend" = "qemu" ]; then
+      printf "  source: %s (%s, backend=qemu, arch=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch"
+      printf "  dest:   %s (uid=%s, arch=%s, kernel=%s, backend=qemu, mincs_dir=%s)\n" \
         "$_host" "$_r_uid" "$_r_arch" "$_r_kernel" "$_r_mincs_dir"
     else
       printf "  source: %s (%s, arch=%s, dirty_track=%s)\n" "$_target" "$(basename "$_cdir")" "$_l_arch" "$_l_dirty"
@@ -2412,6 +2808,8 @@ $_rev_layers"
   fi
   if [ "$_mig_backend" = "uml" ]; then
     cp -a "$_ckpt_dir/uml" "$_ckpt_stage/uml"
+  elif [ "$_mig_backend" = "qemu" ]; then
+    cp -a "$_ckpt_dir/qemu" "$_ckpt_stage/qemu"
   else
     cp -a "$_ckpt_dir/criu" "$_ckpt_stage/criu"
   fi
