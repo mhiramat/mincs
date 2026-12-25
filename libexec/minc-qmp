@@ -240,6 +240,8 @@ case "$ACTION" in
     done
     if [ "$_mapped_ram" -eq 1 ]; then
       qmp_set_mapped_ram 1
+    else
+      qmp_set_mapped_ram 0 2>/dev/null ||:
     fi
     qmp_call "{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"max-bandwidth\":${_bw}}}" > /dev/null
     _uri_q=$(json_escape "$_uri")
@@ -260,6 +262,8 @@ case "$ACTION" in
     done
     if [ "$_mapped_ram" -eq 1 ]; then
       qmp_set_mapped_ram 1
+    else
+      qmp_set_mapped_ram 0 2>/dev/null ||:
     fi
     qmp_call '{"execute":"migrate-set-parameters","arguments":{"max-bandwidth":0}}' > /dev/null
     _uri_q=$(json_escape "$_uri")
@@ -286,6 +290,8 @@ case "$ACTION" in
       esac
       shift 1
     done
+    # Clear mapped-ram in case a prior --leave-running file snapshot enabled it
+    qmp_set_mapped_ram 0 2>/dev/null ||:
     qmp_call "{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"downtime-limit\":${_downtime},\"max-bandwidth\":${_bw}}}" > /dev/null
     _uri_q=$(json_escape "$_uri")
     qmp_call "{\"execute\":\"migrate\",\"arguments\":{\"uri\":${_uri_q}}}" > /dev/null

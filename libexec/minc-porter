@@ -1794,25 +1794,11 @@ $_cp	$_hp"
       printf "%s\n" "$_ov_name" > "$_cdir/utsname"
     fi
 
-    if [ "$_vm_fs_mode" = "blk" ]; then
-      if [ ! -f "$_ckpt_dir/qemu/disk.qcow2" ]; then
-        echo "Error: blk checkpoint disk image not found at $_ckpt_dir/qemu/disk.qcow2." 1>&2
-        exit 1
-      fi
-      # Create a fresh CoW overlay backed by the immutable checkpoint disk so
-      # the same checkpoint can be rolled back or branch-cloned repeatedly.
-      _restore_disk="$_cdir/storage.restore-$$.qcow2"
-      rm -f "$_restore_disk"
-      if ! qemu-img create -f qcow2 -F qcow2 -b "$_ckpt_dir/qemu/disk.qcow2" "$_restore_disk" > /dev/null 2>&1; then
-        echo "Error: failed to create CoW restore overlay from $_ckpt_dir/qemu/disk.qcow2." 1>&2
-        exit 1
-      fi
-      printf "%s\n" "$_restore_disk" > "$_cdir/blk.active"
-    elif [ -d "$_ckpt_dir/storage" ]; then
+    if [ -d "$_ckpt_dir/storage" ]; then
       rm_rf_safe "$_cdir/storage"
       cp_a_safe "$_ckpt_dir/storage" "$_cdir/storage"
     fi
-    if [ -f "$_ckpt_dir/log" ] && { [ "$_vm_fs_mode" = "blk" ] || [ -d "$_ckpt_dir/storage" ] || [ ! -f "$_cdir/log" ]; }; then
+    if [ -f "$_ckpt_dir/log" ] && { [ -d "$_ckpt_dir/storage" ] || [ ! -f "$_cdir/log" ]; }; then
       cp -p "$_ckpt_dir/log" "$_cdir/log"
     elif [ ! -f "$_cdir/log" ]; then
       : > "$_cdir/log"
