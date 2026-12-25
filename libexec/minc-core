@@ -226,7 +226,7 @@ EOF
     done
   fi
 
-  if [ -z "${MINC_UML_RESTORE:-}" ]; then
+  if [ -z "${MINC_UML_RESTORE:-}" ] && [ -z "${MINC_QEMU_RESTORE:-}" ]; then
     :;: 'Prepare run.sh for qemu/um internal container';:
     # Check stdout TTY status BEFORE redirecting into run.sh (inside a redirected
     # block, [ -t 1 ] would test the file fd and always evaluate to false).

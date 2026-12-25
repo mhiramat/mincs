@@ -82,12 +82,29 @@ find_qboot() {
   fi
 }
 
+# Resolve a QEMU machine alias (e.g. q35 -> pc-q35-10.2) to its canonical
+# versioned name so checkpoints record an exact machine type for restore.
+resolve_qemu_machine() { # qemu_bin base_machine
+  _alias=$("$1" -M help 2>/dev/null | awk -v m="$2" '
+    $1 == m {
+      if (match($0, /\(alias of [^)]+\)/)) {
+        print substr($0, RSTART + 10, RLENGTH - 11)
+      } else {
+        print m
+      }
+      exit
+    }')
+  printf "%s\n" "${_alias:-$2}"
+}
+
 # Normalize ARCH and setup QEMU-related variables.
 prepare_arch() { # arch
   ARCH=${1:-}
   HOSTARCH=$(uname -m)
   [ -z "$ARCH" ] && ARCH=$HOSTARCH
   QEMU_OPT=${QEMU_OPT:-}
+  QEMU_BASE_MACHINE=
+  QEMU_CPU_MODEL=
   case "$ARCH" in
     um|uml)
       ARCH=um
@@ -108,13 +125,20 @@ prepare_arch() { # arch
       ARCH=x86_64
       QEMU_TTY=ttyS0
       QEMU_ARCH=$ARCH
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-q35}"
       # Disable unused ICH9 peripherals (6-port AHCI SATA + DVD-ROM, SMBus,
       # PS/2 i8042, VGA graphics) to skip ~350ms of guest kernel device probing.
-      _q35_opts="q35,sata=off,smbus=off,i8042=off,graphics=off"
+      _q35_opts="${QEMU_BASE_MACHINE},sata=off,smbus=off,i8042=off,graphics=off"
       if [ "$HOSTARCH" = "x86_64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        QEMU_OPT="$QEMU_OPT -M $_q35_opts -enable-kvm -cpu host"
+        QEMU_CPU_MODEL="${MINC_QEMU_CPU:-host}"
+        QEMU_OPT="$QEMU_OPT -M $_q35_opts -enable-kvm -cpu $QEMU_CPU_MODEL"
       else
-        QEMU_OPT="$QEMU_OPT -M $_q35_opts"
+        QEMU_CPU_MODEL="${MINC_QEMU_CPU:-}"
+        if [ -n "$QEMU_CPU_MODEL" ]; then
+          QEMU_OPT="$QEMU_OPT -M $_q35_opts -cpu $QEMU_CPU_MODEL"
+        else
+          QEMU_OPT="$QEMU_OPT -M $_q35_opts"
+        fi
       fi
       _qboot=$(find_qboot 2>/dev/null ||:)
       if [ -n "$_qboot" ]; then
@@ -125,7 +149,8 @@ prepare_arch() { # arch
       ARCH=i386
       QEMU_TTY=ttyS0
       QEMU_ARCH=$ARCH
-      _pc_opts="pc,i8042=off,graphics=off"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-pc}"
+      _pc_opts="${QEMU_BASE_MACHINE},i8042=off,graphics=off"
       if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
         QEMU_OPT="$QEMU_OPT -M $_pc_opts -enable-kvm"
       else
@@ -140,7 +165,8 @@ prepare_arch() { # arch
       ARCH=arm
       QEMU_TTY=ttyAMA0
       QEMU_ARCH=$ARCH
-      QEMU_OPT="$QEMU_OPT -M virt"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-virt}"
+      QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE"
       if [ "$NR_CPUS" -gt 3 ]; then
         NR_CPUS=2
       fi
@@ -149,10 +175,13 @@ prepare_arch() { # arch
       ARCH=arm64
       QEMU_TTY=ttyAMA0
       QEMU_ARCH=aarch64
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-virt}"
       if [ "$HOSTARCH" = "aarch64" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        QEMU_OPT="$QEMU_OPT -M virt,gic-version=3 -enable-kvm -cpu host"
+        QEMU_CPU_MODEL="${MINC_QEMU_CPU:-host}"
+        QEMU_OPT="$QEMU_OPT -M ${QEMU_BASE_MACHINE},gic-version=3 -enable-kvm -cpu $QEMU_CPU_MODEL"
       else
-        QEMU_OPT="$QEMU_OPT -M virt -M gic-version=3 -cpu cortex-a57"
+        QEMU_CPU_MODEL="${MINC_QEMU_CPU:-cortex-a57}"
+        QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE -M gic-version=3 -cpu $QEMU_CPU_MODEL"
       fi
       ;;
     um|uml)
@@ -167,27 +196,34 @@ prepare_arch() { # arch
       ARCH=powerpc
       QEMU_TTY=ttyS0
       QEMU_ARCH=ppc64le
-      QEMU_OPT="$QEMU_OPT -M pseries -cpu POWER7"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-pseries}"
+      QEMU_CPU_MODEL="${MINC_QEMU_CPU:-POWER7}"
+      QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE -cpu $QEMU_CPU_MODEL"
       ;;
     # we only support riscv64
     riscv64|riscv)
       ARCH=riscv
       QEMU_TTY=ttyS0
       QEMU_ARCH=riscv64
-      QEMU_OPT="$QEMU_OPT -M virt -cpu rv64"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-virt}"
+      QEMU_CPU_MODEL="${MINC_QEMU_CPU:-rv64}"
+      QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE -cpu $QEMU_CPU_MODEL"
       ;;
     loongarch64|loongarch)
       ARCH=loongarch
       QEMU_TTY=ttyS0
       QEMU_ARCH=loongarch64
-      QEMU_OPT="$QEMU_OPT -M virt"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-virt}"
+      QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE"
       ;;
     s390|s390x)
       ARCH=s390
       # shellcheck disable=SC2034
       QEMU_TTY=ttyS0
       QEMU_ARCH=s390x
-      QEMU_OPT="$QEMU_OPT -M s390-ccw-virtio -cpu max,zpci=on"
+      QEMU_BASE_MACHINE="${MINC_QEMU_MACHINE:-s390-ccw-virtio}"
+      QEMU_CPU_MODEL="${MINC_QEMU_CPU:-max,zpci=on}"
+      QEMU_OPT="$QEMU_OPT -M $QEMU_BASE_MACHINE -cpu $QEMU_CPU_MODEL"
       ;;
     *)
       echo "Sorry, $ARCH is not supported yet." 1>&2
@@ -358,24 +394,41 @@ minc_moult() { # arch virtdir kernel_opt
     return "$_rc"
   fi
 
+  # Keep QEMU Unix sockets (QMP, virtiofsd, virtio-serial agent) in a short
+  # runtime directory so long marten container UUID paths never exceed SUN_LEN.
+  _vm_sockdir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/mincs-vm-XXXXXX")
+  printf "%s\n" "$_vm_sockdir" > "$2/vm.sockdir"
+  _qmp_sock="$_vm_sockdir/qmp.sock"
+  QEMU_OPT="$QEMU_OPT -qmp unix:${_qmp_sock},server=on,wait=off -rtc base=utc,clock=host"
+
   # On x86_64/i386, strip default QEMU devices (VGA, floppy, parallel, USB)
-  # with -nodefaults and attach only the serial console to stdio.
-  # Keep -serial mon:stdio on interactive TTYs (Ctrl-C goes to guest; Ctrl-A x
-  # exits QEMU) and raw -serial stdio when non-interactive (piped/redirected).
-  # Other architectures keep -nographic to preserve platform consoles (e.g.
-  # s390x sclpconsole).
-  case "$ARCH" in
-    x86_64|i386)
-      if [ -t 0 ]; then
-        CONSOLE_OPT="-display none -nodefaults -serial mon:stdio"
-      else
-        CONSOLE_OPT="-display none -nodefaults -serial stdio"
-      fi
-      ;;
-    *)
-      CONSOLE_OPT="-nographic"
-      ;;
-  esac
+  # with -nodefaults and attach only the serial console to stdio (or an append
+  # file chardev in background mode so checkpoint/restore preserves logs).
+  # Other architectures keep -nographic in foreground mode to preserve platform
+  # consoles (e.g. s390x sclpconsole).
+  if [ -n "${MINC_BACKGROUND:-}" ]; then
+    case "$ARCH" in
+      x86_64|i386)
+        CONSOLE_OPT="-display none -nodefaults -chardev file,id=ser0,path=$2/log,append=on -serial chardev:ser0"
+        ;;
+      *)
+        CONSOLE_OPT="-display none -chardev file,id=ser0,path=$2/log,append=on -serial chardev:ser0"
+        ;;
+    esac
+  else
+    case "$ARCH" in
+      x86_64|i386)
+        if [ -t 0 ]; then
+          CONSOLE_OPT="-display none -nodefaults -serial mon:stdio"
+        else
+          CONSOLE_OPT="-display none -nodefaults -serial stdio"
+        fi
+        ;;
+      *)
+        CONSOLE_OPT="-nographic"
+        ;;
+    esac
+  fi
 
   # Configure VM networking:
   # - Privileged mode with MINC_IP uses a host TAP attached to mincbr0.
@@ -399,14 +452,20 @@ minc_moult() { # arch virtdir kernel_opt
   # Communicate the active transport via minc.fs=<type> so the guest mounts
   # it directly without probing an absent virtiofs device.
   VIRTIOFSD_PID=
-  VIRTIOFS_SOCK="$2/virtiofs.sock"
+  VIRTIOFS_SOCK="$_vm_sockdir/vfs.sock"
+  VIRTIOFS_LOG="$_vm_sockdir/virtiofsd.log"
   VIRTIOFSD_BIN=$(find_virtiofsd 2>/dev/null ||:)
   FS_TYPE=9p
   if [ "${MINC_QEMU_FS:-auto}" != "9p" ] && [ -n "$VIRTIOFSD_BIN" ]; then
     :;: 'Start virtiofsd for high-performance host directory sharing';:
     rm -f "$VIRTIOFS_SOCK"
+    _vfs_mig_opt=
+    if "$VIRTIOFSD_BIN" --help 2>&1 | grep -q -- "--migration-mode"; then
+      _vfs_mig_opt="--migration-mode=find-paths"
+    fi
+    # shellcheck disable=SC2086
     "$VIRTIOFSD_BIN" --socket-path="$VIRTIOFS_SOCK" --shared-dir="$2" \
-      --sandbox=none > /dev/null 2>&1 &
+      --sandbox=none $_vfs_mig_opt > /dev/null 2> "$VIRTIOFS_LOG" &
     VIRTIOFSD_PID=$!
     _tries=0
     while [ ! -S "$VIRTIOFS_SOCK" ] && [ "$_tries" -lt 50 ] && kill -0 "$VIRTIOFSD_PID" 2>/dev/null; do
@@ -428,16 +487,82 @@ minc_moult() { # arch virtdir kernel_opt
     FS_OPT="-virtfs local,id=minc,path=$2,security_model=none,mount_tag=minc,multidevs=remap"
   fi
 
+  # Persist QEMU runtime topology for persistent / background containers so
+  # marten checkpoint/restore can reproduce the exact machine/CPU/FS setup.
+  if [ -z "${MINC_QEMU_RESTORE:-}" ] && \
+     { [ "${MINC_KEEPDIR:-0}" = "1" ] || [ -n "${MINC_BACKGROUND:-}" ]; }; then
+    _resolved_machine=$(resolve_qemu_machine "qemu-system-${QEMU_ARCH}" "$QEMU_BASE_MACHINE")
+    _vml_sha=$(sha256sum "$ERMINEDIR/vmlinuz.$ARCH" 2>/dev/null | awk '{print $1}' ||:)
+    _ird_sha=$(sha256sum "$ERMINEDIR/initramfs.$ARCH" 2>/dev/null | awk '{print $1}' ||:)
+    {
+      printf "vm_backend='qemu'\n"
+      printf "vm_arch='%s'\n" "$ARCH"
+      printf "vm_qemu_arch='%s'\n" "$QEMU_ARCH"
+      printf "vm_mem='%s'\n" "$VM_MEM"
+      printf "vm_smp='%s'\n" "$NR_CPUS"
+      printf "vm_machine='%s'\n" "$_resolved_machine"
+      printf "vm_cpu='%s'\n" "$QEMU_CPU_MODEL"
+      printf "vm_fs_mode='%s'\n" "$FS_TYPE"
+      printf "vmlinuz_sha256='%s'\n" "$_vml_sha"
+      printf "initramfs_sha256='%s'\n" "$_ird_sha"
+    } > "$2/vm.meta"
+  fi
+
   _rc=0
-  # shellcheck disable=SC2086
-  "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
-    -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
-    -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
-    -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
-    $FS_OPT || _rc=$?
+  if [ -n "${MINC_QEMU_INCOMING:-}" ]; then
+    :;: 'Start QEMU in incoming migration/restore mode';:
+    # shellcheck disable=SC2086
+    "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
+      -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
+      -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
+      -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
+      $FS_OPT -incoming "$MINC_QEMU_INCOMING" &
+    _qemu_pid=$!
+
+    _tries=0
+    while [ ! -S "$_qmp_sock" ] && [ "$_tries" -lt 200 ] && kill -0 "$_qemu_pid" 2>/dev/null; do
+      sleep 0.05 2>/dev/null || sleep 1
+      _tries=$((_tries + 1))
+    done
+
+    if [ ! -S "$_qmp_sock" ]; then
+      echo "Error: QEMU QMP socket did not appear during restore." 1>&2
+      kill "$_qemu_pid" 2>/dev/null ||:
+      _rc=1
+    elif [ -n "${MINC_QEMU_RESTORE_URI:-}" ]; then
+      _inc_flags=
+      if [ "${MINC_QEMU_RESTORE_FORMAT:-mapped-ram}" = "mapped-ram" ]; then
+        _inc_flags="--mapped-ram"
+      fi
+      # shellcheck disable=SC2086
+      if "$LIBEXEC/minc-qmp" "$_qmp_sock" migrate-incoming "$MINC_QEMU_RESTORE_URI" $_inc_flags && \
+         "$LIBEXEC/minc-qmp" "$_qmp_sock" cont; then
+        printf "ok\n" > "$2/qemu-restore.ok"
+        wait "$_qemu_pid" || _rc=$?
+      else
+        echo "Error: QEMU incoming restore failed." 1>&2
+        "$LIBEXEC/minc-qmp" "$_qmp_sock" quit 2>/dev/null || kill "$_qemu_pid" 2>/dev/null ||:
+        wait "$_qemu_pid" 2>/dev/null ||:
+        _rc=1
+      fi
+    else
+      # Externally driven incoming migration (e.g. live migration target).
+      printf "ready\n" > "$2/qemu-incoming.ready"
+      wait "$_qemu_pid" || _rc=$?
+    fi
+  else
+    # shellcheck disable=SC2086
+    "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
+      -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
+      -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
+      -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
+      $FS_OPT || _rc=$?
+  fi
   if [ -n "$VIRTIOFSD_PID" ]; then
     kill "$VIRTIOFSD_PID" 2>/dev/null ||:
     rm -f "$VIRTIOFS_SOCK"
   fi
+  rm -f "$2/vm.sockdir"
+  rm -rf "$_vm_sockdir"
   return "$_rc"
 }

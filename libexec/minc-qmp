@@ -1,0 +1,339 @@
+#!/bin/sh
+# minc-qmp : Pure POSIX client for QEMU Machine Protocol (QMP) Unix sockets
+#
+# Copyright (C) 2026 Masami Hiramatsu <masami.hiramatsu@gmail.com>
+# This program is released under the MIT License, see LICENSE.
+#
+# Communicates with QEMU's QMP JSON-over-AF_UNIX interface using socat (with
+# python3 fallback) and jq (with awk fallback) so MINCS can drive rootless
+# VM checkpoint, restore, block snapshots, and live migration without CRIU.
+
+set -eu
+[ -n "${MINC_DEBUG:-}" ] && set -x
+
+usage() {
+  cat << EOF 1>&2
+Usage: $0 <qmp_socket> <command> [args...]
+Commands:
+  call <json>                                       Execute raw QMP JSON command
+  status                                            Print VM status (running, paused, ...)
+  machine                                           Print resolved QEMU machine type
+  stop | cont | quit                                Control VM execution state
+  wait-migrate [timeout_s]                          Wait until active migration completes
+  migrate-save <uri> [--mapped-ram] [--bandwidth N] Save VM state to URI
+  migrate-incoming <uri> [--mapped-ram]             Load incoming VM state from URI
+  migrate-live <uri> [--downtime-ms N] [--bandwidth N]
+                                                    Live-migrate VM to URI
+  snapshot-blk <device> <file> [format]             Live CoW block snapshot (qcow2)
+  block-job-wait <device> [timeout_s]               Wait until block job reaches ready
+  block-job-complete <device>                       Complete/pivot a ready block job
+EOF
+  exit 1
+}
+
+[ $# -ge 2 ] || usage
+
+SOCK=$1
+ACTION=$2
+shift 2
+
+if [ ! -S "$SOCK" ]; then
+  echo "Error: QMP socket not found: $SOCK" 1>&2
+  exit 1
+fi
+
+# Escape a string for safe embedding inside a JSON double-quoted literal.
+json_escape() { # str
+  if command -v jq > /dev/null 2>&1; then
+    printf '%s' "$1" | jq -Rs .
+  else
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  fi
+}
+
+# Send qmp_capabilities followed by one QMP JSON command over SOCK, print the
+# response JSON line, and return 0 on {"return":...} or 1 on {"error":...}.
+qmp_call_socat() { # json_cmd [timeout_s]
+  _cmd=$1
+  _timeout=${2:-30}
+  _tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/minc-qmp-XXXXXX")
+  _in="$_tmp/in"
+  _out="$_tmp/out"
+  mkfifo "$_in" "$_out"
+
+  # Open the input FIFO read-write so it never blocks if socat exits early.
+  exec 3<>"$_in"
+  ( exec socat - "UNIX-CONNECT:${SOCK}" <&3 ) > "$_out" 2>/dev/null &
+  _spid=$!
+  ( sleep "$_timeout" 2>/dev/null && kill "$_spid" 2>/dev/null ) >/dev/null 2>&1 &
+  _tpid=$!
+  exec 4<"$_out"
+
+  printf '{"execute":"qmp_capabilities"}\n%s\n' "$_cmd" >&3
+
+  _got=0
+  _reply=
+  while IFS= read -r _line <&4; do
+    _line=$(printf '%s' "$_line" | tr -d '\r')
+    case "$_line" in
+      *'{"return":'*|*'{"error":'*)
+        _got=$((_got + 1))
+        if [ "$_got" -ge 2 ]; then
+          _reply=$_line
+          break
+        fi
+        ;;
+    esac
+  done
+
+  exec 3>&- 4<&-
+  kill "$_tpid" "$_spid" 2>/dev/null ||:
+  wait "$_tpid" "$_spid" 2>/dev/null ||:
+  rm -rf "$_tmp"
+
+  if [ -z "$_reply" ]; then
+    echo "Error: no QMP reply from $SOCK for: $_cmd" 1>&2
+    return 1
+  fi
+  printf '%s\n' "$_reply"
+  case "$_reply" in
+    *'{"error":'*) return 1 ;;
+  esac
+  return 0
+}
+
+qmp_call_python3() { # json_cmd [timeout_s]
+  python3 - "$SOCK" "$1" "${2:-30}" << 'PY'
+import json, socket, sys
+
+sock_path, cmd, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(timeout)
+try:
+    s.connect(sock_path)
+    f = s.makefile("rwb", buffering=0)
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.write(cmd.encode("utf-8") + b"\n")
+    got = 0
+    while True:
+        raw = f.readline()
+        if not raw:
+            sys.stderr.write(f"Error: EOF from QMP socket {sock_path}\n")
+            sys.exit(1)
+        line = raw.decode("utf-8", errors="replace").strip()
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if "return" in obj or "error" in obj:
+            got += 1
+            if got >= 2:
+                print(line)
+                sys.exit(1 if "error" in obj else 0)
+finally:
+    s.close()
+PY
+}
+
+qmp_call() { # json_cmd [timeout_s]
+  if command -v socat > /dev/null 2>&1; then
+    qmp_call_socat "$1" "${2:-30}"
+  elif command -v python3 > /dev/null 2>&1; then
+    qmp_call_python3 "$1" "${2:-30}"
+  else
+    echo "Error: socat (or python3) is required for QMP communication." 1>&2
+    return 1
+  fi
+}
+
+# Extract a simple top-level string field from {"return": {...}} JSON.
+json_return_field() { # json field
+  if command -v jq > /dev/null 2>&1; then
+    printf '%s\n' "$1" | jq -r ".return.${2} // empty"
+  else
+    printf '%s\n' "$1" | sed -n "s/.*\"${2}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
+  fi
+}
+
+# Extract scalar string value from {"return": "value"}.
+json_return_scalar() { # json
+  if command -v jq > /dev/null 2>&1; then
+    printf '%s\n' "$1" | jq -r '.return // empty'
+  else
+    printf '%s\n' "$1" | sed -n 's/.*"return"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  fi
+}
+
+qmp_wait_migrate() { # [timeout_s]
+  _max_s=${1:-120}
+  _loops=$(( _max_s * 20 ))
+  _i=0
+  while [ "$_i" -lt "$_loops" ]; do
+    _rep=$(qmp_call '{"execute":"query-migrate"}' 10) || return 1
+    _st=$(json_return_field "$_rep" "status")
+    case "$_st" in
+      completed)
+        return 0
+        ;;
+      failed|cancelled)
+        _desc=$(json_return_field "$_rep" "error-desc")
+        echo "Error: QEMU migration $_st${_desc:+: $_desc}" 1>&2
+        return 1
+        ;;
+    esac
+    sleep 0.05 2>/dev/null || sleep 1
+    _i=$((_i + 1))
+  done
+  echo "Error: timed out waiting for QEMU migration after ${_max_s}s" 1>&2
+  return 1
+}
+
+qmp_set_mapped_ram() { # 0|1
+  _state=false
+  [ "$1" -eq 1 ] && _state=true
+  qmp_call "{\"execute\":\"migrate-set-capabilities\",\"arguments\":{\"capabilities\":[{\"capability\":\"mapped-ram\",\"state\":${_state}}]}}" > /dev/null
+}
+
+case "$ACTION" in
+  call)
+    [ $# -ge 1 ] || usage
+    qmp_call "$1" "${2:-30}"
+    ;;
+  status)
+    _rep=$(qmp_call '{"execute":"query-status"}') || exit 1
+    json_return_field "$_rep" "status"
+    ;;
+  machine)
+    _rep=$(qmp_call '{"execute":"qom-get","arguments":{"path":"/machine","property":"type"}}') || exit 1
+    _m=$(json_return_scalar "$_rep")
+    printf '%s\n' "${_m%-machine}"
+    ;;
+  stop)
+    qmp_call '{"execute":"stop"}' > /dev/null
+    ;;
+  cont)
+    qmp_call '{"execute":"cont"}' > /dev/null
+    ;;
+  quit)
+    qmp_call '{"execute":"quit"}' > /dev/null
+    ;;
+  wait-migrate)
+    qmp_wait_migrate "${1:-120}"
+    ;;
+  migrate-save)
+    [ $# -ge 1 ] || usage
+    _uri=$1
+    shift 1
+    _mapped_ram=0
+    _bw=0
+    while [ $# -ne 0 ]; do
+      case "$1" in
+        --mapped-ram) _mapped_ram=1 ;;
+        --bandwidth)
+          shift 1
+          _bw=${1:-0}
+          ;;
+        *) usage ;;
+      esac
+      shift 1
+    done
+    if [ "$_mapped_ram" -eq 1 ]; then
+      qmp_set_mapped_ram 1
+    fi
+    qmp_call "{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"max-bandwidth\":${_bw}}}" > /dev/null
+    _uri_q=$(json_escape "$_uri")
+    qmp_call "{\"execute\":\"migrate\",\"arguments\":{\"uri\":${_uri_q}}}" > /dev/null
+    qmp_wait_migrate 300
+    ;;
+  migrate-incoming)
+    [ $# -ge 1 ] || usage
+    _uri=$1
+    shift 1
+    _mapped_ram=0
+    while [ $# -ne 0 ]; do
+      case "$1" in
+        --mapped-ram) _mapped_ram=1 ;;
+        *) usage ;;
+      esac
+      shift 1
+    done
+    if [ "$_mapped_ram" -eq 1 ]; then
+      qmp_set_mapped_ram 1
+    fi
+    qmp_call '{"execute":"migrate-set-parameters","arguments":{"max-bandwidth":0}}' > /dev/null
+    _uri_q=$(json_escape "$_uri")
+    qmp_call "{\"execute\":\"migrate-incoming\",\"arguments\":{\"uri\":${_uri_q}}}" > /dev/null
+    qmp_wait_migrate 300
+    ;;
+  migrate-live)
+    [ $# -ge 1 ] || usage
+    _uri=$1
+    shift 1
+    _downtime=50
+    _bw=0
+    while [ $# -ne 0 ]; do
+      case "$1" in
+        --downtime-ms)
+          shift 1
+          _downtime=${1:-50}
+          ;;
+        --bandwidth)
+          shift 1
+          _bw=${1:-0}
+          ;;
+        *) usage ;;
+      esac
+      shift 1
+    done
+    qmp_call "{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"downtime-limit\":${_downtime},\"max-bandwidth\":${_bw}}}" > /dev/null
+    _uri_q=$(json_escape "$_uri")
+    qmp_call "{\"execute\":\"migrate\",\"arguments\":{\"uri\":${_uri_q}}}" > /dev/null
+    qmp_wait_migrate 600
+    ;;
+  snapshot-blk)
+    [ $# -ge 2 ] || usage
+    _dev_q=$(json_escape "$1")
+    _file_q=$(json_escape "$2")
+    _fmt_q=$(json_escape "${3:-qcow2}")
+    qmp_call "{\"execute\":\"blockdev-snapshot-sync\",\"arguments\":{\"device\":${_dev_q},\"snapshot-file\":${_file_q},\"format\":${_fmt_q}}}" > /dev/null
+    ;;
+  block-job-wait)
+    [ $# -ge 1 ] || usage
+    _dev=$1
+    _max_s=${2:-300}
+    _loops=$(( _max_s * 10 ))
+    _i=0
+    while [ "$_i" -lt "$_loops" ]; do
+      _rep=$(qmp_call '{"execute":"query-block-jobs"}' 10) || exit 1
+      if command -v jq > /dev/null 2>&1; then
+        _ready=$(printf '%s\n' "$_rep" | jq -r --arg d "$_dev" '.return[] | select(.device == $d) | .ready // false')
+        _status=$(printf '%s\n' "$_rep" | jq -r --arg d "$_dev" '.return[] | select(.device == $d) | .status // empty')
+      else
+        _ready=false
+        _status=
+        case "$_rep" in
+          *'"ready": true'*|*'"ready":true'*) _ready=true ;;
+        esac
+      fi
+      if [ "$_ready" = "true" ] || [ "$_status" = "ready" ]; then
+        exit 0
+      fi
+      if [ -z "$_ready" ] && [ -z "$_status" ]; then
+        echo "Error: block job for device '$_dev' disappeared before becoming ready" 1>&2
+        exit 1
+      fi
+      sleep 0.1 2>/dev/null || sleep 1
+      _i=$((_i + 1))
+    done
+    echo "Error: timed out waiting for block job '$_dev' after ${_max_s}s" 1>&2
+    exit 1
+    ;;
+  block-job-complete)
+    [ $# -ge 1 ] || usage
+    _dev_q=$(json_escape "$1")
+    qmp_call "{\"execute\":\"block-job-complete\",\"arguments\":{\"device\":${_dev_q}}}" > /dev/null
+    ;;
+  *)
+    usage
+    ;;
+esac
