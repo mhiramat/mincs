@@ -48,7 +48,7 @@ Both **source** and **destination** hosts must satisfy the following requirement
 5. **Container eligibility**:
    - Launched in background mode (`-B` / `--background`)
    - Persistent storage (`marten` image `-r <image>`, or `-k`/`-t`)
-   - Not a QEMU micro-VM (`--qemu`); for **rootless, CRIU-less checkpoint/restore and cold migration** of User-Mode Linux (`--um`) containers, see [Rootless UML Checkpoint/Restore Guide](./rootless-um-snapshot.md)
+   - Standard native container (not `--um` or `--qemu`); for **rootless, CRIU-less checkpoint/restore and migration** without `sudo`, see [Rootless QEMU C/R & Live Migration Guide](./rootless-qemu-snapshot.md) (`--qemu`, supports `--live`) or [Rootless UML Checkpoint/Restore Guide](./rootless-um-snapshot.md) (`--um`, cold migration)
 
 ### 2.1 Installing MINCS System-Wide
 

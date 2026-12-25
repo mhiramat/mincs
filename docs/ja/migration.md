@@ -48,7 +48,7 @@ MINCS のマイグレーション機能（`marten migrate` / `libexec/minc-porte
 5. **対象コンテナの条件**:
    - バックグラウンドモード（`-B` / `--background`）で起動されていること
    - 永続ディレクトリを持つこと（`marten` 管理イメージ `-r <image>` または `-k`/`-t`）
-   - QEMU マイクロ VM（`--qemu`）ではないこと（User-Mode Linux `--um` コンテナの**ルートレス・CRIU レス C/R およびコールドマイグレーション**については [ルートレス UML C/R ガイド](./rootless-um-snapshot.md) を参照）
+   - 標準のネイティブコンテナであること（`--um` / `--qemu` の**ルートレス・CRIU レス C/R およびマイグレーション**については [ルートレス QEMU C/R & Live Migration ガイド](./rootless-qemu-snapshot.md)（`--live` 対応）または [ルートレス UML C/R ガイド](./rootless-um-snapshot.md)（コールド移行）を参照）
 
 ### 2.1 MINCS のシステムインストール
 
