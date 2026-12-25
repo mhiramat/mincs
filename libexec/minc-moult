@@ -87,11 +87,21 @@ prepare_arch() { # arch
   ARCH=${1:-}
   HOSTARCH=$(uname -m)
   [ -z "$ARCH" ] && ARCH=$HOSTARCH
+  QEMU_OPT=${QEMU_OPT:-}
+  case "$ARCH" in
+    um|uml)
+      ARCH=um
+      # Reserve tty0 (con0) for kernel console messages and attach tty1 (con1)
+      # to host stdio so container output is never mixed with kernel printk
+      # (e.g. "reboot: Power down"), matching QEMU's console=tty0 + ttyS0 split.
+      QEMU_TTY=tty1
+      return 0
+      ;;
+  esac
   NR_CPUS=$(nproc 2>/dev/null) || NR_CPUS=1
   if [ -n "${MINC_CPUS:-}" ]; then
     NR_CPUS=$MINC_CPUS
   fi
-  QEMU_OPT=${QEMU_OPT:-}
 
   case "$ARCH" in
     x86_64|amd64)

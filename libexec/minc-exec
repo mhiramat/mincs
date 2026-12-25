@@ -75,8 +75,10 @@ save_minc_settings() { # target_file
   } > "$_dst"
 }
 
-:;: "Save current setting parameters" ;:
-save_minc_settings "$MINC_TMPDIR/settings"
+if [ "${MINC_GUEST_MODE:-0}" -ne 1 ]; then
+  :;: "Save current setting parameters" ;:
+  save_minc_settings "$MINC_TMPDIR/settings"
+fi
 
 TRAPCMD=${MINC_BACKGROUND:-}
 cleanup_exec() {
@@ -252,36 +254,41 @@ else
   IP_NETNS=
 fi
 
-:;: 'Generate container /etc/resolv.conf';:
-# Build resolv.conf:
-#   1. If --dns was passed, use the user-specified nameservers.
-#   2. Otherwise inherit non-loopback nameservers from the host (checking
-#      systemd-resolved's upstream resolv.conf first because 127.0.0.53 is
-#      unreachable from an isolated network namespace).
-#   3. Fall back to 8.8.8.8 if no usable nameserver is found.
-: > "$MINC_TMPDIR/resolv.conf"
-if [ -n "${MINC_DNS:-}" ]; then
-  for _ns in $MINC_DNS; do
-    echo "nameserver $_ns" >> "$MINC_TMPDIR/resolv.conf"
-  done
+if [ "${MINC_GUEST_MODE:-0}" -eq 1 ] && [ -r /mnt/resolv.conf ] && [ -r /mnt/hosts ]; then
+  :;: 'Reuse host-generated resolv.conf and hosts directly from /mnt';:
+  [ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
 else
-  _host_resolv=/etc/resolv.conf
-  if [ -r /run/systemd/resolve/resolv.conf ]; then
-    _host_resolv=/run/systemd/resolve/resolv.conf
+  :;: 'Generate container /etc/resolv.conf';:
+  # Build resolv.conf:
+  #   1. If --dns was passed, use the user-specified nameservers.
+  #   2. Otherwise inherit non-loopback nameservers from the host (checking
+  #      systemd-resolved's upstream resolv.conf first because 127.0.0.53 is
+  #      unreachable from an isolated network namespace).
+  #   3. Fall back to 8.8.8.8 if no usable nameserver is found.
+  : > "$MINC_TMPDIR/resolv.conf"
+  if [ -n "${MINC_DNS:-}" ]; then
+    for _ns in $MINC_DNS; do
+      echo "nameserver $_ns" >> "$MINC_TMPDIR/resolv.conf"
+    done
+  else
+    _host_resolv=/etc/resolv.conf
+    if [ -r /run/systemd/resolve/resolv.conf ]; then
+      _host_resolv=/run/systemd/resolve/resolv.conf
+    fi
+    if [ -r "$_host_resolv" ]; then
+      awk '/^[[:space:]]*nameserver[[:space:]]+/ && $2 !~ /^(127\.|::1)/ { print "nameserver", $2 }' \
+        "$_host_resolv" >> "$MINC_TMPDIR/resolv.conf"
+    fi
+    if [ ! -s "$MINC_TMPDIR/resolv.conf" ]; then
+      echo "nameserver 8.8.8.8" > "$MINC_TMPDIR/resolv.conf"
+    fi
   fi
-  if [ -r "$_host_resolv" ]; then
-    awk '/^[[:space:]]*nameserver[[:space:]]+/ && $2 !~ /^(127\.|::1)/ { print "nameserver", $2 }' \
-      "$_host_resolv" >> "$MINC_TMPDIR/resolv.conf"
-  fi
-  if [ ! -s "$MINC_TMPDIR/resolv.conf" ]; then
-    echo "nameserver 8.8.8.8" > "$MINC_TMPDIR/resolv.conf"
-  fi
+  [ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
+  {
+    printf "127.0.0.1\tlocalhost\n"
+    ip a | awk -v h="$MINC_UTSNAME" '/[[:space:]]inet / { sub(/\/.*/, "", $2); printf "%s\t%s\n", $2, h }'
+  } > "$MINC_TMPDIR/hosts"
 fi
-[ -n "${MINC_UTSNAME:-}" ] || MINC_UTSNAME=$(hostname)
-{
-  printf "127.0.0.1\tlocalhost\n"
-  ip a | awk -v h="$MINC_UTSNAME" '/[[:space:]]inet / { sub(/\/.*/, "", $2); printf "%s\t%s\n", $2, h }'
-} > "$MINC_TMPDIR/hosts"
 
 if [ -n "${MINC_CPUMASK:-}" ]; then
   :;: "Setup CPU limitations by CPUSET";:
@@ -333,14 +340,15 @@ trap 'forward_sig QUIT' QUIT
 # virtual-root mapping on the host side.
 is_rootless_keep_id() { # userspec host_uid host_gid [host_user] [host_group] [qemu]
   _spec=${1:-}
-  _huid=${2:-$(id -u)}
-  _hgid=${3:-$(id -g)}
-  _huser=${4:-$(id -un 2>/dev/null || printf "%s" "$_huid")}
-  _hgroup=${5:-$(id -gn 2>/dev/null || printf "%s" "$_hgid")}
   _qemu=${6:-}
 
   [ -n "$_qemu" ] && return 1
   [ -z "$_spec" ] && return 0
+
+  _huid=${2:-$(id -u)}
+  _hgid=${3:-$(id -g)}
+  _huser=${4:-$(id -un 2>/dev/null || printf "%s" "$_huid")}
+  _hgroup=${5:-$(id -gn 2>/dev/null || printf "%s" "$_hgid")}
 
   _su=${_spec%%:*}
   _sg=${_spec#*:}
@@ -430,27 +438,31 @@ if [ -n "${MINC_CRIU_RESTORE:-}" ]; then
   $IP_NETNS unshare $_r_uopt "$MINCPORTER" _restore-exec
   exit $?
 fi
-# Probe unshare(1) capabilities once so we avoid redundant "unshare --help"
-# invocations and keep --debug (set -x) traces free of multi-page help dumps.
-_was_x=0
-case "$-" in *x*) _was_x=1; set +x ;; esac
-_uhelp=$(unshare --help 2>&1 ||:)
-UNSHARE_FEATS=" "
-case "$_uhelp" in *-C*) UNSHARE_FEATS="${UNSHARE_FEATS}C " ;; esac
-case "$_uhelp" in *--map-current-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_curr " ;; esac
-case "$_uhelp" in *--keep-caps*) UNSHARE_FEATS="${UNSHARE_FEATS}keep_caps " ;; esac
-case "$_uhelp" in *--map-root-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_root " ;; esac
-case "$_uhelp" in *--map-auto*) UNSHARE_FEATS="${UNSHARE_FEATS}map_auto " ;; esac
-[ "$_was_x" -eq 1 ] && set -x
-
 # Create isolated namespaces:
 #   -i (IPC), -u (UTS), -m (Mount), -p (PID), -f (fork child into new PID ns)
 #   -C (Cgroup namespace, when supported by unshare and the kernel) so the
 #      container sees its own cgroup as / instead of the host hierarchy.
+# Inside Ermine guests (MINC_GUEST_MODE=1, UID 0), BusyBox unshare does not
+# support -C, so skip probing "unshare --help" on every guest container boot.
 UNSHARE_OPT="-iumpf"
-case "$UNSHARE_FEATS" in
-  *" C "*) UNSHARE_OPT="$UNSHARE_OPT -C" ;;
-esac
+if [ "${MINC_GUEST_MODE:-0}" -ne 1 ] || [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+  # Probe unshare(1) capabilities once so we avoid redundant "unshare --help"
+  # invocations and keep --debug (set -x) traces free of multi-page help dumps.
+  _was_x=0
+  case "$-" in *x*) _was_x=1; set +x ;; esac
+  _uhelp=$(unshare --help 2>&1 ||:)
+  UNSHARE_FEATS=" "
+  case "$_uhelp" in *-C*) UNSHARE_FEATS="${UNSHARE_FEATS}C " ;; esac
+  case "$_uhelp" in *--map-current-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_curr " ;; esac
+  case "$_uhelp" in *--keep-caps*) UNSHARE_FEATS="${UNSHARE_FEATS}keep_caps " ;; esac
+  case "$_uhelp" in *--map-root-user*) UNSHARE_FEATS="${UNSHARE_FEATS}map_root " ;; esac
+  case "$_uhelp" in *--map-auto*) UNSHARE_FEATS="${UNSHARE_FEATS}map_auto " ;; esac
+  [ "$_was_x" -eq 1 ] && set -x
+
+  case "$UNSHARE_FEATS" in
+    *" C "*) UNSHARE_OPT="$UNSHARE_OPT -C" ;;
+  esac
+fi
 if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
   MINC_HOST_UID=${MINC_HOST_UID:-$(id -u)}
   MINC_HOST_GID=${MINC_HOST_GID:-$(id -g)}

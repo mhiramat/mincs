@@ -16,7 +16,7 @@ set -eu
 : 'Get the PID in parent namespace from procfs'
 : '(At this point, we still have the procfs in original namespace)'
 :
-MINC_PID=$(cut -f 4 -d" " /proc/self/stat)
+read -r MINC_PID _ < /proc/self/stat
 export MINC_PID
 echo "$MINC_PID" > "$MINC_TMPDIR/pid"
 
@@ -145,9 +145,27 @@ user_bindmount() {
   fi
 }
 
-:;: "Setup name resolvers" ;:
-bindmount2 "$MINC_TMPDIR/resolv.conf" /etc/resolv.conf
-bindmount2 "$MINC_TMPDIR/hosts" /etc/hosts
+if [ -z "${MINC_QEMU:-}" ]; then
+  :;: "Setup name resolvers" ;:
+  if [ "${MINC_GUEST_MODE:-0}" -eq 1 ] && [ -r /mnt/resolv.conf ] && [ -r /mnt/hosts ]; then
+    bindmount2 /mnt/resolv.conf /etc/resolv.conf
+    bindmount2 /mnt/hosts /etc/hosts
+  else
+    bindmount2 "$MINC_TMPDIR/resolv.conf" /etc/resolv.conf
+    bindmount2 "$MINC_TMPDIR/hosts" /etc/hosts
+  fi
+elif [ -z "${MINC_DIRECT:-}" ]; then
+  # Replace /etc/resolv.conf (or /etc/hosts) symlink in the host overlay upper
+  # layer so guest minc -D can bind-mount /mnt/resolv.conf without hitting -L.
+  if [ -L "$RD/etc/resolv.conf" ]; then
+    rm "$RD/etc/resolv.conf"
+    touch "$RD/etc/resolv.conf"
+  fi
+  if [ -L "$RD/etc/hosts" ]; then
+    rm "$RD/etc/hosts"
+    touch "$RD/etc/hosts"
+  fi
+fi
 
 if [ -n "${MINC_CROSS_QEMU:-}" ] && [ -x "$MINC_CROSS_QEMU" ]; then
   :;: 'Bind qemu-user-mode for cross-arch container';:
@@ -195,13 +213,6 @@ if [ -n "${MINC_QEMU:-}" ]; then
     done << EOF
 $MINC_ENV_LIST
 EOF
-  fi
-  if [ -r "$MINC_TMPDIR/resolv.conf" ]; then
-    while read -r _rk _rns _rrest; do
-      if [ "$_rk" = "nameserver" ] && [ -n "$_rns" ]; then
-        MINC_GUEST_OPT="$MINC_GUEST_OPT --dns $(shell_quote "$_rns")"
-      fi
-    done < "$MINC_TMPDIR/resolv.conf"
   fi
 
   :;: 'Since host mounts overlayfs on rootfs, guest skips it.';:
@@ -260,12 +271,21 @@ EOF
       if [ -n "${COLORTERM:-}" ]; then
         printf "export COLORTERM=%s\n" "$(shell_quote "$COLORTERM")"
       fi
+      # Signal guest minc that it is running inside an Ermine micro-VM so it can
+      # reuse host-generated /mnt/resolv.conf and /mnt/hosts and skip redundant
+      # settings persistence and unshare --help probing.
+      echo "export MINC_GUEST_MODE=1"
       # When running the host rootfs (/) on a native-architecture guest (--um or
       # same-arch --qemu), probe host setpriv(1) flags once here (~1ms) so guest
       # minc-leash does not have to exec dynamic setpriv --help over hostfs/9p.
       if [ "${MINC_BASEDIR:-}" = "/" ] && command -v setpriv > /dev/null 2>&1; then
-        _host_m=$(uname -m)
-        if [ "${MINC_ARCH:-}" = "um" ] || [ "${MINC_ARCH:-}" = "$_host_m" ]; then
+        _native_guest=0
+        if [ "${MINC_ARCH:-}" = "um" ]; then
+          _native_guest=1
+        elif [ "${MINC_ARCH:-}" = "$(uname -m)" ]; then
+          _native_guest=1
+        fi
+        if [ "$_native_guest" -eq 1 ]; then
           _was_x=0
           case "$-" in *x*) _was_x=1; set +x ;; esac
           _sph=$(setpriv --help 2>&1 ||:)
@@ -340,8 +360,20 @@ else
   ln -s /dev/pts/ptmx "$RD/dev/ptmx"
 
   :;: 'Bind fundamental device files to new /dev';:
-  touch "$RD/dev/null" "$RD/dev/zero" "$RD/dev/full" "$RD/dev/random" "$RD/dev/urandom" "$RD/dev/tty"
-  bindmounts /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty
+  # Inside an Ermine guest (real kernel root with CAP_MKNOD), creating the 6
+  # standard device nodes via NOEXEC mknod(1) avoids 6 non-NOEXEC mount --bind
+  # execve() round-trips under UML ptrace; fall back to bind mounts otherwise.
+  if [ "${MINC_GUEST_MODE:-0}" -eq 1 ] && [ -z "${MINC_NOPRIV:-}" ] && \
+     mknod -m 666 "$RD/dev/null" c 1 3 2>/dev/null; then
+    mknod -m 666 "$RD/dev/zero" c 1 5
+    mknod -m 666 "$RD/dev/full" c 1 7
+    mknod -m 666 "$RD/dev/random" c 1 8
+    mknod -m 666 "$RD/dev/urandom" c 1 9
+    mknod -m 666 "$RD/dev/tty" c 5 0
+  else
+    touch "$RD/dev/null" "$RD/dev/zero" "$RD/dev/full" "$RD/dev/random" "$RD/dev/urandom" "$RD/dev/tty"
+    bindmounts /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty
+  fi
   # Standard POSIX file descriptor symlinks inside /dev
   ln -s /proc/self/fd "$RD/dev/fd"
   ln -s /proc/self/fd/0 "$RD/dev/stdin"

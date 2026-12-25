@@ -341,7 +341,7 @@ KEEP_ID=${MINC_KEEP_ID:-0}
 # transition is needed for root userspecs. Clearing USERSPEC avoids requiring
 # --reuid/chpst on BusyBox rootfs images (such as Alpine) and avoids setgroups
 # issues on single-UID user namespaces.
-if [ "$KEEP_ID" -eq 0 ] && [ "$(id -u)" -eq 0 ] && [ "$(id -g)" -eq 0 ]; then
+if [ "$KEEP_ID" -eq 0 ] && [ -n "$USERSPEC" ] && [ "$(id -u)" -eq 0 ] && [ "$(id -g)" -eq 0 ]; then
   case "$USERSPEC" in
     0|0:0|root|root:root|0:root|root:0)
       USERSPEC=
