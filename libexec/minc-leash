@@ -330,10 +330,33 @@ fi
 #   back to chroot unless --pivot was requested explicitly.
 USE_PIVOT=1
 PIVOT_REASON=
-ROOT_FSTYPE=$(awk '$2 == "/" { fs = $3 } END { print fs }' /proc/mounts 2>/dev/null ||:)
+ROOT_ON_INITRAMFS=0
+_rmid=
+_rpid=
+_rfs=
+if [ -r /proc/self/mountinfo ]; then
+  while read -r _mid _pid _majmin _root _mp _rest; do
+    if [ "$_mp" = "/" ]; then
+      _rmid=$_mid
+      _rpid=$_pid
+      case "$_rest" in
+        *" - rootfs "*) _rfs=rootfs ;;
+        *) _rfs=other ;;
+      esac
+    fi
+  done < /proc/self/mountinfo
+fi
+if [ "$_rfs" = "rootfs" ] && [ -n "$_rmid" ] && [ "$_rmid" = "$_rpid" ]; then
+  ROOT_ON_INITRAMFS=1
+elif [ -z "$_rmid" ] && [ -r /proc/mounts ]; then
+  while read -r _dev _mp _fs _rest; do
+    [ "$_mp" = "/" ] && _rfs=$_fs
+  done < /proc/mounts
+  [ "$_rfs" = "rootfs" ] && ROOT_ON_INITRAMFS=1
+fi
 if [ -n "$DEBUG_PREFIX" ]; then
   USE_PIVOT=0
-elif [ "$ROOT_FSTYPE" = "rootfs" ]; then
+elif [ "$ROOT_ON_INITRAMFS" -eq 1 ]; then
   if [ "${MINC_PIVOT:-0}" -eq 1 ]; then
     echo "Error: pivot_root is not available because rootfs is initramfs" 1>&2
     exit 1

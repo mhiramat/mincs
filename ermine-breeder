@@ -702,17 +702,37 @@ copy_root() {
 
 if [ "$$" -eq 1 ] && [ ! -e /.switched_root ]; then
   mount -t proc proc /proc 2>/dev/null ||:
-  ROOT_FSTYPE=
-  while read -r _dev _mp _fs _rest; do
-    [ "$_mp" = "/" ] && ROOT_FSTYPE=$_fs
-  done < /proc/mounts 2>/dev/null ||:
+  NEED_SWITCH=0
+  _rmid=
+  _rpid=
+  _rfs=
+  if [ -r /proc/self/mountinfo ]; then
+    while read -r _mid _pid _majmin _root _mp _rest; do
+      if [ "$_mp" = "/" ]; then
+        _rmid=$_mid
+        _rpid=$_pid
+        case "$_rest" in
+          *" - rootfs "*) _rfs=rootfs ;;
+          *) _rfs=other ;;
+        esac
+      fi
+    done < /proc/self/mountinfo
+  fi
+  if [ "$_rfs" = "rootfs" ] && [ -n "$_rmid" ] && [ "$_rmid" = "$_rpid" ]; then
+    NEED_SWITCH=1
+  elif [ -z "$_rmid" ] && [ -r /proc/mounts ]; then
+    while read -r _dev _mp _fs _rest; do
+      [ "$_mp" = "/" ] && _rfs=$_fs
+    done < /proc/mounts
+    [ "$_rfs" = "rootfs" ] && NEED_SWITCH=1
+  fi
   NEXT_INIT=/sbin/init
   if read -r _cmdline < /proc/cmdline 2>/dev/null; then
     case " $_cmdline " in
       *" minc.fs="*) NEXT_INIT=/mincinit ;;
     esac
   fi
-  if [ "$ROOT_FSTYPE" = "rootfs" ]; then
+  if [ "$NEED_SWITCH" -eq 1 ]; then
     mkdir -p /newroot
     mount -t tmpfs -o mode=0755 tmpfs /newroot
     copy_root
