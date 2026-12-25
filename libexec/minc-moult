@@ -82,6 +82,118 @@ find_qboot() {
   fi
 }
 
+# Build or reuse rootless SquashFS images for each colon-separated lower layer
+# in MINC_BASEDIR (top-to-bottom), recording paths in $2/blk.lowers.
+prepare_qemu_blk_lowers() { # basedir workdir
+  _bdir=$1
+  _wdir=$2
+  if [ -z "$_bdir" ] || [ "$_bdir" = "/" ]; then
+    echo "Error: MINC_QEMU_FS=blk requires an explicit container image or rootfs (-r <image|dir>), not host '/'." 1>&2
+    return 1
+  fi
+  for _tool in mksquashfs mke2fs qemu-img; do
+    if ! command -v "$_tool" > /dev/null 2>&1; then
+      echo "Error: MINC_QEMU_FS=blk requires '$_tool' on the host." 1>&2
+      return 1
+    fi
+  done
+
+  : > "$_wdir/blk.lowers"
+  _old_ifs=$IFS
+  IFS=:
+  _idx=0
+  for _ld in $_bdir; do
+    IFS=$_old_ifs
+    [ -n "$_ld" ] || continue
+    if [ "$_ld" = "/" ]; then
+      echo "Error: MINC_QEMU_FS=blk cannot attach host '/' as a SquashFS layer." 1>&2
+      return 1
+    fi
+    _sfs=""
+    case "$_ld" in
+      */root)
+        _parent=$(dirname "$_ld")
+        if [ -w "$_parent" ]; then
+          _sfs="$_parent/layer.sfs"
+        fi
+        ;;
+    esac
+    if [ -z "$_sfs" ]; then
+      _sfs="$_wdir/lower-${_idx}.sfs"
+    fi
+    if [ ! -f "$_sfs" ]; then
+      _sfs_tmp="${_sfs}.tmp.$$"
+      rm -f "$_sfs_tmp"
+      _mks_ok=0
+      if [ "$(id -u)" -ne 0 ] && unshare --user --map-root-user --map-auto true 2>/dev/null; then
+        if unshare --user --map-root-user --map-auto mksquashfs "$_ld" "$_sfs_tmp" \
+             -comp zstd -Xcompression-level 1 -noappend -no-progress -quiet > /dev/null 2>&1 || \
+           unshare --user --map-root-user --map-auto mksquashfs "$_ld" "$_sfs_tmp" \
+             -comp gzip -noappend -no-progress -quiet > /dev/null 2>&1; then
+          _mks_ok=1
+        fi
+      else
+        if mksquashfs "$_ld" "$_sfs_tmp" -comp zstd -Xcompression-level 1 -noappend -no-progress -quiet > /dev/null 2>&1 || \
+           mksquashfs "$_ld" "$_sfs_tmp" -comp gzip -noappend -no-progress -quiet > /dev/null 2>&1; then
+          _mks_ok=1
+        fi
+      fi
+      if [ "$_mks_ok" -ne 1 ] || [ ! -f "$_sfs_tmp" ]; then
+        rm -f "$_sfs_tmp"
+        echo "Error: failed to build SquashFS layer from '$_ld'." 1>&2
+        return 1
+      fi
+      mv -f "$_sfs_tmp" "$_sfs"
+    fi
+    printf "%s\n" "$_sfs" >> "$_wdir/blk.lowers"
+    _idx=$((_idx + 1))
+    IFS=:
+  done
+  IFS=$_old_ifs
+  return 0
+}
+
+# Build or reuse the writable ext4-inside-qcow2 upper disk ($1/storage.qcow2)
+# for MINC_QEMU_FS=blk without requiring root privileges or loop mounts.
+prepare_qemu_blk_rw() { # workdir
+  _wdir=$1
+  if [ -s "$_wdir/blk.active" ]; then
+    _cur=$(cat "$_wdir/blk.active")
+    if [ -f "$_cur" ]; then
+      return 0
+    fi
+  fi
+  if [ -f "$_wdir/storage.qcow2" ]; then
+    printf "%s\n" "$_wdir/storage.qcow2" > "$_wdir/blk.active"
+    return 0
+  fi
+
+  _rw_stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/mincs-blk-XXXXXX")
+  mkdir -p "$_rw_stage/upper" "$_rw_stage/work"
+  if [ -d "$_wdir/storage" ]; then
+    cp -a "$_wdir/storage/." "$_rw_stage/upper/" 2>/dev/null ||:
+  fi
+  for _f in run.sh resolv.conf hosts; do
+    [ -f "$_wdir/$_f" ] && cp -p "$_wdir/$_f" "$_rw_stage/$_f"
+  done
+
+  _raw="$_wdir/.storage.raw.$$"
+  _disk_sz="${MINC_QEMU_DISK_SIZE:-1G}"
+  rm -f "$_raw"
+  if ! truncate -s "$_disk_sz" "$_raw" || \
+     ! mke2fs -q -t ext4 -d "$_rw_stage" -F "$_raw" > /dev/null 2>&1 || \
+     ! qemu-img convert -f raw -O qcow2 "$_raw" "$_wdir/storage.qcow2" > /dev/null 2>&1; then
+    rm -f "$_raw"
+    rm -rf "$_rw_stage"
+    echo "Error: failed to create rootless ext4 qcow2 disk in $_wdir." 1>&2
+    return 1
+  fi
+  rm -f "$_raw"
+  rm -rf "$_rw_stage"
+  printf "%s\n" "$_wdir/storage.qcow2" > "$_wdir/blk.active"
+  return 0
+}
+
 # Resolve a QEMU machine alias (e.g. q35 -> pc-q35-10.2) to its canonical
 # versioned name so checkpoints record an exact machine type for restore.
 resolve_qemu_machine() { # qemu_bin base_machine
@@ -460,16 +572,36 @@ minc_moult() { # arch virtdir kernel_opt
     QEMU_OPT="$QEMU_OPT -netdev $_usernet -device virtio-net-pci,netdev=net0,romfile="
   fi
 
-  # Prefer virtiofs when virtiofsd is available (much faster than 9p);
-  # set MINC_QEMU_FS=9p to force 9p fallback.
-  # Communicate the active transport via minc.fs=<type> so the guest mounts
-  # it directly without probing an absent virtiofs device.
+  # Storage backend selection:
+  # - MINC_QEMU_FS=blk     : virtio-blk qcow2/ext4 upper + squashfs lowers with
+  #                          in-guest OverlayFS (100% C/R & CoW snapshot safe).
+  # - MINC_QEMU_FS=auto    : prefer virtiofs (fast host sharing) with 9p fallback.
+  # - MINC_QEMU_FS=9p      : force VirtIO 9p fallback.
   VIRTIOFSD_PID=
   VIRTIOFS_SOCK="$_vm_sockdir/vfs.sock"
   VIRTIOFS_LOG="$_vm_sockdir/virtiofsd.log"
   VIRTIOFSD_BIN=$(find_virtiofsd 2>/dev/null ||:)
   FS_TYPE=9p
-  if [ "${MINC_QEMU_FS:-auto}" != "9p" ] && [ -n "$VIRTIOFSD_BIN" ]; then
+  if [ "${MINC_QEMU_FS:-auto}" = "blk" ]; then
+    :;: 'Prepare virtio-blk qcow2/ext4 upper and squashfs lower layers';:
+    if ! prepare_qemu_blk_lowers "${MINC_BASEDIR:-}" "$2" || \
+       ! prepare_qemu_blk_rw "$2"; then
+      rm -f "$2/vm.sockdir"
+      rm -rf "$_vm_sockdir"
+      return 1
+    fi
+    _rw_disk=$(cat "$2/blk.active")
+    FS_TYPE=blk
+    FS_OPT="-drive id=rw0,file=${_rw_disk},format=qcow2,if=none,cache=writeback \
+      -device virtio-blk-pci,drive=rw0,id=blk-rw0"
+    _ro_i=0
+    while IFS= read -r _sfs; do
+      [ -n "$_sfs" ] || continue
+      FS_OPT="$FS_OPT -drive id=ro${_ro_i},file=${_sfs},format=raw,readonly=on,if=none \
+        -device virtio-blk-pci,drive=ro${_ro_i},id=blk-ro${_ro_i}"
+      _ro_i=$((_ro_i + 1))
+    done < "$2/blk.lowers"
+  elif [ "${MINC_QEMU_FS:-auto}" != "9p" ] && [ -n "$VIRTIOFSD_BIN" ]; then
     :;: 'Start virtiofsd for high-performance host directory sharing';:
     rm -f "$VIRTIOFS_SOCK"
     _vfs_mig_opt=
