@@ -560,6 +560,7 @@ minc_moult() { # arch virtdir kernel_opt
   # - Rootless mode uses QEMU user-mode networking (SLIRP) with hostfwd rules.
   # Pass romfile= on virtio-net-pci to skip loading the iPXE option ROM (avoids
   # boot delay and iPXE banners on serial stdout).
+  _qemu_net_append=
   if [ -n "${MINC_IP:-}" ]; then
     :;: 'Setup qemu TAP network option with scripts';:
     [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
@@ -570,6 +571,11 @@ minc_moult() { # arch virtdir kernel_opt
     :;: 'Setup rootless qemu user-mode networking';:
     _usernet=$(build_qemu_usernet_opts "${MINC_PORT_MAP:-}")
     QEMU_OPT="$QEMU_OPT -netdev $_usernet -device virtio-net-pci,netdev=net0,romfile="
+    # Configure QEMU SLIRP's default guest IP (10.0.2.15/24 via 10.0.2.2) in
+    # the kernel cmdline so eth0 is immediately up for -p hostfwd with zero DHCP wait.
+    if [ -z "${MINC_QEMU_RESTORE:-}" ]; then
+      _qemu_net_append="ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3:"
+    fi
   fi
 
   # Storage backend selection:
@@ -592,7 +598,7 @@ minc_moult() { # arch virtdir kernel_opt
     fi
     _rw_disk=$(cat "$2/blk.active")
     FS_TYPE=blk
-    FS_OPT="-drive id=rw0,file=${_rw_disk},format=qcow2,if=none,cache=writeback \
+    FS_OPT="-drive id=rw0,node-name=rw0-node,file=${_rw_disk},format=qcow2,if=none,cache=writeback \
       -device virtio-blk-pci,drive=rw0,id=blk-rw0"
     _ro_i=0
     while IFS= read -r _sfs; do
@@ -657,22 +663,31 @@ minc_moult() { # arch virtdir kernel_opt
   _rc=0
   if [ -n "${MINC_QEMU_INCOMING:-}" ]; then
     :;: 'Start QEMU in incoming migration/restore mode';:
+    _inc_uri=$MINC_QEMU_INCOMING
+    _mig_sock=""
+    if [ "$_inc_uri" = "unix:auto" ]; then
+      _mig_sock="$_vm_sockdir/mig.sock"
+      _inc_uri="unix:${_mig_sock}"
+    fi
     # shellcheck disable=SC2086
     "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
       -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
       -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
-      -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
-      $FS_OPT -incoming "$MINC_QEMU_INCOMING" &
+      -append "$3 $_qemu_net_append minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
+      $FS_OPT -incoming "$_inc_uri" &
     _qemu_pid=$!
 
     _tries=0
-    while [ ! -S "$_qmp_sock" ] && [ "$_tries" -lt 200 ] && kill -0 "$_qemu_pid" 2>/dev/null; do
+    while [ "$_tries" -lt 200 ] && kill -0 "$_qemu_pid" 2>/dev/null; do
+      if [ -S "$_qmp_sock" ] && { [ -z "$_mig_sock" ] || [ -S "$_mig_sock" ]; }; then
+        break
+      fi
       sleep 0.05 2>/dev/null || sleep 1
       _tries=$((_tries + 1))
     done
 
-    if [ ! -S "$_qmp_sock" ]; then
-      echo "Error: QEMU QMP socket did not appear during restore." 1>&2
+    if [ ! -S "$_qmp_sock" ] || { [ -n "$_mig_sock" ] && [ ! -S "$_mig_sock" ]; }; then
+      echo "Error: QEMU incoming socket did not appear during restore." 1>&2
       kill "$_qemu_pid" 2>/dev/null ||:
       _rc=1
     elif [ -n "${MINC_QEMU_RESTORE_URI:-}" ]; then
@@ -696,7 +711,12 @@ minc_moult() { # arch virtdir kernel_opt
       fi
     else
       # Externally driven incoming migration (e.g. live migration target).
-      printf "ready\n" > "$2/qemu-incoming.ready"
+      {
+        printf "vm_sockdir='%s'\n" "$_vm_sockdir"
+        printf "qmp_sock='%s'\n" "$_qmp_sock"
+        printf "mig_sock='%s'\n" "$_mig_sock"
+        printf "agent_sock='%s'\n" "$_agent_sock"
+      } > "$2/qemu-incoming.ready"
       wait "$_qemu_pid" || _rc=$?
     fi
   else
@@ -704,7 +724,7 @@ minc_moult() { # arch virtdir kernel_opt
     "qemu-system-${QEMU_ARCH}" $QEMU_OPT -m "$VM_MEM" \
       -kernel "$ERMINEDIR/vmlinuz.$ARCH" -initrd "$ERMINEDIR/initramfs.$ARCH" \
       -smp "$NR_CPUS" $CONSOLE_OPT -no-reboot \
-      -append "$3 minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
+      -append "$3 $_qemu_net_append minc.fs=$FS_TYPE console=tty0" -device virtio-rng-pci \
       $FS_OPT || _rc=$?
   fi
   if [ -n "$VIRTIOFSD_PID" ]; then

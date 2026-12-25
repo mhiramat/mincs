@@ -180,13 +180,23 @@ build_pasta_port_opts() { # port_map_list
 ROOTLESS_NET=
 if [ -n "${MINC_NETNS:-}" ]; then
   if [ -n "${MINC_ROOTLESS:-}" ] || [ -n "${MINC_NOPRIV:-}" ]; then
+    # Rootless QEMU (non-UML) uses QEMU's built-in SLIRP user-mode networking
+    # (-netdev user,hostfwd=...) directly on the host network namespace; skip
+    # outer pasta/unshare -n unless explicit --net raw isolation was requested.
+    _rmode=${MINC_NETMODE:-}
+    if [ -n "${MINC_QEMU:-}" ] && [ "${MINC_ARCH:-}" != "um" ] && \
+       { [ -z "$_rmode" ] || [ "$_rmode" = "dens" ]; }; then
+      IP_NETNS=
+      if [ -n "${MINC_PORT_MAP:-}" ]; then
+        printf "%s\n" "$MINC_PORT_MAP" > "$MINC_TMPDIR/portmap"
+      fi
+    else
     # Rootless networking cannot create host bridges or "ip netns" objects.
     # Instead, create an unprivileged network namespace via "unshare -n" and
     # attach pasta(1) (preferred) or slirp4netns(1) to the container PID from
     # outside. Attaching by PID avoids nested user namespaces (preserving
     # --map-auto multi-UID mappings) and avoids requiring a separate AppArmor
     # userns profile for pasta.
-    _rmode=${MINC_NETMODE:-}
     if [ -z "$_rmode" ] || [ "$_rmode" = "dens" ]; then
       if command -v pasta > /dev/null 2>&1; then
         _rmode=pasta
@@ -221,6 +231,7 @@ if [ -n "${MINC_NETNS:-}" ]; then
         exit 1
         ;;
     esac
+    fi
   else
     :;: "Setup Network Namespace";:
     ip netns add "$MINC_NETNS"

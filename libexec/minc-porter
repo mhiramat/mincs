@@ -2280,8 +2280,172 @@ cmd_migrate_internal() {
       shift 2
       cmd_restore "$@" "$_uuid" "$_ckpt_name"
       ;;
+    qemu-live-start)
+      [ $# -ge 2 ] || usage "_migrate qemu-live-start requires UUID DISK_VSIZE"
+      _uuid=$1
+      _disk_vsize=$2
+      shift 2
+      _ql_name=
+      _ql_ports=
+      _ql_rootdir=
+      while [ $# -ne 0 ]; do
+        case "$1" in
+          --name) _ql_name=$2; shift 2 ;;
+          -p|--port) _ql_ports="${_ql_ports:+$_ql_ports }$2"; shift 2 ;;
+          -r|--rootdir) _ql_rootdir=$2; shift 2 ;;
+          *) shift 1 ;;
+        esac
+      done
+      _cdir=$("$MINCFARM" dir "$_uuid") || { echo "Error: container '$_uuid' not found." 1>&2; exit 1; }
+      if [ ! -f "$_cdir/settings" ] || [ ! -f "$_cdir/vm.meta" ]; then
+        echo "Error: missing settings or vm.meta in $_cdir for live migration." 1>&2
+        exit 1
+      fi
+      _vm_info=$( (
+        vm_arch=""; vm_qemu_arch=""; vm_mem=""; vm_smp=""; vm_machine=""
+        vm_cpu=""; vm_fs_mode=""; vm_agent="0"
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/vm.meta"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+          "$vm_arch" "$vm_qemu_arch" "$vm_mem" "$vm_smp" "$vm_machine" \
+          "$vm_cpu" "$vm_fs_mode" "${vm_agent:-0}"
+      ) )
+      _vm_arch=$(printf "%s" "$_vm_info" | cut -f1)
+      _vm_mem=$(printf "%s" "$_vm_info" | cut -f3)
+      _vm_smp=$(printf "%s" "$_vm_info" | cut -f4)
+      _vm_machine=$(printf "%s" "$_vm_info" | cut -f5)
+      _vm_cpu=$(printf "%s" "$_vm_info" | cut -f6)
+      _vm_fs_mode=$(printf "%s" "$_vm_info" | cut -f7)
+      _vm_agent=$(printf "%s" "$_vm_info" | cut -f8)
+
+      rm -f "$_cdir/storage.qcow2" "$_cdir/blk.active" "$_cdir/qemu-incoming.ready" "$_cdir/pid"
+      qemu-img create -f qcow2 "$_cdir/storage.qcow2" "$_disk_vsize" > /dev/null
+      printf "%s\n" "$_cdir/storage.qcow2" > "$_cdir/blk.active"
+
+      export MINC_BASEDIR= MINC_UTSNAME= MINC_NETNS= MINC_NETMODE= MINC_PORT_MAP=
+      export MINC_DNS= MINC_RWBIND= MINC_MEM_LIMIT= MINC_CPUS=
+      export MINC_QEMU_FS= MINC_QEMU_CPU= MINC_QEMU_MACHINE=
+      # shellcheck disable=SC1090,SC1091
+      . "$_cdir/settings"
+      [ -n "$_vm_mem" ] && export MINC_MEM_LIMIT="$_vm_mem"
+      [ -n "$_vm_smp" ] && export MINC_CPUS="$_vm_smp"
+      [ -n "$_vm_machine" ] && export MINC_QEMU_MACHINE="$_vm_machine"
+      [ -n "$_vm_cpu" ] && export MINC_QEMU_CPU="$_vm_cpu"
+      export MINC_QEMU_FS="${_vm_fs_mode:-blk}"
+      export MINC_QEMU_AGENT="${_vm_agent:-0}"
+      if [ "$(id -u)" -ne 0 ]; then
+        export MINC_ROOTLESS=1 MINC_NOPRIV=1 MINC_HOST_UID="$(id -u)" MINC_HOST_GID="$(id -g)"
+      else
+        export MINC_ROOTLESS= MINC_NOPRIV= MINC_HOST_UID=0 MINC_HOST_GID=0
+      fi
+      if [ -n "$_ql_rootdir" ]; then
+        export MINC_BASEDIR="$_ql_rootdir"
+      elif [ -s "$_cdir/baseid" ]; then
+        MINC_BASEDIR=$("$MINCFARM" imagestack "$(cat "$_cdir/baseid")")
+        export MINC_BASEDIR
+      fi
+      [ -n "$_ql_ports" ] && export MINC_PORT_MAP="$_ql_ports"
+      if [ -n "$_ql_name" ]; then
+        export MINC_UTSNAME="$_ql_name"
+        printf "%s\n" "$_ql_name" > "$_cdir/utsname"
+      fi
+      rm_rf_safe "$_cdir/work"
+      mkdir -p "$_cdir/work" "$_cdir/root"
+      [ -f "$_cdir/log" ] || : > "$_cdir/log"
+
+      export MINC_TMPDIR="$_cdir"
+      export MINC_BACKGROUND=":;: 'Exit.';:"
+      export MINC_KEEPDIR=1
+      export MINC_QEMU=1
+      export MINC_ARCH="${_vm_arch:-$(uname -m)}"
+      export MINC_QEMU_RESTORE=1
+      export MINC_QEMU_INCOMING="unix:auto"
+      export MINC_QEMU_RESTORE_URI=""
+
+      setsid "$MINCEXEC" 1>> "$_cdir/log" 2>> "$_cdir/debug" < /dev/null &
+      _sup_pid=$!
+
+      _tries=0
+      while [ "$_tries" -lt 300 ]; do
+        if [ -s "$_cdir/qemu-incoming.ready" ]; then
+          break
+        fi
+        if ! kill -0 "$_sup_pid" 2>/dev/null; then
+          echo "Error: destination QEMU incoming launch failed." 1>&2
+          [ -f "$_cdir/debug" ] && tail -n 30 "$_cdir/debug" 1>&2 ||:
+          exit 1
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        _tries=$((_tries + 1))
+      done
+      if [ ! -s "$_cdir/qemu-incoming.ready" ]; then
+        echo "Error: timed out waiting for destination QEMU incoming socket." 1>&2
+        exit 1
+      fi
+      _rinfo=$( (
+        vm_sockdir=""; qmp_sock=""; mig_sock=""; agent_sock=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/qemu-incoming.ready"
+        printf "%s\t%s\t%s\t%s\n" "$vm_sockdir" "$qmp_sock" "$mig_sock" "$agent_sock"
+      ) )
+      _d_sdir=$(printf "%s" "$_rinfo" | cut -f1)
+      _d_qmp=$(printf "%s" "$_rinfo" | cut -f2)
+      _d_mig=$(printf "%s" "$_rinfo" | cut -f3)
+      _d_agent=$(printf "%s" "$_rinfo" | cut -f4)
+      _d_nbd="$_d_sdir/nbd.sock"
+
+      "$MINCQMP" "$_d_qmp" call "{\"execute\":\"nbd-server-start\",\"arguments\":{\"addr\":{\"type\":\"unix\",\"data\":{\"path\":\"${_d_nbd}\"}}}}" > /dev/null
+      "$MINCQMP" "$_d_qmp" call '{"execute":"block-export-add","arguments":{"type":"nbd","id":"exp-rw0","node-name":"rw0-node","name":"rw0","writable":true}}' > /dev/null
+
+      _d_pid=""
+      [ -s "$_cdir/pid" ] && _d_pid=$(cat "$_cdir/pid")
+      printf "dst_qmp_sock=%s\n" "$(shell_quote "$_d_qmp")"
+      printf "dst_mig_sock=%s\n" "$(shell_quote "$_d_mig")"
+      printf "dst_nbd_sock=%s\n" "$(shell_quote "$_d_nbd")"
+      printf "dst_agent_sock=%s\n" "$(shell_quote "$_d_agent")"
+      printf "dst_pid=%s\n" "$(shell_quote "$_d_pid")"
+      ;;
+    qemu-live-finish)
+      [ $# -ge 1 ] || usage "_migrate qemu-live-finish requires UUID"
+      _uuid=$1
+      _cdir=$("$MINCFARM" dir "$_uuid") || { echo "Error: container '$_uuid' not found." 1>&2; exit 1; }
+      _d_sdir=$(cat "$_cdir/vm.sockdir" 2>/dev/null ||:)
+      _d_qmp="$_d_sdir/qmp.sock"
+      _d_agent="$_d_sdir/agent.sock"
+      if [ -S "$_d_qmp" ]; then
+        "$MINCQMP" "$_d_qmp" call '{"execute":"nbd-server-stop"}' > /dev/null 2>&1 ||:
+        _dst_st=$("$MINCQMP" "$_d_qmp" status 2>/dev/null ||:)
+        if [ "$_dst_st" != "running" ]; then
+          "$MINCQMP" "$_d_qmp" cont > /dev/null
+          _dst_st=$("$MINCQMP" "$_d_qmp" status 2>/dev/null ||:)
+        fi
+        if [ "$_dst_st" != "running" ]; then
+          echo "Error: destination QEMU VM failed to enter running state (status=$_dst_st)." 1>&2
+          exit 1
+        fi
+      else
+        echo "Error: destination QMP socket not found at $_d_qmp." 1>&2
+        exit 1
+      fi
+      if [ -S "$_d_agent" ]; then
+        "$MINCQMP" "$_d_agent" agent hwclock 3 > /dev/null 2>&1 ||:
+      fi
+      rm -f "$_cdir/qemu-incoming.ready"
+      _d_pid=""
+      [ -s "$_cdir/pid" ] && _d_pid=$(cat "$_cdir/pid")
+      echo "Restored $_uuid (live, backend=qemu)${_d_pid:+ pid=$_d_pid}"
+      ;;
     abort)
       [ $# -ge 1 ] || return 0
+      if _acdir=$("$MINCFARM" dir "$1" 2>/dev/null); then
+        if [ -s "$_acdir/vm.sockdir" ]; then
+          _asdir=$(cat "$_acdir/vm.sockdir" 2>/dev/null ||:)
+          [ -S "$_asdir/qmp.sock" ] && "$MINCQMP" "$_asdir/qmp.sock" quit > /dev/null 2>&1 ||:
+        fi
+        if [ -s "$_acdir/pid" ]; then
+          kill -9 "$(cat "$_acdir/pid")" 2>/dev/null ||:
+        fi
+      fi
       "$MINCFARM" rm "$1" > /dev/null 2>&1 ||:
       ;;
     *)
@@ -2545,8 +2709,13 @@ $_cp	$_hp"
   } > "$_mig_rsh"
   chmod 755 "$_mig_rsh"
 
+  _fwd_pid=""
   cleanup_migrate() {
     _rc=$?
+    if [ -n "${_fwd_pid:-}" ]; then
+      kill "$_fwd_pid" 2>/dev/null ||:
+      wait "$_fwd_pid" 2>/dev/null ||:
+    fi
     if [ "$_use_mux" -eq 1 ] && [ -S "$_ssh_ctl" ]; then
       "$_ssh_bin" -S "$_ssh_ctl" -O exit "$_host" > /dev/null 2>&1 ||:
     fi
@@ -2643,7 +2812,17 @@ $_cp	$_hp"
       echo "Error: qemu-system binary is missing on destination '$_host'." 1>&2
       exit 1
     fi
-    if [ "$_eff_live" -eq 1 ]; then
+    _src_fs_mode=""
+    if [ -f "$_cdir/vm.meta" ]; then
+      _src_fs_mode=$( (
+        vm_fs_mode=""
+        # shellcheck disable=SC1090,SC1091
+        . "$_cdir/vm.meta"
+        printf "%s\n" "$vm_fs_mode"
+      ) )
+    fi
+    if [ "$_eff_live" -eq 1 ] && [ "$_src_fs_mode" != "blk" ]; then
+      echo "Warning: QEMU live migration requires MINC_QEMU_FS=blk (current=${_src_fs_mode:-virtiofs}); falling back to --cold." 1>&2
       _eff_live=0
     fi
   else
@@ -2790,6 +2969,151 @@ $_rev_layers"
   abort_remote() {
     remote_marten abort "$_dst_uuid" > /dev/null 2>&1 ||:
   }
+
+  # 5a. QEMU Live Pre-Copy Migration (blk mode: NBD drive-mirror + KVM live RAM)
+  if [ "$_mig_backend" = "qemu" ] && [ "$_eff_live" -eq 1 ]; then
+    _src_sdir=$(cat "$_cdir/vm.sockdir" 2>/dev/null ||:)
+    _src_qmp="$_src_sdir/qmp.sock"
+    if [ ! -S "$_src_qmp" ]; then
+      echo "Error: source QEMU QMP socket not found at $_src_qmp." 1>&2
+      abort_remote
+      exit 1
+    fi
+    _src_disk="$_cdir/storage.qcow2"
+    [ -s "$_cdir/blk.active" ] && _src_disk=$(cat "$_cdir/blk.active")
+    if [ ! -f "$_src_disk" ]; then
+      echo "Error: source blk disk not found at $_src_disk." 1>&2
+      abort_remote
+      exit 1
+    fi
+    if command -v jq > /dev/null 2>&1; then
+      _disk_vsize=$(qemu-img info --output=json "$_src_disk" 2>/dev/null | jq -r '.["virtual-size"] // empty')
+    else
+      _disk_vsize=$(qemu-img info "$_src_disk" 2>/dev/null | sed -n 's/.*(\([0-9][0-9]*\) bytes).*/\1/p' | head -n 1)
+    fi
+    [ -n "$_disk_vsize" ] || _disk_vsize="1073741824"
+
+    # Send container metadata (settings, vm.meta, run.sh, baseid, log) to dest
+    _meta_stage="$_mig_tmp/meta_stage"
+    mkdir -p "$_meta_stage"
+    for _f in settings baseid resolv.conf hosts vm.meta run.sh log; do
+      [ -f "$_cdir/$_f" ] && cp -p "$_cdir/$_f" "$_meta_stage/$_f"
+    done
+    if ! tar_create_gz - "$_meta_stage" | remote_marten recv-subdir "$_dst_uuid" container-meta; then
+      abort_remote
+      exit 1
+    fi
+
+    # Start destination QEMU in -incoming unix:auto + NBD export mode
+    set -- qemu-live-start "$_dst_uuid" "$_disk_vsize"
+    [ -n "$_ov_name" ] && set -- "$@" --name "$_ov_name"
+    [ -n "$_ov_rootdir" ] && set -- "$@" -r "$_ov_rootdir"
+    for _p in $_ov_ports; do
+      set -- "$@" -p "$_p"
+    done
+    _qls_out="$_mig_tmp/qls.env"
+    if ! remote_marten "$@" > "$_qls_out"; then
+      abort_remote
+      exit 1
+    fi
+    _qls_vals=$( (
+      dst_mig_sock=""; dst_nbd_sock=""; dst_pid=""
+      # shellcheck disable=SC1090,SC1091
+      . "$_qls_out"
+      printf "%s\t%s\t%s\n" "$dst_mig_sock" "$dst_nbd_sock" "$dst_pid"
+    ) )
+    _dst_mig_sock=$(printf "%s" "$_qls_vals" | cut -f1)
+    _dst_nbd_sock=$(printf "%s" "$_qls_vals" | cut -f2)
+
+    _use_mig_sock=""
+    _use_nbd_sock=""
+    if [ -n "${MINC_SSH_BIN:-}" ] && [ -S "$_dst_mig_sock" ] && [ -S "$_dst_nbd_sock" ]; then
+      # Local loopback / mock-SSH test harness: destination sockets are local
+      _use_mig_sock=$_dst_mig_sock
+      _use_nbd_sock=$_dst_nbd_sock
+    else
+      # Real SSH transport: forward both Unix sockets over a single SSH tunnel
+      _use_mig_sock="$_mig_tmp/fwd-mig.sock"
+      _use_nbd_sock="$_mig_tmp/fwd-nbd.sock"
+      rm -f "$_use_mig_sock" "$_use_nbd_sock"
+      set -- -N -o BatchMode=yes -o ExitOnForwardFailure=yes
+      [ -n "$_ssh_port" ] && set -- "$@" -p "$_ssh_port"
+      [ -n "$_ssh_id" ] && set -- "$@" -i "$_ssh_id"
+      if [ "$_use_mux" -eq 1 ]; then
+        set -- "$@" -o ControlMaster=auto -o "ControlPath=$_ssh_ctl" -o ControlPersist=30
+      fi
+      if [ -n "$_ssh_opts" ]; then
+        # shellcheck disable=SC2086
+        set -- "$@" $_ssh_opts
+      fi
+      "$_ssh_bin" "$@" \
+        -L "${_use_mig_sock}:${_dst_mig_sock}" \
+        -L "${_use_nbd_sock}:${_dst_nbd_sock}" \
+        "$_host" > /dev/null 2>&1 &
+      _fwd_pid=$!
+      _ftries=0
+      while [ "$_ftries" -lt 100 ] && kill -0 "$_fwd_pid" 2>/dev/null; do
+        if [ -S "$_use_mig_sock" ] && [ -S "$_use_nbd_sock" ]; then
+          break
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        _ftries=$((_ftries + 1))
+      done
+      if [ ! -S "$_use_mig_sock" ] || [ ! -S "$_use_nbd_sock" ]; then
+        echo "Error: failed to establish SSH Unix socket forwarding for QEMU live migration." 1>&2
+        abort_remote
+        exit 1
+      fi
+    fi
+
+    _t0=$(now_ms)
+    # 1) Live disk mirror (source VM stays running!)
+    if ! "$MINCQMP" "$_src_qmp" call "{\"execute\":\"drive-mirror\",\"arguments\":{\"device\":\"rw0\",\"target\":\"nbd+unix:///rw0?socket=${_use_nbd_sock}\",\"sync\":\"full\",\"format\":\"raw\"}}" > /dev/null || \
+       ! "$MINCQMP" "$_src_qmp" block-job-wait rw0 300; then
+      echo "Error: QEMU live drive-mirror failed; source container remains running." 1>&2
+      "$MINCQMP" "$_src_qmp" call '{"execute":"block-job-cancel","arguments":{"device":"rw0","force":true}}' > /dev/null 2>&1 ||:
+      abort_remote
+      exit 1
+    fi
+
+    # 2) Live Pre-Copy RAM migration (KVM dirty-page tracking, source runs until switchover)
+    if ! "$MINCQMP" "$_src_qmp" migrate-live "unix:${_use_mig_sock}" --downtime-ms 50 --bandwidth 0; then
+      echo "Error: QEMU live RAM migration failed; source container remains running." 1>&2
+      "$MINCQMP" "$_src_qmp" call '{"execute":"block-job-cancel","arguments":{"device":"rw0","force":true}}' > /dev/null 2>&1 ||:
+      abort_remote
+      exit 1
+    fi
+
+    _qemu_dt=0
+    _qm_rep=$("$MINCQMP" "$_src_qmp" call '{"execute":"query-migrate"}' 2>/dev/null ||:)
+    if [ -n "$_qm_rep" ] && command -v jq > /dev/null 2>&1; then
+      _qemu_dt=$(printf '%s\n' "$_qm_rep" | jq -r '.return.downtime // 0')
+    fi
+
+    # 3) Terminate source QEMU (now in postmigrate) and finalize destination
+    "$MINCQMP" "$_src_qmp" quit > /dev/null 2>&1 ||:
+    _wait_i=0
+    while [ "$_wait_i" -lt 100 ] && kill -0 "$_pid" 2>/dev/null; do
+      sleep 0.05 2>/dev/null || sleep 1
+      _wait_i=$((_wait_i + 1))
+    done
+    rm -f "$_cdir/pid"
+
+    if ! remote_marten qemu-live-finish "$_dst_uuid"; then
+      echo "Error: destination QEMU failed to finalize after live migration." 1>&2
+      exit 1
+    fi
+    _t1=$(now_ms)
+    _total_ms=$((_t1 - _t0))
+
+    if [ "$_remove_source" -eq 1 ] && [ -f "$_cdir/baseid" ]; then
+      "$MINCFARM" rm "$_orig_uuid" > /dev/null 2>&1 ||:
+    fi
+
+    printf "Migrated %s -> %s:%s (mode=live, backend=qemu, total=%dms, downtime=%sms)\n" \
+      "$_target" "$_host" "$_dst_uuid" "$_total_ms" "${_qemu_dt:-0}"
+    return 0
+  fi
 
   # 5. Pre-sync storage/ while container is still running
   if ! sync_storage_to_dest; then
