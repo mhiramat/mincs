@@ -222,13 +222,13 @@ To uninstall, pass `--uninstall` (with `--system`, `--skill`, or `PREFIX` matchi
 	Commit specified container to image
 
 * checkpoint *[OPTIONS] UUID [NAME]*  
-	Checkpoint a running background container via CRIU (supports `--leave-running`, `--pre-dump`, `--export FILE|-`, `--standalone`, `--list`, `--rm`)
+	Checkpoint a running background container via CRIU (root), UML (`--um`, rootless), or QEMU (`--qemu`, rootless QMP + `blk` CoW) (supports `--leave-running`, `--pre-dump`, `--export FILE|-`, `--standalone`, `--list`, `--rm`)
 
 * restore *[OPTIONS] [UUID [NAME]]*  
-	Restore a checkpointed container via CRIU (supports `--import FILE|-`, `--no-start`, `--name`, `--bind`, `--port`, `--net`)
+	Restore a checkpointed container (CRIU, UML, or QEMU; supports `--import FILE|-`, `--no-start`, `--name`, `--bind`, `--port`, `--net`)
 
 * migrate *[OPTIONS] UUID [USER@]HOST [NAME]*  
-	Migrate a running container over SSH (`--live` default with `--cold` fallback; see [Migration Guide](docs/migration.md))
+	Migrate a running container over SSH (`--live` default for CRIU and QEMU `MINC_QEMU_FS=blk`, `--cold` for UML / QEMU `virtiofs`; see [QEMU Rootless C/R & Live Migration Guide](docs/rootless-qemu-snapshot.md), [UML Rootless C/R Guide](docs/rootless-um-snapshot.md), and [CRIU Migration Guide](docs/migration.md))
 
 * rename *UUID* *NAME*  
 	Rename given UUID container to NAME
@@ -301,9 +301,28 @@ d4fceeeb758e5103c39daf44c73404bf476ef6fd6b7a9a11e2260fcc1797c806
 6b33fd031facf4d7dd97afeea8a93260c2f15c3e795eeccd8969198a3d52678d
 ```
 
-### Checkpoint, Restore & Migration (CRIU)
+### Checkpoint, Restore & Migration (Rootless QEMU / Rootless UML / CRIU)
 
-`marten` integrates with [CRIU](https://criu.org/) via `libexec/minc-porter` to suspend, snapshot, restore, and migrate running background (`-B`) containers between hosts (requires root privileges and kernel OverlayFS). For full host prerequisites, CRIU installation, and destination SSH / `sudoers` configuration, see the **[Container Migration & SSH Setup Guide](docs/migration.md)** ([日本語ガイド](docs/ja/migration.md)).
+`marten` supports stateful checkpoint, restore, snapshotting, and SSH migration via `libexec/minc-porter` across three backends:
+
+1. **Rootless QEMU (`--qemu`, no `sudo`, no CRIU, unmodified upstream kernel)** — supports `virtiofs` C/R (default) as well as `MINC_QEMU_FS=blk` (rootless SquashFS lowers + sparse `ext4`-in-`qcow2` upper) for unlinked open FDs, instant CoW snapshots / branching clones, and **Live Pre-Copy Migration (~10 ms downtime)**. See the **[Rootless QEMU C/R & Live Migration Guide](docs/rootless-qemu-snapshot.md)** ([日本語ガイド](docs/ja/rootless-qemu-snapshot.md)).
+
+```sh
+# Start a rootless QEMU container in blk mode (no sudo, no CRIU!)
+MINC_QEMU_FS=blk minc --qemu -r alpine -B --name web --mem-limit 256M --cpus 1 \
+  -p 18080:8080 sh -c 'while true; do printf "HTTP/1.0 200 OK\r\n\r\nhello\n" | nc -l -p 8080; done'
+
+# Instant live CoW snapshot + standalone export -> concurrent branch clone
+marten checkpoint --leave-running --export /tmp/web-v1.tar.gz --standalone web v1
+marten restore --import /tmp/web-v1.tar.gz --name web-clone -p 18082:8080
+
+# Rootless Live Pre-Copy Migration over a single SSH connection with port rebinding
+marten migrate --live -p 18081:8080 web user@hostB
+```
+
+2. **Rootless UML (`--um`, no `sudo`, no CRIU, no QEMU/KVM)** — lightweight (~3–4 MiB) hibernation checkpoints & cold SSH migration using a checkpoint-enabled `vmlinuz.um`. See the **[Rootless UML C/R Guide](docs/rootless-um-snapshot.md)** ([日本語ガイド](docs/ja/rootless-um-snapshot.md)).
+
+3. **Native CRIU (root + kernel OverlayFS)** — integrates with [CRIU](https://criu.org/) for host-native containers. For full host prerequisites, CRIU installation, and destination SSH / `sudoers` configuration, see the **[Container Migration & SSH Setup Guide](docs/migration.md)** ([日本語ガイド](docs/ja/migration.md)).
 
 ```sh
 # Start a background container
@@ -418,7 +437,7 @@ called "ermine-breeder". You can build your own ermine on your machine.
 	Use *CONF_FILE* as config
 
 * --arch *ARCH*  
-	Build ermine for ARCH (x86_64, arm, arm64)
+	Build ermine for ARCH (`x86_64`, `i386`, `arm`, `arm64`, `powerpc`, `riscv`, `loongarch`, `s390`, `um`)
 
 ### Example
 

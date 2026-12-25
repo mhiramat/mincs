@@ -4,7 +4,9 @@
 > - **アーキテクチャ概要**: `docs/ja/DESIGN.md`（本ドキュメント）
 > - **フロントエンド CLI（`minc`, `marten`, `polecat`, `ermine-breeder`）**: [frontends.md](./frontends.md)
 > - **バックエンドモジュール（`libexec/minc-*`, `libexec/ermine-ifup`）**: [backends.md](./backends.md)
-> - **マイグレーション・SSH 設定ガイド**: [migration.md](./migration.md)
+> - **マイグレーション・SSH 設定ガイド (CRIU)**: [migration.md](./migration.md)
+> - **ルートレス UML C/R ガイド (`--um`)**: [rootless-um-snapshot.md](./rootless-um-snapshot.md)
+> - **ルートレス QEMU C/R & Live Migration ガイド (`--qemu`)**: [rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md)
 > - **English Version**: [../DESIGN.md](../DESIGN.md)
 
 ## 1. 概要と基本哲学
@@ -47,11 +49,13 @@
 |  minc-dens     : ブリッジ, veth, flock IPリース, nftables/iptables    |
 |  minc-farm      : 多層イメージ・コンテナストレージ (/var/lib/mincs)   |
 |  minc-appraiser : コンテナ詳細・稼働状態検査 (--json)                 |
-|  minc-porter    : CRIU チェックポイント/リストア・コールド移行エンジン   |
+|  minc-porter    : CRIU / UML / QEMU チェックポイント・移行エンジン    |
 |  minc-smuggler : Docker Registry v2 / OCI マニフェスト・blob 取得     |
 |  minc-trapper  : strace + ELF 解析による動的依存ファイル収集          |
 |  minc-hunt     : ftrace / tracefs のコンテナ PID トレース設定         |
 |  minc-moult    : QEMU / User-Mode Linux マイクロVM ランチャ           |
+|  minc-qmp      : 純粋 POSIX QMP / ゲストエージェント制御クライアント  |
+|  minc-mconsole : 純粋 POSIX UML mconsole 制御・C/R クライアント       |
 +-----------------------------------------------------------------------+
 ```
 
@@ -74,7 +78,7 @@
    - ホスト名（UTS）を設定し、`mount --make-rprivate /` でマウント伝搬を隔離します。
    - `minc-coat` で OverlayFS（ルートレス時は Linux 5.11+ `userxattr`、または `fuse-overlayfs` で keep-id 時は `squash_to_uid/gid,nosuid`・仮想 root 時は `squash_to_root,nosuid`、`-D` 時は bind）をマウントします。
    - 合成 `/dev`（`mode=0755,nosuid` の `tmpfs`、基本デバイス、`/dev/shm`、`/dev/fd`、専用 `devpts`）、新しい `/proc`（`/proc/sys` 等の ro 化・`/proc/kcore` 等のマスク）、`/sys`、ユーザー指定の `--bind[:ro]`、専用 `/tmp` を構築します。
-   - `--qemu` / `--um` 指定時は `minc-moult` へ制御を渡し、VirtIO-FS（`virtiofsd`）、VirtIO 9p、または UML `hostfs` 経由で Ermine マイクロ VM を起動します。
+   - `--qemu` / `--um` 指定時は `minc-moult` へ制御を渡し、VirtIO-FS（`virtiofsd`）、VirtIO-blk（`MINC_QEMU_FS=blk`：SquashFS ロア＋スパース `ext4`-in-`qcow2` アッパー）、VirtIO 9p、または UML `hostfs` 経由で Ermine マイクロ VM を起動します。
 
 4. **`libexec/minc-leash`（ルート切替・権限削減・プロセス実行）**:
    - ルート切替前にホスト側 ftrace PID フィルタ（`minc-hunt`）を設定します。
@@ -98,7 +102,7 @@ MINCS は `$MINCS_DIR`（root 時は `/var/lib/mincs`、非 root 時は `~/.loca
   - `work/`: OverlayFS の workdir。
   - `root/`: OverlayFS のマージ済みマウントポイント。
   - `utsname`, `pid`, `cgroup`, `settings`, `log` 等: ランタイムメタデータ。
-  - `checkpoints/<NAME>/`: `minc-porter` が管理する CRIU ダンプイメージ、外部マウント対応表（`ext-mounts`）、`meta`、および任意のスナップショット（`storage/`, `log`）。
+  - `checkpoints/<NAME>/`: `minc-porter` が管理するチェックポイント群（`criu/`、`uml/vmstate.img`、または `qemu/vmstate.{bin,zst}` + `qemu/disk.qcow2`）、`meta`、任意の `ext-mounts`・`storage/`・`log` スナップショット。
 
 多層イメージからコンテナを起動すると、`minc-farm imagestack <ID>` が `baseid` を再帰的に辿り、OverlayFS 用のコロン区切り `lowerdir` スタック（`layerN:...:layer0`）を生成します。`marten commit` はコンテナの `storage/` ディレクトリを `baseid` 付きの新規イメージレイヤーとして取り込むだけで実現されています。
 
@@ -118,11 +122,11 @@ MINCS は `$MINCS_DIR`（root 時は `/var/lib/mincs`、非 root 時は `~/.loca
 
 ### 2.4. `ermine` と `ermine-breeder`（マイクロ VM ハイパーバイザコンテナ）
 
-より強い隔離や異カーネル検証が必要な場合（`minc --qemu` / `minc --um`）、`minc-moult` が **Ermine**（`ermine-breeder` が `ermine/defaults.conf` に基づいてアップストリーム Linux カーネルと BusyBox からビルドする最小 initramfs イメージ）を起動します。
+より強い隔離、異カーネル検証、または **ルートレス・CRIU レスのチェックポイント／リストアおよびライブマイグレーション** が必要な場合（`minc --qemu` / `minc --um`）、`minc-moult` が **Ermine**（`ermine-breeder` が `ermine/defaults.conf` に基づいてアップストリーム Linux カーネルと BusyBox からビルドする最小 initramfs イメージ）を起動します。
 
-- ホスト側で OverlayFS ルートと `$MINC_TMPDIR/run.sh` を準備します。
-- QEMU は VirtIO-FS（`virtiofsd` 優先）または VirtIO 9p で `$MINC_TMPDIR` をゲストへ共有します（UML は `hostfs`）。
-- 起動時、Ermine の `/init` が initramfs (`rootfs`) の中身を `tmpfs` へ移して BusyBox `switch_root(8)` で切り替えることでゲスト内でも `pivot_root(2)` を利用可能にし、`mincshell.sh` が `/mnt` をマウントして `minc -r /mnt/root -D` を実行します。
+- 通常のホスト共有モード（`virtiofs` / `9p` / UML `hostfs`）では、ホスト側で OverlayFS ルートと `$MINC_TMPDIR/run.sh` を準備し、QEMU は `virtiofsd --migration-mode=find-paths`（または VirtIO 9p）、UML は `hostfs` 経由で `$MINC_TMPDIR` をゲストへ共有します。
+- `MINC_QEMU_FS=blk` モードでは、`minc-moult` が読み取り専用イメージ層を非特権 SquashFS（`/dev/vdb..`）へキャッシュし、スパース `ext4`-in-`qcow2` アッパーディスク（`/dev/vda`）を作成して、Ermine の `mincshell.sh`（`mount_blk()`）がゲスト内 OverlayFS で合成します。これにより unlinked オープン FD 保持、瞬時 CoW スナップショット（`blockdev-snapshot-sync`）、およびルートレス Live Pre-Copy Migration（`marten migrate --live`）が実現されます。
+- 起動時、Ermine の `/init` が initramfs (`rootfs`) の中身を `tmpfs` へ移して BusyBox `switch_root(8)` で切り替えることでゲスト内でも `pivot_root(2)` を利用可能にし、`mincinit` が `virtio-serial`（`minc.agent`）上の `/usr/libexec/ermine-agent`（チェックポイント前 `sync`・リストア後 `hwclock -s`）を起動したうえで、`mincshell.sh` が `minc -r /mnt/root -D` を実行します。
 
 ---
 
@@ -141,4 +145,4 @@ MINCS は `$MINCS_DIR`（root 時は `/var/lib/mincs`、非 root 時は `~/.loca
    - **`iproute2` & `nftables`**: `minc-dens` は `nft`（`table ip mincs`）と `ip link type bridge`、`flock` IP リースを優先しつつ `iptables` / `brctl` フォールバックを維持。ルートレス時は `pasta` / `slirp4netns` を使用。
    - **ルートレスコンテナ**: 非 root 実行時はデフォルトで実行ユーザーの UID/GID を維持する keep-id モード（`unshare --map-current-user --keep-caps`＋`setpriv --ambient-caps=-all`）、`--user 0` 指定時は仮想 root（`--map-root-user --map-auto`）を使用。Linux 5.11+ `userxattr` OverlayFS（`fuse-overlayfs` フォールバック）、XDG ストレージ（`~/.local/share/mincs`）、ルートレス `polecat` を自動有効化。
    - **`setpriv(1)` による権限制御統一**: `util-linux`・BusyBox 双方で利用可能な `setpriv`（BusyBox 上の `--user` は `chpst` 併用）に一本化し、外部 `libcap`/`capsh` 依存を廃止。
-   - **マイクロ VM モダン化**: アップストリーム Linux（UML 含む）・BusyBox `setpriv`・`switch_root`・`virtiofs`（9p フォールバック）・ルートレス QEMU user-net に対応。
+   - **マイクロ VM モダン化とルートレス C/R**: アップストリーム Linux（UML 含む）・BusyBox `setpriv`・`switch_root`・`virtiofs`（`--migration-mode=find-paths`）・`MINC_QEMU_FS=blk`（ルートレス SquashFS + `ext4`-in-`qcow2`）・`ermine-agent`（`virtio-serial`）・`minc-qmp` / `minc-mconsole` によるルートレス C/R およびライブ Pre-Copy マイグレーションに対応。

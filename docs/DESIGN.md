@@ -4,7 +4,9 @@
 > - **Architecture Overview**: `docs/DESIGN.md` (this document)
 > - **Frontend CLIs (`minc`, `marten`, `polecat`, `ermine-breeder`)**: [frontends.md](./frontends.md)
 > - **Backend Modules (`libexec/minc-*`, `libexec/ermine-ifup`)**: [backends.md](./backends.md)
-> - **Migration & SSH Setup Guide**: [migration.md](./migration.md)
+> - **Migration & SSH Setup Guide (CRIU)**: [migration.md](./migration.md)
+> - **Rootless UML C/R Guide (`--um`)**: [rootless-um-snapshot.md](./rootless-um-snapshot.md)
+> - **Rootless QEMU C/R & Live Migration Guide (`--qemu`)**: [rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md)
 > - **日本語版**: [ja/DESIGN.md](./ja/DESIGN.md)
 
 ## 1. Overview & Core Philosophy
@@ -47,11 +49,13 @@ Unlike monolithic container engines written in Go or C++ that depend on long-run
 |  minc-dens     : Bridge networking, veth, flocked IP leases, nft/NAT  |
 |  minc-farm      : Layered image & container storage (/var/lib/mincs)  |
 |  minc-appraiser : Container metadata & live state inspector (--json)  |
-|  minc-porter    : CRIU checkpoint/restart & cold migration backend    |
+|  minc-porter    : CRIU / UML / QEMU checkpoint, restore & migration   |
 |  minc-smuggler : Docker Registry v2 / OCI manifest & blob downloader  |
 |  minc-trapper  : Dynamic file & shared library tracer via strace      |
 |  minc-hunt     : ftrace / tracefs per-container PID event tracker     |
 |  minc-moult    : QEMU / User-Mode Linux micro-VM container launcher   |
+|  minc-qmp      : Pure-POSIX QEMU Machine Protocol & guest agent CLI   |
+|  minc-mconsole : Pure-POSIX UML mconsole control & checkpoint client  |
 +-----------------------------------------------------------------------+
 ```
 
@@ -74,7 +78,7 @@ Running a container with `minc` progresses through four distinct stages across n
    - Sets the container UTS hostname and makes the mount namespace private (`mount --make-rprivate /`).
    - Invokes `minc-coat` to mount an OverlayFS (using `userxattr` or `fuse-overlayfs` in rootless mode, or direct bind mount) over `$MINC_BASEDIR` using `$MINC_TMPDIR/storage` (upperdir) and `$MINC_TMPDIR/work` (workdir).
    - Populates `/dev` (synthetic `tmpfs` with fundamental devices, `/dev/shm`, `/dev/fd` symlinks, and a private `devpts` instance, or `devtmpfs`), mounts a fresh `/proc` with read-only kernel control paths and masked diagnostic files, binds `/sys` and user-specified `--bind` (supporting `:ro`) paths, mounts a container-private `/tmp`, and optionally remounts rootfs read-only (`--readonly`).
-   - If `--qemu` or `--um` is active, hands off execution to `minc-moult` to boot an Ermine micro-VM sharing the container rootfs over VirtIO-FS (`virtiofsd`), VirtIO 9p, or UML `hostfs`.
+   - If `--qemu` or `--um` is active, hands off execution to `minc-moult` to boot an Ermine micro-VM sharing the container rootfs over VirtIO-FS (`virtiofsd`), VirtIO-blk (`MINC_QEMU_FS=blk`: cached SquashFS lowers + sparse `ext4`-in-`qcow2` upper), VirtIO 9p, or UML `hostfs`.
 
 4. **`libexec/minc-leash` (Privilege Reduction & Process Execution)**:
    - Configures host-side ftrace PID filters (`minc-hunt`) before switching root.
@@ -98,7 +102,7 @@ MINCS implements a lightweight, filesystem-transparent layered image store under
   - `work/`: OverlayFS work directory.
   - `root/`: OverlayFS merged mount point.
   - `utsname`, `pid`, `settings`, `log`: Runtime metadata and console log.
-  - `checkpoints/<NAME>/`: CRIU checkpoint images, external mount mappings (`ext-mounts`), metadata (`meta`), and optional `storage/` / `log` snapshots managed by `minc-porter`.
+  - `checkpoints/<NAME>/`: Checkpoint images managed by `minc-porter` (`criu/`, `uml/vmstate.img`, or `qemu/vmstate.{bin,zst}` + `qemu/disk.qcow2`), `meta`, optional `ext-mounts`, and point-in-time `storage/` / `log` snapshots.
 
 When launching a container from a multi-layer image, `minc-farm imagestack <ID>` recursively traverses `baseid` links to construct a colon-separated `lowerdir` stack (`layerN:layerN-1:...:layer0`) for Linux OverlayFS. Committing a container (`marten commit`) simply imports the container's `storage/` directory as a new image layer referencing the container's `baseid`.
 
@@ -118,11 +122,11 @@ When launching a container from a multi-layer image, `minc-farm imagestack <ID>`
 
 ### 2.4. `ermine` and `ermine-breeder` (Micro-VM Hypervisor Containers)
 
-When stronger isolation or cross-kernel testing is required (`minc --qemu` or `minc --um`), `minc-moult` boots **Ermine**: a minimal Linux kernel + BusyBox + `libcap` initramfs image built by `ermine-breeder`.
+When stronger isolation, cross-kernel testing, or **rootless CRIU-less checkpoint/restore and live migration** is required (`minc --qemu` or `minc --um`), `minc-moult` boots **Ermine**: a minimal upstream Linux kernel + BusyBox (`setpriv`, `switch_root`) initramfs image built by `ermine-breeder`.
 
-- The host prepares the OverlayFS root directory and generates `$MINC_TMPDIR/run.sh`.
-- QEMU exports `$MINC_TMPDIR` to the guest via VirtIO 9p (`-virtfs`).
-- Inside the guest VM, `mincshell.sh` mounts the 9p share at `/mnt` and runs `minc -r /mnt/root -D` inside the guest kernel, providing hardware-virtualized kernel isolation with near-instant boot time.
+- In default host-shared modes (`virtiofs` / `9p` / UML `hostfs`), the host prepares the OverlayFS root directory and `$MINC_TMPDIR/run.sh`, and shares `$MINC_TMPDIR` into the guest VM (`virtiofsd --migration-mode=find-paths` for QEMU `virtiofs`, VirtIO 9p fallback, or `hostfs` for UML).
+- In `MINC_QEMU_FS=blk` mode, `minc-moult` packs read-only image layers into cached rootless SquashFS disks (`/dev/vdb..`) and prepares a sparse `ext4`-in-`qcow2` upper disk (`/dev/vda`), which Ermine's `mincshell.sh` (`mount_blk()`) composes via in-guest OverlayFS — enabling unlinked open FDs, instant `blockdev-snapshot-sync` CoW snapshots, and rootless Live Pre-Copy Migration (`marten migrate --live`).
+- Inside the guest VM, `/init` transfers initramfs into `tmpfs` via `switch_root(8)` so `pivot_root(2)` works cleanly, `mincinit` launches `/usr/libexec/ermine-agent` over `virtio-serial` (`minc.agent`) for pre-checkpoint `sync` and post-restore `hwclock -s`, and `mincshell.sh` runs `minc -r /mnt/root -D`.
 
 ---
 
@@ -146,4 +150,4 @@ To keep MINCS maintainable, portable, and reliable across modern and embedded Li
    - **Networking via `iproute2` & `nftables`**: `minc-dens` prefers `nft` (`table ip mincs`) and `ip link ... type bridge` with `flock`-protected IP leases, retaining `iptables` and `brctl` fallbacks. Rootless mode uses `pasta` or `slirp4netns`.
    - **Rootless Containers**: Non-root invocations automatically preserve the host UID/GID by default (`unshare --map-current-user --keep-caps` + `setpriv --ambient-caps=-all`, with `--user 0` switching to virtual-root `--map-root-user --map-auto`), use Linux 5.11+ `userxattr` OverlayFS (with `fuse-overlayfs` fallback), XDG storage (`~/.local/share/mincs`), and `squashfuse`/`unsquashfs` for `polecat`.
    - **Unified `setpriv(1)` Privilege Control**: `minc-leash` uses `setpriv` (available in both `util-linux` and BusyBox) for capability dropping, UID/GID switching, and `--no-new-privs`, eliminating the external `libcap`/`capsh` dependency.
-   - **Micro-VM Modernization**: `minc-moult` and `ermine-breeder` build from upstream Linux (including UML), use BusyBox `setpriv`, support `virtiofs` (with 9p fallback), and support rootless QEMU user-mode networking.
+   - **Micro-VM Modernization & Rootless C/R**: `minc-moult` and `ermine-breeder` build from upstream Linux (including UML), use BusyBox `setpriv`, support `virtiofs` (`--migration-mode=find-paths`), `MINC_QEMU_FS=blk` (rootless SquashFS + `ext4`-in-`qcow2`), `ermine-agent` (`virtio-serial`), and rootless checkpoint/restore & live Pre-Copy migration via `minc-qmp` / `minc-mconsole`.

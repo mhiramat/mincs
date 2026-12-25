@@ -71,7 +71,8 @@ cross-architecture containers, and micro-VM containers.
   - Resources & tracing: `-c/--cpu MASK`, `--mem-limit`, `--mem-swap`,
     `--mem-kmem`, `--cpu-shares`, `--cpu-quota`, `--pid-max`, `--ftrace SCRIPT`
   - Cross-arch & micro-VM: `--cross/--arch ARCH` (resolves `qemu-*` from
-    `/proc/sys/fs/binfmt_misc/`), `--qemu`, `--um`
+    `/proc/sys/fs/binfmt_misc/`), `--qemu` (with `MINC_QEMU_FS=auto|virtiofs|blk|9p`),
+    `--um`, `--cpus N` (guest vCPUs for `--qemu`/`--um`)
 
 ### Execution Flow
 1. Parse options into exported `MINC_*` variables.
@@ -109,9 +110,9 @@ and running container lifecycles.
 | `stop UUID` | `kill -TERM` → `do_kill KILL` | Gracefully stop a container (waits up to 5s before falling back to SIGKILL) |
 | `kill UUID [SIG]` | `cgroup.kill` or `kill` | Terminate a container (prefers Cgroup v2 `cgroup.kill` on SIGKILL for whole-tree kill) |
 | `logs [-f] [--debug] UUID` | `cat` / `tail -f` | View or follow `$DIR/log` (or `$DIR/debug`) of a background container |
-| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | Checkpoint a running `-B` container via CRIU (supports `--leave-running`, `--pre-dump`, `--export`, `--standalone`, `--list`, `--rm`) |
-| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | Restore a checkpointed container via CRIU (supports `--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net`) |
-| `migrate [OPTS] UUID [USER@]HOST [NAME]` | `minc-porter migrate` | Migrate a running container over multiplexed SSH (`--live` default with `--cold` fallback; see [migration.md](./migration.md)) |
+| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | Checkpoint a running `-B` container via CRIU (root), UML (`--um`, rootless), or QEMU (`--qemu`, rootless QMP + `blk` CoW) (`--leave-running`, `--pre-dump`, `--export`, `--standalone`, `--list`, `--rm`) |
+| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | Restore a checkpointed container (CRIU, UML, or QEMU; supports `--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net`) |
+| `migrate [OPTS] UUID [USER@]HOST [NAME]` | `minc-porter migrate` | Migrate a running container over multiplexed SSH (`--live` default for CRIU and QEMU `blk` via NBD + KVM Pre-Copy; `--cold` for UML / QEMU `virtiofs`; see [migration.md](./migration.md), [rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md), [rootless-um-snapshot.md](./rootless-um-snapshot.md)) |
 
 ### Implementation Highlights
 - **Unprivileged layer extraction (`extract_layer_tar`)**: When invoked as
@@ -216,11 +217,20 @@ and `minc --um`.
   `SWITCH_ROOT`, `CHROOT`, `UNSHARE`, `NSENTER`, `SETPRIV` + capabilities,
   `CHPST`, `MOUNT`/`UMOUNT` flags, `MOUNTPOINT`, `FLOCK`, `TASKSET`, `SETSID`,
   `CTTYHACK`, `RESIZE`, `POWEROFF`), eliminating any external `libcap` build.
-- **`switch_root` initramfs bootstrap**: `setup_rootfs()` generates an `/init`
-  script that copies the initial `rootfs` into a regular `tmpfs` and invokes
-  `/sbin/switch_root /newroot /sbin/init`, allowing `pivot_root(2)` to work
-  cleanly inside the guest VM. `mincshell.sh` then mounts the host share
-  (`hostfs` → `virtiofs` → `9p`) at `/mnt` and executes `/mnt/run.sh`.
+- **`switch_root` initramfs bootstrap, `blk` mode & `ermine-agent`**:
+  `setup_rootfs()` generates an `/init` script that copies the initial `rootfs`
+  into a regular `tmpfs` and invokes `/sbin/switch_root /newroot /sbin/init`,
+  allowing `pivot_root(2)` to work cleanly inside the guest VM. `mincinit`
+  launches `/usr/libexec/ermine-agent` on `/dev/virtio-ports/minc.agent`
+  (handling `ping`, pre-checkpoint `sync`, post-restore `hwclock -s`, and
+  `poweroff`), and `mincshell.sh` mounts the configured root transport
+  (`hostfs`, `virtiofs`, `9p`, or `blk` via `mount_blk()` composing SquashFS
+  lower disks + `ext4` upper disk with in-guest OverlayFS) before running
+  `/mnt/run.sh`. For QEMU kernels, `ermine-breeder` enables `EXT4_FS`,
+  `SQUASHFS` (`ZSTD`/`XZ`/`LZ4`), `VIRTIO_BLK`, `VIRTIO_CONSOLE`, `VIRTIO_FS`,
+  and `RTC_HCTOSYS`; for UML (`--arch um`), it enables `CONFIG_SMP`
+  (`CONFIG_NR_CPUS=min(nproc, 8)`), `CONFIG_HIBERNATION`, and
+  `CONFIG_UML_CHECKPOINT` when supported by the kernel tree.
 
 ---
 

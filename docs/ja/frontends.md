@@ -39,7 +39,7 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
   - 環境・実行: `-e/--env KEY[=VAL]`, `-w/--workdir DIR`, `--name UTSNAME`, `--user UID[:GID]`, `--nocaps CAPS`, `--no-new-privs`, `--pivot`, `-B/--background`
   - ネットワーク: `-n/--net [raw[,IF]|dens|pasta|slirp4netns]`, `-p/--port HOST:CONT[:proto]`, `--dns IP`
   - リソース・トレース: `-c/--cpu MASK`, `--mem-limit`, `--mem-swap`, `--mem-kmem`, `--cpu-shares`, `--cpu-quota`, `--pid-max`, `--ftrace SCRIPT`
-  - クロスアーキテクチャ・マイクロ VM: `--cross/--arch ARCH`（`/proc/sys/fs/binfmt_misc/` から `qemu-*` を解決）、`--qemu`, `--um`
+  - クロスアーキテクチャ・マイクロ VM: `--cross/--arch ARCH`（`/proc/sys/fs/binfmt_misc/` から `qemu-*` を解決）、`--qemu`（`MINC_QEMU_FS=auto|virtiofs|blk|9p`）、`--um`、`--cpus N`（`--qemu`/`--um` のゲスト vCPU 数）
 
 ### 実行フロー
 1. CLI オプションを解析し、`MINC_*` 環境変数へエクスポートします。
@@ -72,9 +72,9 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 | `stop UUID` | `kill -TERM` → `do_kill KILL` | コンテナを安全に停止（最大 5 秒待機後に SIGKILL） |
 | `kill UUID [SIG]` | `cgroup.kill` または `kill` | シグナル送信（SIGKILL 時は Cgroup v2 `cgroup.kill` を優先して全プロセスを一括終了） |
 | `logs [-f] [--debug] UUID` | `cat` / `tail -f` | バックグラウンドコンテナの `$DIR/log`（または `debug`）を表示・追跡 |
-| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | 稼働中の `-B` コンテナを CRIU でチェックポイント（`--leave-running`, `--pre-dump`, `--export`, `--standalone`, `--list`, `--rm` 対応） |
-| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | チェックポイント済みコンテナを CRIU で復元（`--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net` 対応） |
-| `migrate [OPTS] UUID [USER@]HOST [NAME]` | `minc-porter migrate` | 多重化 SSH 経由で稼働中コンテナを別ホストへ移行（既定 `--live`・自動 `--cold` フォールバック対応。詳細は [migration.md](./migration.md)） |
+| `checkpoint [OPTS] UUID [NAME]` | `minc-porter checkpoint` | 稼働中の `-B` コンテナを CRIU（root）、UML（`--um`・ルートレス）、または QEMU（`--qemu`・ルートレス QMP + `blk` CoW）でチェックポイント（`--leave-running`, `--pre-dump`, `--export`, `--standalone`, `--list`, `--rm` 対応） |
+| `restore [OPTS] [UUID [NAME]]` | `minc-porter restore` | チェックポイント済みコンテナを復元（CRIU / UML / QEMU 対応。`--import`, `--no-start`, `--name`, `--bind`, `--port`, `--net` 対応） |
+| `migrate [OPTS] UUID [USER@]HOST [NAME]` | `minc-porter migrate` | 多重化 SSH 経由で稼働中コンテナを移行（CRIU および QEMU `blk` は既定 `--live`、UML・QEMU `virtiofs` は `--cold`。詳細は [migration.md](./migration.md)・[rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md)・[rootless-um-snapshot.md](./rootless-um-snapshot.md)） |
 
 ### 実装のポイント
 - **非特権レイヤー展開 (`extract_layer_tar`)**: 非 root 実行時は `unshare --user --map-root-user --map-auto tar -x` 内で tar を展開して所有権を subuid 領域へマップします。非特権 User Namespace が制限されている環境では `tar --no-same-owner` へフォールバックします。
@@ -118,7 +118,7 @@ MINCS には常駐デーモンも RPC ソケットもありません。フロン
 - **デフォルト設定の外出し (`ermine/defaults.conf`)**: ユーザー設定（`ermine.config` または `--config FILE`）より先に読み込まれます。`LINUX_URL`, `BUSYBOX_URL`, `IPROUTE2_URL` を空文字のままにすると、`kernel.org/releases.json`（`jq`＋HTML フォールバック）、`busybox.net/downloads/`、`kernel.org/pub/linux/utils/net/iproute2/` から最新安定版 tarball を自動解決します。
 - **クロスコンパイル自動検出と事前検証**: `resolve_cross_compile()` はホストとターゲットが一致すればネイティブビルドを選び、`arm` では `arm-linux-gnueabihf-` 優先（`gnueabi` フォールバック）、`loongarch` ではディストロ標準 `loongarch64-linux-gnu-` 優先（外部 tarball フォールバック）、異アーキテクチャホストからの `x86_64` クロスビルドにも対応します。`check_toolchain()` でダウンロード前にコンパイラの存在を検証します。
 - **BusyBox 必須アプレットの明示有効化**: `build_busybox()` で静的リンク BusyBox をビルドし、`minc` に必要なアプレット群（`PIVOT_ROOT`, `SWITCH_ROOT`, `CHROOT`, `UNSHARE`, `NSENTER`, `SETPRIV`＋Capability、`CHPST`, `MOUNT`/`UMOUNT` フラグ、`MOUNTPOINT`, `FLOCK`, `TASKSET`, `SETSID`, `CTTYHACK`, `RESIZE`, `POWEROFF`）を明示的に `kconfigs_y` します。
-- **`switch_root` による initramfs ブートストラップ**: `setup_rootfs()` が生成する `/init` が initramfs (`rootfs`) の中身を `tmpfs` へコピーして `/sbin/switch_root /newroot /sbin/init` を実行することで、ゲスト VM 内でも `pivot_root(2)` が正常動作します。その後 `mincshell.sh` がホスト共有（`hostfs` → `virtiofs` → `9p`）を `/mnt` にマウントして `/mnt/run.sh` を実行します。
+- **`switch_root` ブートストラップ、`blk` モード、および `ermine-agent`**: `setup_rootfs()` が生成する `/init` が initramfs (`rootfs`) の中身を `tmpfs` へコピーして `/sbin/switch_root /newroot /sbin/init` を実行することでゲスト VM 内でも `pivot_root(2)` が正常動作します。起動後、`mincinit` が `/dev/virtio-ports/minc.agent` 上で `/usr/libexec/ermine-agent`（`ping`・チェックポイント前 `sync`・復元後 `hwclock -s`・`poweroff`）を起動し、`mincshell.sh` が共有方式（`hostfs` / `virtiofs` / `9p` / `blk` の `mount_blk()` による SquashFS ロア＋`ext4` アッパーのゲスト内 OverlayFS 合成）をマウントして `/mnt/run.sh` を実行します。QEMU カーネルでは `EXT4_FS`・`SQUASHFS`（`ZSTD`/`XZ`/`LZ4`）・`VIRTIO_BLK`・`VIRTIO_CONSOLE`・`VIRTIO_FS`・`RTC_HCTOSYS` を有効化し、UML（`--arch um`）ではカーネルツリーが対応していれば `CONFIG_SMP`（`CONFIG_NR_CPUS=min(nproc, 8)`）・`CONFIG_HIBERNATION`・`CONFIG_UML_CHECKPOINT` を有効化します。
 
 ---
 

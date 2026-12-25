@@ -19,11 +19,13 @@ for how Linux containers work under the hood.
 | `libexec/minc-dens` | Sourced by `minc-exec`, `ermine-ifup`, `install.sh` | Host bridge (`mincbr0`), veth pairs, `flock`-locked IP leases, `nftables`/`iptables` NAT & DNAT |
 | `libexec/minc-farm` | Executed by `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter`, `minc-appraiser` | Layered image & container directory store, `lowerdir` fabrication, live status, `lc -v/--wide`, recursive `rmi -f` |
 | `libexec/minc-appraiser` | Executed by `marten inspect` | Container metadata & live `/proc` state inspector (human-readable or pure POSIX `--json`) |
-| `libexec/minc-porter` | Executed by `marten` and `minc-exec` | CRIU checkpoint/restore, `--pre-dump`, external mount mapping, and cold/live SSH migration (`migrate` / `_migrate`) |
+| `libexec/minc-porter` | Executed by `marten` and `minc-exec` | Checkpoint/restore & SSH migration across CRIU (root), UML (`--um`), and QEMU (`--qemu`, including `blk` CoW snapshots & live Pre-Copy migration) |
 | `libexec/minc-smuggler` | Executed by `marten pull` | Docker Registry HTTP API v2 / OCI Image Index manifest and layer blob downloader |
 | `libexec/minc-trapper` | Executed by `polecat` | Dynamic file & ELF shared library tracer (`strace`, `objdump`, `readelf`, `ldconfig`) |
 | `libexec/minc-hunt` | Executed by `minc-leash` | Host `tracefs`/`debugfs` ftrace PID filter configuration |
-| `libexec/minc-moult` | Sourced by `minc-core` and `ermine-breeder` | QEMU/KVM and User-Mode Linux micro-VM launcher (`virtiofs`/`9p`/`hostfs`, rootless user-net) |
+| `libexec/minc-moult` | Sourced by `minc-core` and `ermine-breeder` | QEMU/KVM and User-Mode Linux micro-VM launcher (`virtiofs`/`blk`/`9p`/`hostfs`, QMP, `ermine-agent`, SLIRP user-net) |
+| `libexec/minc-qmp` | Executed by `minc-moult` and `minc-porter` | Pure-POSIX non-blocking QMP (`socat` 2-FIFO / `python3`) and `ermine-agent` control client |
+| `libexec/minc-mconsole` | Executed by `minc-moult` and `minc-porter` | Pure-POSIX UML `mconsole` control & hibernation checkpoint client |
 | `libexec/ermine-ifup` | Invoked by QEMU TAP `-netdev` script hook | Attaches a QEMU TAP interface to `mincbr0` in privileged VM mode |
 
 ---
@@ -362,47 +364,70 @@ Boots Ermine micro-VMs (`vmlinuz.<arch>` + `initramfs.<arch>`) using
   -nodefaults`), and passes `-no-reboot`.
 - **Resource sizing (`resolve_vm_mem`)**: Translates `MINC_MEM_LIMIT` (suffix
   or raw bytes, minimum `128M`, default `2G`) into QEMU `-m` / UML `mem=`.
-- **Host directory sharing (`virtiofs` → `9p` → `hostfs`)**:
-  - Locates `virtiofsd` (`PATH`, `/usr/libexec/virtiofsd`,
-    `/usr/lib/qemu/virtiofsd`). When found (and `MINC_QEMU_FS != 9p`), launches
-    `virtiofsd --sandbox=none` on `$virtdir/virtiofs.sock`, configures QEMU
-    with `memory-backend-memfd,share=on` + `-machine memory-backend=mem` +
-    `vhost-user-fs-pci` (`tag=minc`), and cleans up `virtiofsd` on VM exit.
+- **Host directory & block storage (`virtiofs` / `blk` / `9p` / `hostfs`)**:
+  - **Runtime control plane & metadata (`vm.sockdir`, `vm.meta`)**: Creates a
+    short runtime socket directory (`${XDG_RUNTIME_DIR:-/tmp}/mincs-vm-XXXXXX`,
+    mode `0700`, recorded in `$CDIR/vm.sockdir`) to stay well under `SUN_LEN`
+    (108 bytes). Launches QEMU with `-qmp unix:$sockdir/qmp.sock,server=on,wait=off`,
+    `-rtc base=utc,clock=host`, `virtio-serial-pci` + `virtserialport,name=minc.agent`
+    (for `ermine-agent`), and `-chardev file,id=ser0,path=$CDIR/log,append=on` in
+    `-B` mode. Records `vm.meta` with the resolved QMP machine alias (e.g.
+    `pc-q35-10.2`), CPU model (`MINC_QEMU_CPU`), memory, vCPUs, storage mode,
+    and `vmlinuz`/`initramfs` SHA-256 hashes.
+  - **`virtiofs` mode (default when `virtiofsd` is present)**: Probes
+    `virtiofsd --help` for `--migration-mode` and launches
+    `virtiofsd --sandbox=none [--migration-mode=find-paths]` on `$sockdir/vfs.sock`
+    with `memory-backend-memfd,share=on` + `vhost-user-fs-pci` (`tag=minc`).
+  - **`blk` mode (`MINC_QEMU_FS=blk`)**: `prepare_qemu_blk_lowers()` packs each
+    read-only image layer rootlessly via `mksquashfs` into cached `<layer>/layer.sfs`
+    disks attached read-only (`/dev/vdb..`), while `prepare_qemu_blk_rw()` creates
+    a sparse `ext4` image (`mke2fs -t ext4 -d`, default `MINC_QEMU_DISK_SIZE=1G`)
+    converted to `qcow2` (`$CDIR/storage.qcow2`, attached as
+    `id=rw0,node-name=rw0-node`). Guest `mincshell.sh` (`mount_blk()`) mounts
+    them via in-guest OverlayFS, supporting unlinked open FDs, live CoW
+    snapshots, and live migration.
+  - **QEMU restore & live incoming (`MINC_QEMU_RESTORE`, `MINC_QEMU_INCOMING`)**:
+    Boots QEMU with the pinned `vm_machine` and `-incoming defer` (for cold
+    restore, issuing `migrate-incoming`, `cont`, and `ermine-agent hwclock`, then
+    writing `$CDIR/qemu-restore.ok`) or `-incoming unix:$sockdir/mig.sock` (for
+    live migration destination, signaling `$CDIR/qemu-incoming.ready`).
   - Falls back to VirtIO 9p (`-virtfs ...,mount_tag=minc`) when `virtiofsd` is
-    absent, or `hostfs=$2` for User-Mode Linux.
-  - Passes the active transport explicitly via kernel parameter
-    `minc.fs=virtiofs|9p|hostfs` so Ermine's `/mincshell.sh` mounts it directly
-    without probing an absent `virtiofs` device (avoiding `virtio-fs: tag
-    <minc> not found` errors), uses `cache=mmap,msize=512000` for 9p, writes
-    the workload's exit status to `/mnt/exitcode` for host propagation, and
-    shuts down immediately with `poweroff -f`.
+    absent, or `hostfs=$2` for User-Mode Linux, passing
+    `minc.fs=virtiofs|blk|9p|hostfs` explicitly on the guest kernel cmdline and
+    propagating host `TERM`/`COLORTERM` into the guest.
 - **VM networking**:
   - **Privileged (`MINC_IP` set)**:
     - QEMU uses `-netdev type=tap,script=$LIBEXEC/ermine-ifup` + `virtio-net-pci`. `libexec/ermine-ifup` brings the TAP interface up in promiscuous mode, ensures `mincbr0` exists, and attaches the TAP interface to the bridge.
     - UML uses modern Linux vector I/O networking (`CONFIG_UML_NET_VECTOR`) via `vec0:transport=tap,ifname=$MINC_NETNSIF,ifup=$LIBEXEC/ermine-ifup,gro=1` and kernel `ip=...::vec0::8.8.8.8:`.
   - **Rootless (`MINC_ROOTLESS=1`)**:
-    - QEMU uses user-mode networking (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()` translating `MINC_PORT_MAP` entries into `hostfwd=tcp|udp::HOST-:CONT`.
+    - QEMU runs directly in the host netns (bypassing outer `unshare -n`/`pasta` in `minc-exec` to avoid double NAT), using user-mode SLIRP networking (`-netdev user,id=net0[,hostfwd=...]`) with `build_qemu_usernet_opts()` and static guest `ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3:`.
     - UML (`-n` / `-n pasta` / `-n slirp4netns`) attaches `pasta` (`-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2`) or `slirp4netns` to the container's unprivileged netns, bridges that peer interface (`umlbr0`) to a `veth` pair (`umlv0`↔`umlv1`), and binds UML's high-throughput `vec0:transport=raw,ifname=umlv1,gro=1` with static `ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:` (zero DHCP wait, no `/dev/net/tun` required). `-n raw` keeps an isolated loopback-only network.
 - **User-Mode Linux (`--um`) console & runtime isolation**:
-  - Splits `tty0` (`con0=null` in quiet mode, `con0=null,fd:2` in debug/`testrun`) for kernel console messages from `tty1` (`con1=fd:0,fd:1` on interactive TTYs, `con1=null,fd:1` on non-interactive stdin to prevent UML `chan_kern.c` from hanging up `fd:1` on pipe/heredoc EOF) for clean container stdout, disables xterm/extra consoles (`con=null ssl=null`), passes `noreboot`, keeps `uml_dir` out of `$HOME/.uml` (within `UNIX_PATH_MAX`), and avoids non-tmpfs `TMPDIR` warnings.
-  - Passes optional `MINC_UM_NCPUS` / `MINC_UM_SECCOMP` overrides (default remains single-CPU `ptrace` for full isolation and stability; `CONFIG_SMP` stays disabled by default in `ermine-breeder`).
+  - Splits `tty0` (`con0=null` in quiet mode, `con0=null,fd:2` in debug/`testrun`) for kernel console messages from `tty1` (`con1=fd:0,fd:1` on interactive TTYs with `nosetsid` so host `SIGWINCH` reaches the guest, `con1=null,fd:1` on non-interactive stdin to prevent UML `chan_kern.c` from hanging up `fd:1` on pipe/heredoc EOF) for clean container stdout, disables xterm/extra consoles (`con=null ssl=null`), passes `noreboot`, keeps `uml_dir` inside `vm.sockdir` (within `UNIX_PATH_MAX`), and supports `MINC_UML_RESTORE` hibernation resume.
+  - Passes `--cpus` / `MINC_UM_NCPUS` and `MINC_UM_SECCOMP` overrides (default remains single-CPU `ptrace` for full isolation; `--cpus N >= 2` enables `seccomp=auto` when built with `CONFIG_SMP`).
   - Works seamlessly with rootless `fuse-overlayfs` on `/` because `minc-coat` pre-creates non-opaque `dev`, `proc`, `sys`, `tmp` directories in `upperdir` so UML `hostfs_iget()` does not alias lowerdir mountpoints sharing `ino=1`.
 
 ---
 
-## 12. `libexec/minc-porter` — CRIU Checkpoint, Restore & Live Migration
+## 12. `libexec/minc-porter` — Multi-Backend Checkpoint, Restore & Migration (CRIU, UML, QEMU)
 
 ### Role & Features
-Manages CRIU process-tree checkpointing (`dump`), iterative memory pre-dumping (`--pre-dump`), named filesystem/log snapshots (`--leave-running`), restoration (`_restore-exec`), portable archive export/import (`--export` / `--import`), and SSH-based cold/live migration (`migrate` / `_migrate`; see [migration.md](./migration.md)).
+Manages container checkpointing, named snapshots (`--leave-running`), restoration, portable archive export/import (`--export` / `--import` / `--standalone`), and multiplexed SSH cold/live migration (`migrate` / `_migrate`) across three backends:
+- **Native CRIU (`backend=criu`, root)**: See [migration.md](./migration.md).
+- **Rootless UML (`backend=uml`, `--um`)**: Host-file hibernation via `minc-mconsole` (see [rootless-um-snapshot.md](./rootless-um-snapshot.md)).
+- **Rootless QEMU (`backend=qemu`, `--qemu`)**: QMP `mapped-ram`/`zstd` C/R, `blk` CoW snapshots, and NBD + KVM Pre-Copy live migration (see [rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md)).
 
 ### Implementation Details
-- **Session leader & `/dev/null` stdin compatibility**: Works with `minc-core` (`setsid` on PID 1 in `-B` mode) and `minc-leash` (`< /dev/null` inside `pivot_root`) so CRIU never sees an external session ID or unmounted host stdin descriptor.
-- **External mount discovery (`build_ext_mounts`)**: Parses `/proc/$PID/mountinfo` to map MINCS-managed external mounts (`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, masked `/proc/*` files, user `--bind` entries, and host devices/`/sys`) to logical keys (`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`) in `ext-mounts`, rejecting FUSE roots and `chroot` fallbacks.
-- **External NetNS inheritance**: When the container runs in an isolated network namespace, dumps with `--external "net[<ino>]:minc_net"` and restores via `exec 3</proc/self/ns/net` + `--inherit-fd "fd[3]:minc_net"` inside the NetNS prepared by `minc-exec` (`minc-dens`).
-- **Iterative pre-dump (`--pre-dump`, `--live`)**: Runs `criu pre-dump --track-mem` into `checkpoints/<NAME>/pre-<N>/` chaining `--prev-images-dir ../pre-<N-1>`, then links the final `dump` to `../pre-<N>` with early convergence termination.
-- **Single-SSH migration (`migrate` / `_migrate`)**: Uses SSH `ControlMaster` multiplexing and a scoped `marten _migrate` receiver (`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`) passing `--mincs-dir`/`--criu` as CLI flags (compatible with `sudo` `env_reset`). Pre-syncs missing image layers and `storage/` (via `rsync` with automatic `tar` fallback) before stop-and-copy, supporting `--rollback` and `--remove-source`.
-- **Action-script hooks & synchronous restore**: Acts as CRIU's `--action-script` to snapshot `storage/` and `log` during `post-dump` freeze and write `$MINC_TMPDIR/criu-restore.ok` on `post-resume`, letting `marten restore` report success and the restored PID synchronously without truncating `$MINC_TMPDIR/log`.
-- **Portable archives (`--export` / `--import`)**: Packages CRIU images (including `pre-*` chains), `ext-mounts`, `settings`, `log`, `storage/` (preserving OverlayFS xattrs when supported), and optionally parent image layers (`--standalone`) into a `.tar.gz` stream (`FILE` or `-` stdio).
+- **CRIU path (`backend=criu`)**:
+  - **Session leader & `/dev/null` stdin compatibility**: Works with `minc-core` (`setsid` on PID 1 in `-B` mode) and `minc-leash` (`< /dev/null` inside `pivot_root`) so CRIU never sees an external session ID or unmounted host stdin descriptor.
+  - **External mount discovery (`build_ext_mounts`) & NetNS inheritance**: Maps MINCS-managed external mounts into `ext-mounts` and inherits isolated NetNS via `--external "net[<ino>]:minc_net"` / `--inherit-fd`.
+  - **Iterative pre-dump (`--pre-dump`, `--live`)**: Chains `criu pre-dump --track-mem` into `checkpoints/<NAME>/pre-<N>/` with early convergence termination, and acts as CRIU's `--action-script` for `post-dump` storage snapshots and `post-resume` `criu-restore.ok` handshakes.
+- **Rootless QEMU path (`backend=qemu`)**:
+  - **Checkpoint & CoW snapshot**: Calls `minc-qmp agent sync` → `stop` → `migrate-save` (`file:... --mapped-ram` default, or `exec:zstd` when `MINC_QEMU_CKPT_FORMAT=zstd`). In `blk` mode with `--leave-running`, pivots `rw0` to a fresh delta qcow2 via `blockdev-snapshot-sync`, immediately calls `cont`, and flattens the frozen backing disk into `checkpoints/<NAME>/qemu/disk.qcow2` via `qemu-img convert`.
+  - **Non-destructive restore**: Creates a fresh CoW overlay (`qemu-img create -b <ckpt>/qemu/disk.qcow2`) in `blk` mode (or restores `storage/` in `virtiofs` mode) and boots `minc-exec` with `MINC_QEMU_RESTORE` waiting synchronously for `qemu-restore.ok`.
+  - **Rootless Live Pre-Copy Migration (`marten migrate --live`, `blk` mode)**: Extends `marten _migrate` with `qemu-live-start` (launches destination QEMU with `-incoming unix:auto` + QMP `nbd-server-start` + `block-export-add` on `rw0-node`) and `qemu-live-finish` (`block-export-del` + `nbd-server-stop` + `cont` + `ermine-agent hwclock`). The source forwards both Unix sockets over a single `ssh -L` tunnel, mirrors live writes via QMP `drive-mirror` (`sync=full`), streams KVM dirty pages via `migrate-live` (`downtime-limit=50ms`), and leaves the source running uninterrupted if any step fails before final switchover.
+- **Rootless UML path (`backend=uml`)**: Triggers kernel hibernation via `minc-mconsole checkpoint` (`checkpoints/<NAME>/uml/vmstate.img`), validates `vmlinuz.um` SHA-256, and resumes via `MINC_UML_RESTORE` waiting for `uml-restore.ok`.
+- **Single-SSH migration (`migrate` / `_migrate`) & portable archives (`--export` / `--import`)**: Uses SSH `ControlMaster` multiplexing, transfers missing base image layers and `storage/` (`rsync` with `tar` fallback), supports `--check`, `--rollback`, `--remove-source`, and packages portable `.tar.gz` archives (`tar -S` sparse support for `mapped-ram` / `qcow2`) with optional `--standalone` base layers.
 
 ---
 
@@ -416,3 +441,18 @@ Implements `marten inspect [--json] UUID [UUID...]` as a dedicated, read-only PO
 - **Safe settings parsing (`load_settings_vars`)**: Sources `$DIR/settings` inside an isolated `sh -s` subshell and emits single-quoted `s_*` assignments so legacy or unquoted files cannot mutate the inspector's own `MINC_*` environment.
 - **Runtime vs. static state**: Verifies liveness with `kill -0 "$PID"` and reads `/proc/<PID>/cmdline`, `/proc/<PID>/status` (`VmRSS`), `/proc/<PID>/stat` (`starttime` → uptime), and `$DIR/ipv4` only when `STATUS = RUNNING` (emitting `-` / `null` otherwise).
 - **Pure POSIX JSON formatter**: Escapes strings via `awk` (`json_escape`) and supports single-object and multi-target array JSON output alongside structured human-readable output.
+
+---
+
+## 14. `libexec/minc-qmp` & `libexec/minc-mconsole` — Micro-VM Control Plane Clients
+
+### Role & Features
+Provide zero-daemon, pure-POSIX shell control clients for QEMU (`minc-qmp`) and User-Mode Linux (`minc-mconsole`) without requiring `libvirt`, `uml_mconsole`, or Python-only runtimes.
+
+### Implementation Details
+- **`libexec/minc-qmp`**:
+  - Connects to QEMU's QMP Unix socket via a `socat` dual-FIFO non-blocking loop (falling back to `python3` if `socat` is absent), completes the `qmp_capabilities` handshake, skips asynchronous QMP `{"event":...}` notifications, and returns immediately on `{"return":...}` or `{"error":...}`.
+  - Implements high-level subcommands: `status`, `machine`, `stop`, `cont`, `quit`, `call`, `migrate-save` / `migrate-incoming` (`--mapped-ram`), `migrate-live` (explicitly resetting `mapped-ram` to `false` before `unix:` migration), `wait-migrate`, `snapshot-blk` (`blockdev-snapshot-sync`), `block-job-wait` (`query-block-jobs`), and `agent` (line protocol over `agent.sock` to `ermine-agent`).
+- **`libexec/minc-mconsole`**:
+  - Sends framed `AF_UNIX` `SOCK_DGRAM` packets to UML's `mconsole` socket via `socat` (with `python3` / `uml_mconsole` fallbacks), assembling multi-packet responses cleanly.
+  - Supports `version`, `checkpoint <path> [--leave-running]`, `halt`, `cad`, and arbitrary raw mconsole commands for rootless UML hibernation checkpoint/restore.

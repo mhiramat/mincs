@@ -16,11 +16,13 @@ MINCS のコンテナ制御の実体は、すべて `libexec/` 配下の小さ�
 | `libexec/minc-dens` | `minc-exec`, `ermine-ifup`, `install.sh` が source | ホストブリッジ (`mincbr0`)、veth、`flock` IP リース、`nftables`/`iptables` NAT & DNAT |
 | `libexec/minc-farm` | `minc`, `marten`, `polecat`, `minc-trapper`, `minc-porter`, `minc-appraiser` が実行 | 多層イメージ・コンテナストア、`lowerdir` 合成、`kill -0` 生存確認、`lc -v/--wide`、再帰 `rmi -f` |
 | `libexec/minc-appraiser` | `marten inspect` が実行 | コンテナ詳細メタデータ・稼働 `/proc` 状態検査（人間向け整形 / `jq` 非依存 `--json`） |
-| `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU チェックポイント／リストア、`--pre-dump`、外部マウント対応表、SSH コールド／ライブ移行 (`migrate`/`_migrate`) |
+| `libexec/minc-porter` | `marten`, `minc-exec` が実行 | CRIU（root）・UML（`--um`）・QEMU（`--qemu`、`blk` CoW・ライブ Pre-Copy 移行含む）のチェックポイント／リストア／SSH 移行 |
 | `libexec/minc-smuggler` | `marten pull` が実行 | Docker Registry HTTP API v2 / OCI Image Index マニフェスト・レイヤー blob ダウンローダ |
 | `libexec/minc-trapper` | `polecat` が実行 | 動的アクセスファイル・ELF 共有ライブラリ収集器（`strace`, `objdump`, `readelf`, `ldconfig`） |
 | `libexec/minc-hunt` | `minc-leash` が実行 | ホスト `tracefs`/`debugfs` への ftrace PID フィルタ設定 |
-| `libexec/minc-moult` | `minc-core`, `ermine-breeder` が source | QEMU/KVM および User-Mode Linux マイクロ VM ランチャ（`virtiofs`/`9p`/`hostfs`, ルートレス user-net） |
+| `libexec/minc-moult` | `minc-core`, `ermine-breeder` が source | QEMU/KVM および User-Mode Linux マイクロ VM ランチャ（`virtiofs`/`blk`/`9p`/`hostfs`, QMP, `ermine-agent`, SLIRP user-net） |
+| `libexec/minc-qmp` | `minc-moult`, `minc-porter` が実行 | 純粋 POSIX 非同期 QMP（`socat` 2-FIFO / `python3`）および `ermine-agent` 制御クライアント |
+| `libexec/minc-mconsole` | `minc-moult`, `minc-porter` が実行 | 純粋 POSIX UML `mconsole` 制御・ハイバネーション C/R クライアント |
 | `libexec/ermine-ifup` | QEMU TAP `-netdev` の script フック | 特権 VM モード時に QEMU TAP デバイスを `mincbr0` へ接続 |
 
 ---
@@ -198,37 +200,44 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
 ### 実装詳細
 - **アーキテクチャ・KVM 最適化 (`prepare_arch`, `find_qboot`)**: `x86_64` では不要デバイスを省いた `-M q35,sata=off,smbus=off,i8042=off,graphics=off`（KVM 利用時は `-enable-kvm -cpu host`）と利用可能時の `-bios qboot.rom`、`arm64` ネイティブ KVM では `-M virt,gic-version=3 -enable-kvm -cpu host` を選択します。`virtio-net-pci` の iPXE ROM も `romfile=` で無効化し、x86 では `-display none -nodefaults` と `-no-reboot` を付与します。
 - **メモリサイズ解決 (`resolve_vm_mem`)**: `MINC_MEM_LIMIT`（接尾辞付きまたはバイト数、最小 `128M`、デフォルト `2G`）を QEMU `-m` / UML `mem=` へ変換します。
-- **ホスト共有 (`virtiofs` → `9p` → `hostfs`)**:
-  - `virtiofsd`（`PATH` / `/usr/libexec/virtiofsd` / `/usr/lib/qemu/virtiofsd`）が利用可能（かつ `MINC_QEMU_FS != 9p`）なら、`$virtdir/virtiofs.sock` 上で `virtiofsd --sandbox=none` を起動し、QEMU へ `memory-backend-memfd,share=on`＋`-machine memory-backend=mem`＋`vhost-user-fs-pci`（`tag=minc`）を渡します（VM 終了時に `virtiofsd` を確実に停止）。
-  - `virtiofsd` が無ければ VirtIO 9p（`-virtfs ...,mount_tag=minc`）、UML では `hostfs=$2` を使用します。
-  - 選択した共有方式をカーネル引数 `minc.fs=virtiofs|9p|hostfs` で明示伝達し、ゲスト側 `/mincshell.sh` が不要な `virtiofs` プローブを行わず即マウントできるようにします（9p は `cache=mmap,msize=512000`）。またコマンドの終了コードを `/mnt/exitcode` 経由でホストへ伝播し、`poweroff -f` で即座に VM を終了します。
+- **ホスト共有とブロックストレージ (`virtiofs` / `blk` / `9p` / `hostfs`)**:
+  - **制御ソケット・メタデータ管理 (`vm.sockdir`, `vm.meta`)**: `SUN_LEN`（108 バイト）上限を避けるため `${XDG_RUNTIME_DIR:-/tmp}/mincs-vm-XXXXXX`（`0700`）を作成して `$CDIR/vm.sockdir` に記録します。QEMU には `-qmp unix:$sockdir/qmp.sock,server=on,wait=off`、`-rtc base=utc,clock=host`、`virtio-serial-pci`＋`virtserialport,name=minc.agent`（`ermine-agent` 用）、`-B` 時の追記シリアルログ `-chardev file,id=ser0,path=$CDIR/log,append=on` を付与し、QMP から解決した実マシン名（例: `pc-q35-10.2`）・CPU モデル（`MINC_QEMU_CPU`）・メモリ・vCPU 数・FS 方式・カーネル／initramfs SHA-256 を `$CDIR/vm.meta` へ保存します。
+  - **`virtiofs` モード（`virtiofsd` 存在時の既定）**: `virtiofsd --help` で `--migration-mode` 対応を検出し、`$sockdir/vfs.sock` 上で `virtiofsd --sandbox=none [--migration-mode=find-paths]` を起動して `memory-backend-memfd,share=on`＋`vhost-user-fs-pci`（`tag=minc`）で接続します。
+  - **`blk` モード (`MINC_QEMU_FS=blk`)**: `prepare_qemu_blk_lowers()` が各イメージ層を非特権 `mksquashfs` で `<layer>/layer.sfs` へキャッシュし読み取り専用（`/dev/vdb..`）接続、`prepare_qemu_blk_rw()` が非特権 `mke2fs -t ext4 -d`＋`qemu-img convert` でスパース `ext4`-in-`qcow2`（`$CDIR/storage.qcow2`、既定 `MINC_QEMU_DISK_SIZE=1G`、`id=rw0,node-name=rw0-node`）を準備します。ゲスト側 `mincshell.sh` の `mount_blk()` がゲスト内 OverlayFS で合成し、unlinked オープン FD・瞬時 CoW スナップショット・ライブマイグレーションを実現します。
+  - **QEMU リストア／ライブ移行待機 (`MINC_QEMU_RESTORE`, `MINC_QEMU_INCOMING`)**: 保存済み `vm_machine` と `-incoming defer`（コールドリストア：`migrate-incoming` → `cont` → `ermine-agent hwclock` → `$CDIR/qemu-restore.ok`）または `-incoming unix:$sockdir/mig.sock`（ライブ移行先：`$CDIR/qemu-incoming.ready` 通知）で起動します。
+  - `virtiofsd` 不在時は VirtIO 9p（`-virtfs ...,mount_tag=minc`）、UML は `hostfs=$2` へフォールバックし、カーネル引数 `minc.fs=virtiofs|blk|9p|hostfs` の明示伝達とホスト `TERM`/`COLORTERM` のゲスト伝播を行います。
 - **VM ネットワーク**:
   - **特権時 (`MINC_IP` 設定時)**:
     - QEMU は `-netdev type=tap,script=$LIBEXEC/ermine-ifup`＋`virtio-net-pci` を使用し、`libexec/ermine-ifup` が TAP を promiscuous モードで起動して `mincbr0` へ接続します。
     - UML は現行 Linux の Vector I/O ドライバ（`CONFIG_UML_NET_VECTOR`）を用い、`vec0:transport=tap,ifname=$MINC_NETNSIF,ifup=$LIBEXEC/ermine-ifup,gro=1` と `ip=...::vec0::8.8.8.8:` で接続します。
   - **ルートレス時 (`MINC_ROOTLESS=1`)**:
-    - QEMU は user-mode networking（`-netdev user,id=net0[,hostfwd=...]`）を使用し、`build_qemu_usernet_opts()` で `MINC_PORT_MAP` を `hostfwd=tcp|udp::HOST-:CONT` へ変換します。
+    - 非 UML の QEMU は二重 NAT 回避のため `minc-exec` 側で外側 `unshare -n`/`pasta` をスキップし、ホスト NetNS 上で QEMU 内蔵 SLIRP（`-netdev user,id=net0[,hostfwd=...]`、`build_qemu_usernet_opts()`）＋ゲスト静的 IP（`ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3:`）を構成します。
     - UML（`-n` / `-n pasta` / `-n slirp4netns`）は非特権 NetNS へ `pasta`（`-I umlnet0 -a 10.0.2.100 -n 24 -g 10.0.2.2`）または `slirp4netns` を接続し、NetNS 内のブリッジ（`umlbr0`）経由で `veth` ペア（`umlv0`↔`umlv1`）と連結したうえで UML の `vec0:transport=raw,ifname=umlv1,gro=1`＋静的 `ip=10.0.2.100::10.0.2.2:255.255.255.0::vec0:off:10.0.2.3:` を構成します（DHCP 待ち不要・`/dev/net/tun` 不要）。`-n raw` では loopback のみの隔離構成となります。
 - **User-Mode Linux (`--um`) のコンソール分離とランタイム制御**:
-  - カーネルコンソール `tty0`（quiet 時は `con0=null`、デバッグ／`testrun` 時は `con0=null,fd:2`）とコンテナ入出力用 `tty1`（対話 TTY 時は `con1=fd:0,fd:1`、非 TTY 時は UML `chan_kern.c` によるパイプ／ヒアドキュメント EOF 時の `fd:1` ハングアップを防ぐため `con1=null,fd:1`）を分離し、`con=null ssl=null noreboot` を付与して `reboot: Power down` や余分な pty 割当てを排除します。また `uml_dir` を `$HOME/.uml` 外かつ `UNIX_PATH_MAX` 以内に収め、非 tmpfs の `TMPDIR` 警告も回避します。
-  - 任意の `MINC_UM_NCPUS`／`MINC_UM_SECCOMP` 指定に対応します（デフォルトは安全な単一 CPU `ptrace` モード、`ermine-breeder` でも `CONFIG_SMP` はアップストリーム既定どおり無効）。
+  - カーネルコンソール `tty0`（quiet 時は `con0=null`、デバッグ／`testrun` 時は `con0=null,fd:2`）とコンテナ入出力用 `tty1`（対話 TTY 時はホスト `SIGWINCH` をゲストへ届けるため `nosetsid` 付き `con1=fd:0,fd:1`、非 TTY 時は `con1=null,fd:1`）を分離し、`con=null ssl=null noreboot` を付与します。`uml_dir` は `vm.sockdir` 内に配置して `UNIX_PATH_MAX` に収め、`MINC_UML_RESTORE` によるハイバネーション復元にも対応します。
+  - `--cpus` / `MINC_UM_NCPUS`・`MINC_UM_SECCOMP` 指定に対応します（既定は安全な単一 CPU `ptrace` モード、`--cpus N >= 2` 時は `CONFIG_SMP` 有効カーネル上で `seccomp=auto` を有効化）。
   - ルートレス `/` 上の `fuse-overlayfs` で `/dev`, `/proc`, `/sys` が同一 `ino=1` に衝突して UML `hostfs_iget()` でエイリアス化される問題を防ぐため、`minc-coat` が `upperdir` に非 opaque な `dev`/`proc`/`sys`/`tmp` を事前作成します。
 
 ---
 
-## 12. `libexec/minc-porter` — CRIU チェックポイント／リストア・ライブマイグレーション
+## 12. `libexec/minc-porter` — マルチバックエンド C/R・ライブマイグレーション（CRIU / UML / QEMU）
 
 ### 役割と提供機能
-`marten checkpoint`・`marten restore`・`marten migrate` から呼び出され、CRIU によるプロセスツリーの一時停止（`dump`）、段階的メモリ事前ダンプ（`--pre-dump`）、静止点でのスナップショット（`--leave-running`）、コンテナ復元（`_restore-exec`）、可搬アーカイブ入出力（`--export` / `--import`）、および単一 SSH 多重接続によるコールド／ライブ移行（`migrate` / `_migrate`、詳細は [migration.md](./migration.md)）を担当します。
+`marten checkpoint`・`marten restore`・`marten migrate` から呼び出され、3 つのバックエンドを統一的に制御します：
+- **ネイティブ CRIU (`backend=criu`、root)**: 詳細は [migration.md](./migration.md)。
+- **ルートレス UML (`backend=uml`、`--um`)**: `minc-mconsole` によるホストファイル・ハイバネーション C/R（詳細は [rootless-um-snapshot.md](./rootless-um-snapshot.md)）。
+- **ルートレス QEMU (`backend=qemu`、`--qemu`)**: QMP `mapped-ram`/`zstd` C/R、`blk` 瞬時 CoW スナップショット、および NBD＋KVM Pre-Copy ライブマイグレーション（詳細は [rootless-qemu-snapshot.md](./rootless-qemu-snapshot.md)）。
 
 ### 実装詳細
-- **セッションリーダーと `/dev/null` stdin の整合**: `minc-core`（`-B` モードで PID 1 に `setsid`）および `minc-leash`（`pivot_root` 後に `< /dev/null` リダイレクト）と連携し、外部セッション ID や `/.orig/dev/null` 参照による CRIU ダンプ失敗を解消しています。
-- **外部マウントの自動検出 (`build_ext_mounts`)**: `/proc/$PID/mountinfo` を解析し、MINCS 管理の外部マウント（`/etc/resolv.conf`, `/etc/hosts`, `/dev/console`, マスク済み `/proc/*`, ユーザー `--bind`, ホストデバイス/`/sys`）を論理キー（`minc_resolv`, `minc_hosts`, `minc_console`, `minc_mask_*`, `minc_bind_*`, `minc_host_*`）として `ext-mounts` に記録します（FUSE ルートと `chroot` フォールバックは明示拒否）。
-- **外部 NetNS の引き継ぎ**: 独立した Network Namespace 内のコンテナは `--external "net[<ino>]:minc_net"` でダンプし、復元時は `minc-exec` が準備した NetNS 内で `exec 3</proc/self/ns/net`＋`--inherit-fd "fd[3]:minc_net"` を渡して復元します。
-- **反復 `pre-dump` (`--pre-dump` / `--live`)**: `criu pre-dump --track-mem` を `checkpoints/<NAME>/pre-<N>/` に出力し、`--prev-images-dir ../pre-<N-1>` で連鎖させたうえで最終 `dump` を `../pre-<N>` へ接続します（ダーティページ収束時は自動打ち切り）。
-- **単一 SSH 多重化マイグレーション (`migrate` / `_migrate`)**: SSH `ControlMaster` 上で `marten _migrate`（`probe`, `has-layers`, `recv-layer`, `init`, `recv-subdir`, `finish`, `abort`）を呼び出し、`sudo` の `env_reset` に影響されない CLI 引数（`--mincs-dir`/`--criu`）で制御します。停止前に不足ベースレイヤーと `storage/`（`rsync` 優先、`tar` 自動フォールバック）を事前同期し、`--rollback`・`--remove-source` にも対応します。
-- **`--action-script` と同期ハンドシェイク**: `post-dump` で静止状態の `storage/`・`log` をスナップショットし、`post-resume` で `$MINC_TMPDIR/criu-restore.ok` を生成することで、`$MINC_TMPDIR/log` を切り詰めることなく復元成否と新 PID を同期通知します。
-- **可搬アーカイブ (`--export` / `--import`)**: CRIU イメージ（`pre-*` 連鎖含む）、`ext-mounts`、`settings`、`log`、`storage/`（xattr 対応環境では OverlayFS xattr 保持）、および `--standalone` 指定時のベースイメージレイヤー群を `.tar.gz`（ファイルまたは `-` 標準入出力）として入出力します。
+- **CRIU 経路 (`backend=criu`)**:
+  - `minc-core`（`-B` 時 `setsid`）および `minc-leash`（`pivot_root` 後 `< /dev/null`）と連携し、`/proc/$PID/mountinfo` から `ext-mounts` を自動生成・隔離 NetNS を `--external`/`--inherit-fd` で引き継ぎます。
+  - `--pre-dump` / `--live` で `criu pre-dump --track-mem` を `pre-<N>/` に連鎖させ、CRIU `--action-script` として `post-dump` 静止点保存と `post-resume` の `criu-restore.ok` 同期通知を行います。
+- **ルートレス QEMU 経路 (`backend=qemu`)**:
+  - **チェックポイント & CoW スナップショット**: `minc-qmp agent sync` → `stop` → `migrate-save`（既定 `file:... --mapped-ram`、`MINC_QEMU_CKPT_FORMAT=zstd` 時は `exec:zstd`）を実行。`blk` モードの `--leave-running` 時は `blockdev-snapshot-sync` で新規差分 qcow2 へ瞬時ピボット後に `cont` で再開し、凍結ディスクを `qemu-img convert` で `checkpoints/<NAME>/qemu/disk.qcow2` へ平坦化します。
+  - **非破壊リストア**: `blk` モードでは `qemu-img create -b <ckpt>/qemu/disk.qcow2` で新規 CoW オーバーレイを作成（`virtiofs` は `storage/` 復元）し、`MINC_QEMU_RESTORE` 付きで `minc-exec` を起動して `qemu-restore.ok` を同期待機します。
+  - **ルートレス Live Pre-Copy Migration (`marten migrate --live`, `blk` モード)**: `marten _migrate` へ `qemu-live-start`（移行先 QEMU を `-incoming unix:auto`＋QMP `nbd-server-start`＋`rw0-node` の `block-export-add` で待機起動）と `qemu-live-finish`（`block-export-del`＋`nbd-server-stop`＋`cont`＋`ermine-agent hwclock`）を追加。移行元は単一 `ssh -L` トンネルで両 Unix ソケットを転送し、QMP `drive-mirror`（`sync=full`）→ `migrate-live`（`downtime-limit=50ms`）を実行します（最終切替前に失敗した場合は移行元を無停止のまま安全維持）。
+- **ルートレス UML 経路 (`backend=uml`)**: `minc-mconsole checkpoint` で `checkpoints/<NAME>/uml/vmstate.img` へハイバネーション出力し、`vmlinuz.um` SHA-256 検証のうえ `MINC_UML_RESTORE` で復元（`uml-restore.ok` 同期待機）します。
+- **単一 SSH 多重化マイグレーション (`migrate` / `_migrate`) と可搬アーカイブ (`--export` / `--import`)**: SSH `ControlMaster` 上で不足レイヤーと `storage/`（`rsync` 優先・`tar` フォールバック）を転送し、`--check`・`--rollback`・`--remove-source`・スパース対応（`tar -S`）の `--standalone` アーカイブ入出力をサポートします。
 
 ---
 
@@ -242,3 +251,18 @@ Ermine マイクロ VM（`vmlinuz.<arch>`＋`initramfs.<arch>`）を `qemu-syste
 - **安全な設定読込 (`load_settings_vars`)**: `$DIR/settings` を独立した `sh -s` サブシェルで読み込んでシングルクォート済みの `s_*` 変数群として返すため、旧形式や未クォートの設定ファイルで自身の `MINC_*` 環境が汚染されません。
 - **稼働状態と静的設定の切り分け**: `kill -0 "$PID"` で生存確認し、`/proc/<PID>/cmdline`・`/proc/<PID>/status`（`VmRSS`）・`/proc/<PID>/stat`（`starttime` → 稼働時間）・`$DIR/ipv4` は `STATUS = RUNNING` のときのみ出力します（停止／チェックポイント時は `-` / `null`）。
 - **純粋 POSIX JSON 出力**: `awk` による文字列エスケープ（`json_escape`）で単一オブジェクトおよび複数ターゲット配列の JSON 出力に対応します。
+
+---
+
+## 14. `libexec/minc-qmp` & `libexec/minc-mconsole` — マイクロ VM 制御クライアント
+
+### 役割と提供機能
+`libvirt`・`uml_mconsole`・Python 専用ランタイムに依存せず、QEMU（`minc-qmp`）および User-Mode Linux（`minc-mconsole`）を制御する純粋 POSIX シェル実装のデーモンレスクライアントです。
+
+### 実装詳細
+- **`libexec/minc-qmp`**:
+  - `socat` 2-FIFO 非ブロッキングループ（`socat` 不在時は `python3` フォールバック）で QEMU の QMP Unix ソケットへ接続し、`qmp_capabilities` ハンドシェイク後に非同期イベント `{"event":...}` を読み飛ばして `{"return":...}` / `{"error":...}` を即時返却します。
+  - `status`, `machine`, `stop`, `cont`, `quit`, `call`, `migrate-save` / `migrate-incoming`（`--mapped-ram` 対応）, `migrate-live`（`unix:` 移行前に `mapped-ram` を明示的に `false` リセット）, `wait-migrate`, `snapshot-blk`（`blockdev-snapshot-sync`）, `block-job-wait`（`query-block-jobs`）, `agent`（`agent.sock` 経由の `ermine-agent` 実行）を提供します。
+- **`libexec/minc-mconsole`**:
+  - `socat`（`python3` / `uml_mconsole` フォールバック）を用いて UML の `mconsole` ソケットへ `AF_UNIX` `SOCK_DGRAM` パケットを送信し、複数パケット応答を結合して返します。
+  - `version`, `checkpoint <path> [--leave-running]`, `halt`, `cad` および任意の mconsole コマンドに対応し、ルートレス UML ハイバネーション C/R を支えます。
