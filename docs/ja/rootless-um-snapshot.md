@@ -19,13 +19,13 @@
    - `pasta`（`passt` パッケージ：ルートレスネットワークおよび `-p` ポート転送・ポート再バインドに使用）
    - `openssh-client` / `openssh-server`（および任意で `rsync`：ルートレス SSH コールドマイグレーションに使用）
 3. **Checkpoint 対応 Ermine UML カーネル（`libexec/ermine/vmlinuz.um` と `initramfs.um`）**:
-   - [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp) ブランチの Linux カーネルソースからビルドします（`ermine-breeder --arch um` が自動的に `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y` を有効化します）。
+   - [`topic/um-unified`](https://github.com/mhiramat/linux/tree/topic/um-unified) ブランチの Linux カーネルソースからビルドします。このブランチにはすべての UML バグ修正、UP + SMP ハイバネーション C/R、ハイバネーション対応の単調増加高分解能 `sched_clock()`、および `nosetsid`（`SIGWINCH` 転送）パッチが含まれています（`ermine-breeder --arch um` が自動的に `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_UML_CHECKPOINT=y` を有効化します）。
    - MINCS リポジトリ直下に `ermine.config` を作成します（既存設定と分けたい場合は別ファイルにして `--config <file>` で指定できます）：
      ```sh
      # ermine.config - ルートレス C/R 対応（UP + SMP）Ermine UML カーネルビルド設定
-     # Ref: https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp
+     # Ref: https://github.com/mhiramat/linux/tree/topic/um-unified
      LINUX_URL="https://github.com/mhiramat/linux.git"
-     LINUX_BRANCH="topic/um-hibernation-smp"
+     LINUX_BRANCH="topic/um-unified"
      ```
      *（ローカルにチェックアウト済みのツリーを使う場合は `LINUX_URL="file:/path/to/linux"` も指定できます。）*
    - `ermine-breeder --arch um` を実行して `libexec/ermine/vmlinuz.um` と `libexec/ermine/initramfs.um` をビルドします：
@@ -303,6 +303,7 @@ MINCS における主な利点：
    - `topic/um-fixes`：安定版バックポート候補の単独バグ修正群（RCU IRQ 解放、チャネル IRQ workqueue 遅延解放、`PM: hibernate` の `ARCH_HAS_SET_MEMORY` ガード、`vector_net_close()` の `timer_delete_sync()`、`init_new_context()` の `mm_list` リーク修正）。
    - `topic/um-hibernation-up`：UP ハイバネーション（`ARCH_HIBERNATION_POSSIBLE` は `!SMP && MMU` 依存）、`mconsole checkpoint` + `uml_restore=` ホストファイル LZ4 スナップショット、`vector` PM ops、`hostfs` FD 再オープン／再配置／`.minc-orphan`。
    - `topic/um-hibernation-smp`：per-CPU タイマ／`signalfd` 解放、パーク待機 `__nosavedata` ホスト `pthread` による `CONFIG_HOTPLUG_CPU`（`PR_SET_PDEATHSIG` によるスタブ強制終了を回避）、`seccomp`/SMP リストア安全性強化（`exec_fp_regs` の `__nosavedata` 化、ロックレス `vmalloc` 再構築、`stub_data` ゼロ初期化）、および SMP での `ARCH_HIBERNATION_POSSIBLE` 解禁。
+   - `topic/um-unified`（**推奨統合ブランチ**）：上記すべてのパッチに加え、ハイバネーション時の単調性を保証した `os_nsecs()` ベースの高分解能 `udelay()` / `sched_clock()` および対話端末向け `SIGWINCH` 転送用 `nosetsid` オプションを統合。
 2. **ストレージバックエンド（`hostfs` ネイティブ）**:
    - MINCS 既存の `minc-coat` OverlayFS + `hostfs` 構成をそのまま維持し、`marten` イメージ、`storage/`、`marten commit`、`-b` バインドマウントをディスクイメージ変換なしで利用可能。
 3. **CPU 構成（`--cpus N`）**:
@@ -339,7 +340,7 @@ MINCS における主な利点：
 
 ## 5. カーネル実装概要（`arch/um` & `fs/hostfs`）
 
-### 5.1 パッチ列（ブランチ [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp)）
+### 5.1 パッチ列（ブランチ [`topic/um-unified`](https://github.com/mhiramat/linux/tree/topic/um-unified)）
 
 1. `PM: hibernate: guard enable_restore_image_protection() with CONFIG_ARCH_HAS_SET_MEMORY`
 2. `um: lds: add .data..nosave section and writable data bounds`

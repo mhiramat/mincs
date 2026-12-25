@@ -14,7 +14,7 @@ MINCS supports three checkpoint/restore backends under the same `marten checkpoi
 | :--- | :---: | :---: | :---: | :---: |
 | **Rootless (no `sudo`)** | No | Yes | **Yes** | **Yes** |
 | **No CRIU required** | No | Yes | **Yes** | **Yes** |
-| **Unmodified upstream Linux kernel** | Yes | No (`topic/um-hibernation-smp`) | **Yes** | **Yes** |
+| **Unmodified upstream Linux kernel** | Yes | No (`topic/um-unified`) | **Yes** | **Yes** |
 | **Live Pre-Copy Migration (`--live`)** | Yes (`CONFIG_MEM_SOFT_DIRTY`) | Cold only | Cold fallback | **Yes (NBD `drive-mirror` + KVM Pre-Copy, ~10 ms downtime)** |
 | **Unlinked-but-open files on rootfs** | Yes | Yes (`hostfs` `.minc-orphan`) | No (`virtiofsd` `-EIO`) | **Yes (in-guest ext4 OverlayFS)** |
 | **Instant CoW snapshot & branch clone** | `storage/` copy | `storage/` copy | `storage/` copy | **Yes (`blockdev-snapshot-sync` + `qcow2` backing)** |

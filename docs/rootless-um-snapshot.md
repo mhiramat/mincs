@@ -19,13 +19,13 @@ With a checkpoint-enabled `vmlinuz.um` kernel (`CONFIG_UML_CHECKPOINT=y`), ordin
    - `pasta` (`passt` package) for rootless networking and `-p` port forwarding / port rebinding
    - `openssh-client` / `openssh-server` (and optionally `rsync`) for rootless SSH cold migration
 3. **Checkpoint-enabled Ermine UML kernel (`libexec/ermine/vmlinuz.um` and `initramfs.um`)**:
-   - Build from the [`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp) Linux kernel branch (`ermine-breeder --arch um` automatically enables `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, and `CONFIG_UML_CHECKPOINT=y`).
+   - Build from the [`topic/um-unified`](https://github.com/mhiramat/linux/tree/topic/um-unified) Linux kernel branch, which includes all UML fixes, UP + SMP hibernation checkpoint/restore, monotonic high-resolution `sched_clock()`, and `nosetsid` (`SIGWINCH`) patches (`ermine-breeder --arch um` automatically enables `CONFIG_SMP=y`, `CONFIG_NR_CPUS=min(nproc, 8)`, `CONFIG_HOTPLUG_CPU=y`, `CONFIG_SWAP=y`, `CONFIG_HIBERNATION=y`, `CONFIG_HIBERNATION_COMP_LZ4=y`, and `CONFIG_UML_CHECKPOINT=y`).
    - Create an `ermine.config` in the MINCS repository root (or pass a separate file via `--config <file>`):
      ```sh
      # ermine.config - Build Ermine UML kernel with rootless C/R (UP + SMP)
-     # Ref: https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp
+     # Ref: https://github.com/mhiramat/linux/tree/topic/um-unified
      LINUX_URL="https://github.com/mhiramat/linux.git"
-     LINUX_BRANCH="topic/um-hibernation-smp"
+     LINUX_BRANCH="topic/um-unified"
      ```
      *(If you already have a local checkout of that branch, you can instead set `LINUX_URL="file:/path/to/linux"`.)*
    - Run `ermine-breeder --arch um` to build `libexec/ermine/vmlinuz.um` and `libexec/ermine/initramfs.um`:
@@ -303,6 +303,7 @@ Key benefits for MINCS:
    - `topic/um-fixes`: Standalone upstream bugfixes (RCU IRQ free, deferred channel IRQ free workqueue, `PM: hibernate` `ARCH_HAS_SET_MEMORY` guard, `vector_net_close()` `timer_delete_sync()`, `init_new_context()` `mm_list` cleanup).
    - `topic/um-hibernation-up`: UP hibernation (`ARCH_HIBERNATION_POSSIBLE` `depends on !SMP && MMU`), `mconsole checkpoint` + `uml_restore=` host-file LZ4 snapshots, `vector` PM ops, and `hostfs` FD reopen/relocation/`.minc-orphan`.
    - `topic/um-hibernation-smp`: Per-CPU timer/signalfd teardown, `CONFIG_HOTPLUG_CPU` via parked `__nosavedata` host `pthread`s (avoiding `PR_SET_PDEATHSIG` kills on `[uml-userspace]` stubs), `seccomp`/SMP restore safety (`exec_fp_regs` `__nosavedata`, lockless `vmalloc` rebuild, `stub_data` zeroing), and `ARCH_HIBERNATION_POSSIBLE` on SMP.
+   - `topic/um-unified` (**recommended unified branch**): Integrates all of the above together with high-resolution `os_nsecs()` `udelay()`/`sched_clock()` (hibernation-safe monotonic offset) and the `nosetsid` cmdline option for interactive `SIGWINCH` forwarding.
 2. **Storage Backend (`hostfs`-native)**:
    - Retains MINCS's existing `minc-coat` OverlayFS + `hostfs` architecture so `marten` images, `storage/`, `marten commit`, and `-b` bind mounts work with zero disk-image conversion.
 3. **CPU Topology (`--cpus N`)**:
@@ -378,7 +379,7 @@ When checkpoint/restore is moved **inside `arch/um`**, five existing UML archite
 
 ## 6. Kernel Architecture (`arch/um` & `fs/hostfs`)
 
-### 6.1 Patch Series Structure ([`topic/um-hibernation-smp`](https://github.com/mhiramat/linux/tree/topic/um-hibernation-smp))
+### 6.1 Patch Series Structure ([`topic/um-unified`](https://github.com/mhiramat/linux/tree/topic/um-unified))
 
 1. `PM: hibernate: guard enable_restore_image_protection() with CONFIG_ARCH_HAS_SET_MEMORY`
 2. `um: lds: add .data..nosave section and writable data bounds`

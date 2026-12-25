@@ -14,7 +14,7 @@ MINCS は同一の `marten checkpoint` / `restore` / `migrate` CLI の裏側で 
 | :--- | :---: | :---: | :---: | :---: |
 | **ルートレス実行（`sudo` 不要）** | 不可 | 可 | **可** | **可** |
 | **CRIU 不要** | 不可 | 可 | **可** | **可** |
-| **無改造アップストリームカーネル** | 可 | 不可（`topic/um-hibernation-smp` 必須） | **可** | **可** |
+| **無改造アップストリームカーネル** | 可 | 不可（`topic/um-unified` 必須） | **可** | **可** |
 | **Live Pre-Copy Migration (`--live`)** | 可（`CONFIG_MEM_SOFT_DIRTY`） | コールドのみ | コールドへ自動フォールバック | **可（NBD `drive-mirror` + KVM Pre-Copy、停止約 10 ms）** |
 | **rootfs 上の unlinked オープン FD** | 可 | 可（`hostfs` `.minc-orphan`） | 不可（`virtiofsd` `-EIO`） | **可（ゲスト内 ext4 OverlayFS）** |
 | **瞬時 CoW スナップショット・分岐クローン** | `storage/` コピー | `storage/` コピー | `storage/` コピー | **可（`blockdev-snapshot-sync` + `qcow2` バッキング）** |
